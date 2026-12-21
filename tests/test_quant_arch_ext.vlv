@@ -1,0 +1,604 @@
+// ===========================================================================
+// Velvet-LLM Extended Quantization, Safetensors, Architectures & Multi-LoRA
+// Verification & Benchmark Suite (`tests/test_quant_arch_ext.vlv`)
+// ---------------------------------------------------------------------------
+// Modes:
+//   1. Standalone (`test_quant_arch_ext`): runs built-in checks + benchmarks.
+//   2. PyTorch numerical cross-check (`test_quant_arch_ext <fixture_dir>`):
+//      loads PyTorch-generated binary fixtures, real `.safetensors` files,
+//      and `config.json`, runs EVERY kernel, writes `velvet_out.bin`, and
+//      reports Q4_K / Q5_K / IQ4_XS / BF16 / FP8 / Q8-KV throughput!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "../src/io_util.vlv"
+include "../src/paged_kv_proof.vlv"
+include "../src/paged_kv.vlv"
+include "../src/threadpool.vlv"
+include "../src/kernels_cpu.vlv"
+include "../src/quant_ext.vlv"
+include "../src/safetensors.vlv"
+include "../src/arch_ext.vlv"
+
+// Path & scratch buffers (BSS, zero heap bloat)
+state g_dir:      [u8; 512].align(64)
+state g_path:     [u8; 768].align(64)
+state g_out_hdr:  [u64; 128].align(64)    // [0]=n_blocks, then (off, len) pairs
+state g_out_data: [u8; 262144].align(64)  // 256 KB output buffer for PyTorch verifier
+state g_out_pos:  [u64; 2].align(64)      // [0]=n_blocks, [1]=data_byte_pos
+
+// General scratch workspaces for tests
+state g_x_qs:     [u8; 2048].align(64)
+state g_x_ds:     [f32; 256].align(64)
+state g_deq:      [f32; 2048].align(64)
+state g_tmp1:     [f32; 2048].align(64)
+state g_tmp2:     [f32; 2048].align(64)
+state g_tmp3:     [f32; 2048].align(64)
+state g_tmp4:     [f32; 2048].align(64)
+state g_kv_q8:    [u8; 1024].align(64)
+state g_kv_fp8:   [u8; 1024].align(64)
+state g_kv_sc:    [f32; 4].align(64)
+state g_ids_u32:  [u32; 32].align(64)
+state g_ids_u64:  [u64; 16].align(64)
+state g_mla_cache:[f32; 4096].align(64)
+state g_st_meta:  [u64; 32].align(64)
+
+// Benchmark buffers: 512 rows x 1024 cols (512K weights -> fits L2/L3 cleanly for steady GOPS/GB/s)
+state b_x_f32:    [f32; 1024].align(64)
+state b_x_qs:     [u8; 1024].align(64)
+state b_x_ds:     [f32; 128].align(64)
+state b_y_f32:    [f32; 512].align(64)
+state b_w_buf:    [u8; 1048576].align(64) // 1 MB weight buffer (512*1024*2 = 1 MB for BF16!)
+
+const S_PASS:     [u8] = "QUANT_ARCH_EXT_PASS\n"
+const S_FAIL:     [u8] = "QUANT_ARCH_EXT_FAIL code="
+const S_FIX_OK:   [u8] = "PYTORCH_FIXTURES_DONE blocks="
+const S_BENCH:    [u8] = "BENCH "
+const S_NS:       [u8] = " us="
+const S_MOPS:     [u8] = " MOPS="
+const S_MBS:      [u8] = " MB_s="
+
+const F_FIX:      [u8] = "/fixtures.bin"
+const F_OUT:      [u8] = "/velvet_out.bin"
+const F_ST:       [u8] = "/model.safetensors"
+const F_CFG:      [u8] = "/config.json"
+const F_LORA1:    [u8] = "/lora1.safetensors"
+const F_LORA2:    [u8] = "/lora2.safetensors"
+
+const T_F32:      [u8] = "t_f32"
+const T_F16:      [u8] = "t_f16"
+const T_BF16:     [u8] = "t_bf16"
+const T_FP8:      [u8] = "t_fp8"
+const T_I32:      [u8] = "t_i32"
+const T_U8:       [u8] = "t_u8"
+const T_LORA_A:   [u8] = "lora_A"
+const T_LORA_B:   [u8] = "lora_B"
+
+const N_Q4K:      [u8] = "Q4_K  "
+const N_Q5K:      [u8] = "Q5_K  "
+const N_IQ4XS:    [u8] = "IQ4_XS"
+const N_BF16:     [u8] = "BF16  "
+const N_FP8:      [u8] = "FP8   "
+const N_Q8KV:     [u8] = "Q8_KV "
+const N_FP8KV:    [u8] = "FP8_KV"
+
+fn abs_f32(x: f32) with Inline -> f32 =
+    bits_to_f32(f32_to_bits(x) & 0x7FFFFFFF)
+
+fn fail(code: i64) cap(io) -> i64 =
+    _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len)
+    _ = io_put_i64(code)
+    _ = io_nl()
+    _ = io_flush()
+    code
+
+fn join_path(dir_p: u64, dir_n: u64, sfx_p: u64, sfx_n: u64) cap(io) -> u64 =
+    let dst: u64 = ptr_of(g_path)
+    let i: u64 = 0
+    loop {
+        if i >= dir_n { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(dir_p + i)))
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= sfx_n { break }
+        _ = ptr_write_u8(dst + dir_n + j, u64(ptr_read_u8(sfx_p + j)))
+        j = j + 1
+    }
+    _ = ptr_write_u8(dst + dir_n + sfx_n, 0)
+    dst
+
+fn fix_entry_ptr(base: u64, idx: u64) with Inline cap(io) -> u64 =
+    base + ptr_read_u64(base + 8 + idx * 16)
+
+fn out_reset() cap(io) -> u64 =
+    g_out_pos[0] = 0
+    g_out_pos[1] = 0
+    0
+
+fn out_append(src: u64, nbytes: u64) cap(io) -> u64 =
+    let bi: u64 = g_out_pos[0]
+    let pos: u64 = g_out_pos[1]
+    if bi >= 60 or pos + nbytes > 262144 { return 0 }
+    let dst: u64 = ptr_of(g_out_data) + pos
+    let i: u64 = 0
+    loop {
+        if i >= nbytes { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    g_out_hdr[1 + bi * 2] = pos
+    g_out_hdr[2 + bi * 2] = nbytes
+    g_out_pos[0] = bi + 1
+    g_out_pos[1] = pos + nbytes
+    1
+
+fn out_write_file(path_cstr: u64) cap(io) -> i64 =
+    let n_blk: u64 = g_out_pos[0]
+    let data_len: u64 = g_out_pos[1]
+    g_out_hdr[0] = n_blk
+    let hdr_bytes: u64 = 8 + n_blk * 16
+    // Adjust offsets to be relative to file start
+    let i: u64 = 0
+    loop {
+        if i >= n_blk { break }
+        g_out_hdr[1 + i * 2] = g_out_hdr[1 + i * 2] + hdr_bytes
+        i = i + 1
+    }
+    // O_WRONLY | O_CREAT | O_TRUNC = 1 | 64 | 512 = 577, mode 0644 = 420
+    let fd: i64 = sys_open_file(path_cstr, 577, 420)
+    if fd < 0 { return -1 }
+    let w1: i64 = sys_write_buf(fd, ptr_of(g_out_hdr), 0, hdr_bytes)
+    let w2: i64 = sys_write_buf(fd, ptr_of(g_out_data), 0, data_len)
+    _ = sys_close(fd)
+    if w1 != i64(hdr_bytes) or w2 != i64(data_len) { return -2 }
+    0
+
+// ---------------------------------------------------------------------------
+// 1. Standalone Built-In Sanity Checks (Wall-1, FP8, BF16, tanh, GeGLU, etc.)
+// ---------------------------------------------------------------------------
+fn run_standalone_checks() cap(io) -> i64 =
+    // Wall-1 bounds helper checks
+    if st_range_ok(10, 5, 15) != 1 { return 1 }
+    if st_range_ok(10, 6, 15) != 0 { return 2 }
+    if st_span_ok(100, 10, 50, 200) != 1 { return 3 }
+    if st_span_ok(100, 50, 10, 200) != 0 { return 4 }
+    if st_span_ok(100, 0, 101, 200) != 0 { return 5 }
+
+    // BF16 round-trip
+    if bf16_to_f32(f32_to_bf16(1.5)) != 1.5 { return 6 }
+    if bf16_to_f32(f32_to_bf16(-3.25)) != -3.25 { return 7 }
+
+    // FP8 E4M3FN exact values: 0x38 = 1.0, 0x3C = 1.5, 0x7E = 448.0, 0xC0 = -2.0
+    if qext_fp8_e4m3_lut[0x38] != 1.0 { return 8 }
+    if qext_fp8_e4m3_lut[0x3C] != 1.5 { return 9 }
+    if qext_fp8_e4m3_lut[0x7E] != 448.0 { return 10 }
+    if qext_fp8_e4m3_lut[0xC0] != -2.0 { return 11 }
+    if f32_to_fp8_e4m3(1.5) != 0x3C { return 12 }
+    if f32_to_fp8_e4m3(-2.0) != 0xC0 { return 13 }
+    if f32_to_fp8_e4m3(1000.0) != 0x7E { return 14 }
+
+    // Vectorized tanh & scalar tanh agreement (< 1e-6)
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        g_tmp1[i] = f32(i64(i) - 8) * 0.75
+        i = i + 1
+    }
+    _ = tanh_vec_f32(ptr_of(g_tmp2), ptr_of(g_tmp1), 16)
+    i = 0
+    loop {
+        if i >= 16 { break }
+        let ref_t: f32 = tanh_f32(g_tmp1[i])
+        if abs_f32(g_tmp2[i] - ref_t) > 1.0e-5 { return 15 }
+        i = i + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 2. Full PyTorch Fixture Cross-Check Runner
+// ---------------------------------------------------------------------------
+fn run_pytorch_fixtures(dir_p: u64, dir_n: u64) cap(io) -> i64 =
+    _ = out_reset()
+
+    // Open fixtures.bin via mmap
+    let fpath: u64 = join_path(dir_p, dir_n, ptr_of(F_FIX), F_FIX.len)
+    let fd: i64 = sys_open_file(fpath, 0, 0)
+    if fd < 0 { return 100 }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 64 { _ = sys_close(fd); return 101 }
+    let fsz: u64 = u64(fsz_i)
+    let mapped: i64 = sys_mmap_ro_file(fd, fsz)
+    if mapped < 0 { _ = sys_close(fd); return 102 }
+    let base: u64 = u64(mapped)
+
+    // Block 0: Full 256-entry FP8 E4M3FN LUT (256 f32 = 1024 B)
+    _ = out_append(ptr_of(qext_fp8_e4m3_lut), 1024)
+
+    // Block 1 & 2: Q4_K exact dequant (4x512 f32) + VNNI matvec (4 f32 exact-x, 4 f32 rand-x)
+    let p_q4k: u64 = fix_entry_ptr(base, 0)
+    let p_x512: u64 = fix_entry_ptr(base, 3)
+    let p_x512r: u64 = fix_entry_ptr(base, 4)
+    let r: u64 = 0
+    loop {
+        if r >= 4 { break }
+        _ = dequant_q4_k_row(p_q4k + r * 288, 512, ptr_of(g_deq) + r * 2048)
+        r = r + 1
+    }
+    _ = out_append(ptr_of(g_deq), 4 * 512 * 4)
+    _ = quantize_f32_to_q8_1(p_x512, ptr_of(g_x_qs), ptr_of(g_x_ds), 512)
+    _ = gemv_q4_k_chunk(p_q4k, ptr_of(g_x_qs), ptr_of(g_x_ds), ptr_of(g_tmp1), 0, 4, 2)
+    _ = out_append(ptr_of(g_tmp1), 16)
+
+    // Block 3 & 4: Q5_K exact dequant (4x512 f32) + VNNI matvec (4 f32)
+    let p_q5k: u64 = fix_entry_ptr(base, 1)
+    r = 0
+    loop {
+        if r >= 4 { break }
+        _ = dequant_q5_k_row(p_q5k + r * 352, 512, ptr_of(g_deq) + r * 2048)
+        r = r + 1
+    }
+    _ = out_append(ptr_of(g_deq), 4 * 512 * 4)
+    _ = gemv_q5_k_chunk(p_q5k, ptr_of(g_x_qs), ptr_of(g_x_ds), ptr_of(g_tmp1), 0, 4, 2)
+    _ = out_append(ptr_of(g_tmp1), 16)
+
+    // Block 5 & 6: IQ4_XS exact dequant (4x512 f32) + vpshufb VNNI matvec (4 f32)
+    let p_iq4: u64 = fix_entry_ptr(base, 2)
+    r = 0
+    loop {
+        if r >= 4 { break }
+        _ = dequant_iq4_xs_row(p_iq4 + r * 272, 512, ptr_of(g_deq) + r * 2048)
+        r = r + 1
+    }
+    _ = out_append(ptr_of(g_deq), 4 * 512 * 4)
+    _ = gemv_iq4_xs_chunk(p_iq4, ptr_of(g_x_qs), ptr_of(g_x_ds), ptr_of(g_tmp1), 0, 4, 2)
+    _ = out_append(ptr_of(g_tmp1), 16)
+
+    // Block 7: Also test Q4_K / Q5_K / IQ4_XS on random Gaussian x_512_rand (12 f32)
+    _ = quantize_f32_to_q8_1(p_x512r, ptr_of(g_x_qs), ptr_of(g_x_ds), 512)
+    _ = gemv_q4_k_chunk(p_q4k, ptr_of(g_x_qs), ptr_of(g_x_ds), ptr_of(g_tmp1), 0, 4, 2)
+    _ = gemv_q5_k_chunk(p_q5k, ptr_of(g_x_qs), ptr_of(g_x_ds), ptr_of(g_tmp1) + 16, 0, 4, 2)
+    _ = gemv_iq4_xs_chunk(p_iq4, ptr_of(g_x_qs), ptr_of(g_x_ds), ptr_of(g_tmp1) + 32, 0, 4, 2)
+    _ = out_append(ptr_of(g_tmp1), 48)
+
+    // Block 8: BF16 matvec (8 rows x 256 cols -> 8 f32)
+    let p_x256: u64 = fix_entry_ptr(base, 8)
+    _ = gemv_bf16_chunk(fix_entry_ptr(base, 5), p_x256, ptr_of(g_tmp1), 0, 8, 256)
+    _ = out_append(ptr_of(g_tmp1), 32)
+
+    // Block 9: FP8 E4M3 matvec with per-row scales (8 rows x 256 cols -> 8 f32)
+    _ = gemv_fp8_e4m3_chunk(fix_entry_ptr(base, 6), fix_entry_ptr(base, 7), p_x256, ptr_of(g_tmp1), 0, 8, 256)
+    _ = out_append(ptr_of(g_tmp1), 32)
+
+    // Block 10: AWQ INT4 group-128 matvec (4 rows x 256 cols -> 4 f32)
+    _ = gemv_awq_g128_chunk(fix_entry_ptr(base, 9), fix_entry_ptr(base, 10), fix_entry_ptr(base, 11), p_x256, ptr_of(g_tmp1), 0, 4, 256)
+    _ = out_append(ptr_of(g_tmp1), 16)
+
+    // Block 11: GPTQ INT4 group-128 matvec (4 rows x 256 cols -> 4 f32)
+    _ = gemv_gptq_g128_chunk(fix_entry_ptr(base, 12), fix_entry_ptr(base, 13), fix_entry_ptr(base, 14), p_x256, ptr_of(g_tmp1), 0, 4, 256)
+    _ = out_append(ptr_of(g_tmp1), 16)
+
+    // Block 12: Q8_0 KV compression: [dot_q8, nbytes_q8_f32] + v_accum_q8 (128 f32) + raw kv_q8 (136 B)
+    let p_kvq: u64 = fix_entry_ptr(base, 15)
+    let p_kvk: u64 = fix_entry_ptr(base, 16)
+    let p_kvv: u64 = fix_entry_ptr(base, 17)
+    let q8_bytes: u64 = kv_quant_page_q8(p_kvk, ptr_of(g_kv_q8), 128)
+    let dot_q8: f32 = kv_dequant_dot_q8(p_kvq, ptr_of(g_kv_q8), 128)
+    _ = kv_quant_page_q8(p_kvv, ptr_of(g_kv_q8) + 256, 128)
+    for ii in 0..128 { g_tmp1[ii] = 0.0 }
+    _ = kv_v_accum_q8(ptr_of(g_tmp1), ptr_of(g_kv_q8) + 256, 0.75, 128)
+    g_tmp2[0] = dot_q8
+    g_tmp2[1] = f32(i64(q8_bytes))
+    _ = out_append(ptr_of(g_tmp2), 8)
+    _ = out_append(ptr_of(g_tmp1), 512)
+    _ = out_append(ptr_of(g_kv_q8), 136)
+
+    // Block 15: FP8 E4M3 KV compression (unscaled + scaled): [dot_unsc, dot_sc, scale, nbytes] + raw kv_fp8_unsc (128 B)
+    let fp8_bytes: u64 = kv_quant_page_fp8(p_kvk, ptr_of(g_kv_fp8), 0, 128)
+    let dot_fp8_u: f32 = kv_dequant_dot_fp8(p_kvq, ptr_of(g_kv_fp8), 1.0, 128)
+    _ = kv_quant_page_fp8(p_kvk, ptr_of(g_kv_fp8) + 256, ptr_of(g_kv_sc), 128)
+    let dot_fp8_s: f32 = kv_dequant_dot_fp8(p_kvq, ptr_of(g_kv_fp8) + 256, g_kv_sc[0], 128)
+    g_tmp2[0] = dot_fp8_u
+    g_tmp2[1] = dot_fp8_s
+    g_tmp2[2] = g_kv_sc[0]
+    g_tmp2[3] = f32(i64(fp8_bytes))
+    _ = out_append(ptr_of(g_tmp2), 16)
+    _ = out_append(ptr_of(g_kv_fp8), 128)
+
+    // Block 17: Real Hugging Face `.safetensors` + `config.json` verification!
+    let st_path: u64 = join_path(dir_p, dir_n, ptr_of(F_ST), F_ST.len)
+    if st_open_and_parse(st_path) != 0 { _ = sys_munmap(base, fsz); _ = sys_close(fd); return 110 }
+    let i_f32: i64 = st_find_tensor(ptr_of(T_F32), T_F32.len)
+    let i_f16: i64 = st_find_tensor(ptr_of(T_F16), T_F16.len)
+    let i_bf16: i64 = st_find_tensor(ptr_of(T_BF16), T_BF16.len)
+    let i_fp8: i64 = st_find_tensor(ptr_of(T_FP8), T_FP8.len)
+    let i_i32: i64 = st_find_tensor(ptr_of(T_I32), T_I32.len)
+    let i_u8: i64 = st_find_tensor(ptr_of(T_U8), T_U8.len)
+    if i_f32 < 0 or i_f16 < 0 or i_bf16 < 0 or i_fp8 < 0 or i_i32 < 0 or i_u8 < 0 {
+        _ = st_close(); _ = sys_munmap(base, fsz); _ = sys_close(fd); return 111
+    }
+    g_st_meta[0] = st_tensor_count()
+    g_st_meta[1] = st_tensor_dtype(u64(i_f32))
+    g_st_meta[2] = st_tensor_dtype(u64(i_f16))
+    g_st_meta[3] = st_tensor_dtype(u64(i_bf16))
+    g_st_meta[4] = st_tensor_dtype(u64(i_fp8))
+    g_st_meta[5] = st_tensor_dtype(u64(i_i32))
+    g_st_meta[6] = st_tensor_dtype(u64(i_u8))
+    g_st_meta[7] = st_tensor_dim(u64(i_f32), 0)
+    g_st_meta[8] = st_tensor_dim(u64(i_f32), 1)
+    g_st_meta[9] = st_tensor_nbytes(u64(i_bf16))
+    // Read actual zero-copy tensor payloads to verify exact values!
+    let f32_sum: f32 = 0.0
+    let pf32: u64 = st_tensor_ptr(u64(i_f32))
+    for k in 0..12 { f32_sum = f32_sum + bits_to_f32(u32(ptr_read_u32(pf32 + (k << 2)))) }
+    g_st_meta[10] = u64(f32_to_bits(f32_sum))
+    let pbf16: u64 = st_tensor_ptr(u64(i_bf16))
+    let bf16_sum: f32 = 0.0
+    for k in 0..8 { bf16_sum = bf16_sum + bf16_to_f32(u16(ptr_read_u16(pbf16 + (k << 1)))) }
+    g_st_meta[11] = u64(f32_to_bits(bf16_sum))
+    g_st_meta[12] = u64(ptr_read_u32(st_tensor_ptr(u64(i_i32)) + 8))
+    g_st_meta[13] = u64(ptr_read_u8(st_tensor_ptr(u64(i_u8)) + 3))
+    _ = st_close()
+    _ = out_append(ptr_of(g_st_meta), 14 * 8)
+
+    // Block 18: Hugging Face config.json parsed fields (hf_cfg[0..23] = 23 u64s)
+    let cfg_path: u64 = join_path(dir_p, dir_n, ptr_of(F_CFG), F_CFG.len)
+    if hf_config_parse_file(cfg_path) != 0 { _ = sys_munmap(base, fsz); _ = sys_close(fd); return 112 }
+    _ = out_append(ptr_of(hf_cfg), 23 * 8)
+
+    // Block 19 & 20: MoE Softmax (Mixtral/Qwen3-MoE, top_k=2) AND Sigmoid+Bias+SharedExpert (DeepSeek-V3, top_k=2)
+    let p_mx: u64 = fix_entry_ptr(base, 18)
+    let p_mwr: u64 = fix_entry_ptr(base, 19)
+    let p_mb: u64 = fix_entry_ptr(base, 20)
+    let p_mwg: u64 = fix_entry_ptr(base, 21)
+    let p_mwu: u64 = fix_entry_ptr(base, 22)
+    let p_mwd: u64 = fix_entry_ptr(base, 23)
+    _ = moe_router_logits_f32(p_mx, p_mwr, 8, 32, ptr_of(g_tmp4))
+    _ = moe_router_topk(ptr_of(g_tmp4), 0, 8, 2, 0, 1, 1.0, ptr_of(g_ids_u32), ptr_of(g_kv_sc))
+    _ = moe_dispatch_swiglu_f32(p_mx, ptr_of(g_tmp1), ptr_of(g_ids_u32), ptr_of(g_kv_sc), 2, 32, 64,
+                                p_mwg, p_mwu, p_mwd, ptr_of(g_tmp2), ptr_of(g_tmp3), ptr_of(g_deq))
+    _ = out_append(ptr_of(g_tmp1), 32 * 4)
+
+    _ = moe_router_topk(ptr_of(g_tmp4), p_mb, 8, 2, 1, 1, 2.5, ptr_of(g_ids_u32), ptr_of(g_kv_sc))
+    _ = moe_dispatch_swiglu_f32(p_mx, ptr_of(g_tmp1), ptr_of(g_ids_u32), ptr_of(g_kv_sc), 2, 32, 64,
+                                p_mwg, p_mwu, p_mwd, ptr_of(g_tmp2), ptr_of(g_tmp3), ptr_of(g_deq))
+    _ = moe_add_shared_expert_f32(p_mx, ptr_of(g_tmp1), 32, 48,
+                                  fix_entry_ptr(base, 24), fix_entry_ptr(base, 25), fix_entry_ptr(base, 26),
+                                  ptr_of(g_tmp2), ptr_of(g_tmp3), ptr_of(g_deq))
+    _ = out_append(ptr_of(g_tmp1), 32 * 4)
+
+    // Block 21: DeepSeek-V3 MLA (compress 6 tokens into cache -> matrix-absorbed attention!)
+    let p_mlax: u64 = fix_entry_ptr(base, 27)
+    let p_dkv: u64 = fix_entry_ptr(base, 28)
+    let p_kvn: u64 = fix_entry_ptr(base, 29)
+    let p_kr: u64 = fix_entry_ptr(base, 30)
+    let p_cos: u64 = fix_entry_ptr(base, 31)
+    let p_sin: u64 = fix_entry_ptr(base, 32)
+    let t: u64 = 0
+    loop {
+        if t >= 6 { break }
+        _ = mla_compress_kv_to_cache(p_mlax + t * 256, p_dkv, p_kvn, p_kr,
+                                     p_cos + t * 32, p_sin + t * 32, ptr_of(g_mla_cache), t,
+                                     64, 32, 16, 1.0e-6, 1, ptr_of(g_tmp2))
+        t = t + 1
+    }
+    _ = mla_attn_head_absorbed(fix_entry_ptr(base, 33), fix_entry_ptr(base, 34),
+                               fix_entry_ptr(base, 35), fix_entry_ptr(base, 36),
+                               ptr_of(g_mla_cache), 6, 32, 24, 16, 32,
+                               ptr_of(g_tmp1), ptr_of(g_tmp2), ptr_of(g_tmp3))
+    _ = out_append(ptr_of(g_tmp1), 32 * 4)
+
+    // Block 22, 23, 24: Gemma 2/3 GeGLU (64 f32), Final Logit Softcap (64 f32), Sliding-Window Attn (32 f32)
+    _ = arch_copy_f32(ptr_of(g_tmp1), fix_entry_ptr(base, 37), 64)
+    _ = gemma_geglu_f32(ptr_of(g_tmp1), fix_entry_ptr(base, 38), 64)
+    _ = out_append(ptr_of(g_tmp1), 64 * 4)
+
+    _ = arch_copy_f32(ptr_of(g_tmp1), fix_entry_ptr(base, 39), 64)
+    _ = gemma_softcap_f32(ptr_of(g_tmp1), 64, 30.0)
+    _ = out_append(ptr_of(g_tmp1), 64 * 4)
+
+    _ = gemma_sliding_window_attn_head(fix_entry_ptr(base, 40), fix_entry_ptr(base, 41), fix_entry_ptr(base, 42),
+                                       ptr_of(g_tmp1), 11, 12, 32, 4, 50.0)
+    _ = out_append(ptr_of(g_tmp1), 32 * 4)
+
+    // Block 25, 26: Phi-3/4 QKV unpack (Q+K+V contiguous) & Fused gate_up -> SwiGLU
+    _ = phi3_unpack_qkv_f32(fix_entry_ptr(base, 43), ptr_of(g_tmp1), ptr_of(g_tmp2), ptr_of(g_tmp3), 32, 16, 3)
+    _ = out_append(ptr_of(g_tmp1), 3 * 32 * 4)
+    _ = out_append(ptr_of(g_tmp2), 3 * 16 * 4)
+    _ = out_append(ptr_of(g_tmp3), 3 * 16 * 4)
+    _ = phi3_fused_gate_up_swiglu_f32(fix_entry_ptr(base, 44), ptr_of(g_tmp1), 24, 3)
+    _ = out_append(ptr_of(g_tmp1), 3 * 24 * 4)
+
+    // Block 29: VLM Patch Embed (3x28x28, P=14 -> 4x32) + 2-layer GELU MLP (4x48) + Splice into 5 text tokens -> 8x48!
+    let np: u64 = vlm_patch_embed_2d(fix_entry_ptr(base, 45), fix_entry_ptr(base, 46), fix_entry_ptr(base, 47),
+                                     ptr_of(g_tmp1), 3, 28, 28, 14, 32, ptr_of(g_deq))
+    if np != 4 { _ = sys_munmap(base, fsz); _ = sys_close(fd); return 120 }
+    _ = vlm_mm_projector_mlp(ptr_of(g_tmp1), 4, 32, 48,
+                             fix_entry_ptr(base, 48), fix_entry_ptr(base, 49),
+                             fix_entry_ptr(base, 50), fix_entry_ptr(base, 51),
+                             ptr_of(g_tmp2), ptr_of(g_tmp3))
+    let total_toks: u64 = vlm_splice_image_tokens(fix_entry_ptr(base, 52), 5, ptr_of(g_tmp2), 4, 2, 1, 48, ptr_of(g_tmp4))
+    if total_toks != 8 { _ = sys_munmap(base, fsz); _ = sys_close(fd); return 121 }
+    _ = out_append(ptr_of(g_tmp4), 8 * 48 * 4)
+
+    // Block 30: Dynamic Multi-LoRA Hot-Swapping (zero-copy mmap F32 + F16 adapters in mixed batch!)
+    _ = lora_init()
+    let lp1: u64 = join_path(dir_p, dir_n, ptr_of(F_LORA1), F_LORA1.len)
+    if lora_register_safetensors(101, lp1, ptr_of(T_LORA_A), T_LORA_A.len, ptr_of(T_LORA_B), T_LORA_B.len, 16.0) < 0 {
+        _ = sys_munmap(base, fsz); _ = sys_close(fd); return 130
+    }
+    let lp2: u64 = join_path(dir_p, dir_n, ptr_of(F_LORA2), F_LORA2.len)
+    if lora_register_safetensors(202, lp2, ptr_of(T_LORA_A), T_LORA_A.len, ptr_of(T_LORA_B), T_LORA_B.len, 8.0) < 0 {
+        _ = sys_munmap(base, fsz); _ = sys_close(fd); return 131
+    }
+    _ = arch_copy_f32(ptr_of(g_tmp1), fix_entry_ptr(base, 54), 4 * 32)
+    g_ids_u64[0] = 101
+    g_ids_u64[1] = 0
+    g_ids_u64[2] = 202
+    g_ids_u64[3] = 101
+    let applied: u64 = lora_apply_delta_batch(ptr_of(g_ids_u64), fix_entry_ptr(base, 53), ptr_of(g_tmp1), 4, 64, 32, ptr_of(g_tmp2))
+    if applied != 3 { _ = sys_munmap(base, fsz); _ = sys_close(fd); return 132 }
+    _ = out_append(ptr_of(g_tmp1), 4 * 32 * 4)
+    _ = lora_unregister_adapter(101)
+    _ = lora_unregister_adapter(202)
+
+    _ = sys_munmap(base, fsz)
+    _ = sys_close(fd)
+
+    let opath: u64 = join_path(dir_p, dir_n, ptr_of(F_OUT), F_OUT.len)
+    if out_write_file(opath) != 0 { return 140 }
+
+    _ = io_put_bytes(ptr_of(S_FIX_OK), S_FIX_OK.len)
+    _ = io_put_u64(g_out_pos[0])
+    _ = io_nl()
+    0
+
+// ---------------------------------------------------------------------------
+// 3. Single-Thread Micro-Benchmarks (512 x 1024 Matvec & KV Scan: MOPS & MB/s)
+// ---------------------------------------------------------------------------
+fn print_bench(name_p: u64, name_n: u64, dt_ns: u64, total_ops: u64, total_bytes: u64) cap(io) -> u64 =
+    let us: u64 = if dt_ns >= 1000 { dt_ns / 1000 } else { 1 }
+    let mops: u64 = (total_ops * 1000) / (if dt_ns > 0 { dt_ns } else { 1 })
+    let mbs: u64 = (total_bytes * 1000) / (if dt_ns > 0 { dt_ns } else { 1 })
+    _ = io_put_bytes(ptr_of(S_BENCH), S_BENCH.len)
+    _ = io_put_bytes(name_p, name_n)
+    _ = io_put_bytes(ptr_of(S_NS), S_NS.len)
+    _ = io_put_u64(us)
+    _ = io_put_bytes(ptr_of(S_MOPS), S_MOPS.len)
+    _ = io_put_u64(mops)
+    _ = io_put_bytes(ptr_of(S_MBS), S_MBS.len)
+    _ = io_put_u64(mbs)
+    _ = io_nl()
+    0
+
+fn run_benchmarks() cap(io) -> u64 =
+    // Initialize non-zero activations & weights
+    let i: u64 = 0
+    loop {
+        if i >= 1024 { break }
+        b_x_f32[i] = f32(i64((i % 17)) - 8) * 0.125
+        i = i + 1
+    }
+    _ = quantize_f32_to_q8_1(ptr_of(b_x_f32), ptr_of(b_x_qs), ptr_of(b_x_ds), 1024)
+    let pw: u64 = ptr_of(b_w_buf)
+    i = 0
+    loop {
+        if i >= 1048576 { break }
+        // Bytes in [0x38..0x3F]: valid normal BF16, FP16 scales, FP8 E4M3FN, and Q8_0 (zero denormals!)
+        _ = ptr_write_u8(pw + i, 0x38 | ((i * 37 + 13) & 7))
+        i = i + 1
+    }
+    let iters: u64 = 200
+    let ops_per: u64 = 512 * 1024 * 2 // 2*N*K FLOPs/OPs per GEMV
+
+    // 1. Q4_K (512 x 1024: 4 superblocks/row = 576 B/row = 294912 B)
+    let t0: u64 = now_ns()
+    let it: u64 = 0
+    loop {
+        if it >= iters { break }
+        _ = gemv_q4_k_chunk(pw, ptr_of(b_x_qs), ptr_of(b_x_ds), ptr_of(b_y_f32), 0, 512, 4)
+        it = it + 1
+    }
+    let t1: u64 = now_ns()
+    _ = print_bench(ptr_of(N_Q4K), N_Q4K.len, t1 - t0, iters * ops_per, iters * 512 * 576)
+
+    // 2. Q5_K (512 x 1024: 4 superblocks/row = 704 B/row = 360448 B)
+    t0 = now_ns()
+    it = 0
+    loop {
+        if it >= iters { break }
+        _ = gemv_q5_k_chunk(pw, ptr_of(b_x_qs), ptr_of(b_x_ds), ptr_of(b_y_f32), 0, 512, 4)
+        it = it + 1
+    }
+    t1 = now_ns()
+    _ = print_bench(ptr_of(N_Q5K), N_Q5K.len, t1 - t0, iters * ops_per, iters * 512 * 704)
+
+    // 3. IQ4_XS (512 x 1024: 4 superblocks/row = 544 B/row = 278528 B)
+    t0 = now_ns()
+    it = 0
+    loop {
+        if it >= iters { break }
+        _ = gemv_iq4_xs_chunk(pw, ptr_of(b_x_qs), ptr_of(b_x_ds), ptr_of(b_y_f32), 0, 512, 4)
+        it = it + 1
+    }
+    t1 = now_ns()
+    _ = print_bench(ptr_of(N_IQ4XS), N_IQ4XS.len, t1 - t0, iters * ops_per, iters * 512 * 544)
+
+    // 4. BF16 (512 x 1024: 2048 B/row = 1048576 B)
+    t0 = now_ns()
+    it = 0
+    loop {
+        if it >= iters { break }
+        _ = gemv_bf16_chunk(pw, ptr_of(b_x_f32), ptr_of(b_y_f32), 0, 512, 1024)
+        it = it + 1
+    }
+    t1 = now_ns()
+    _ = print_bench(ptr_of(N_BF16), N_BF16.len, t1 - t0, iters * ops_per, iters * 512 * 2048)
+
+    // 5. FP8 E4M3 (512 x 1024: 1024 B/row = 524288 B)
+    t0 = now_ns()
+    it = 0
+    loop {
+        if it >= iters { break }
+        _ = gemv_fp8_e4m3_chunk(pw, 0, ptr_of(b_x_f32), ptr_of(b_y_f32), 0, 512, 1024)
+        it = it + 1
+    }
+    t1 = now_ns()
+    _ = print_bench(ptr_of(N_FP8), N_FP8.len, t1 - t0, iters * ops_per, iters * 512 * 1024)
+
+    // 6. Q8_0 KV-Cache Dot Scan (4096 tokens x head_dim=128 = 524288 elems, 136 B/tok = 557056 B)
+    t0 = now_ns()
+    let acc_kv: f32 = 0.0
+    it = 0
+    loop {
+        if it >= iters { break }
+        let tok: u64 = 0
+        loop {
+            if tok >= 4096 { break }
+            acc_kv = acc_kv + kv_dequant_dot_q8(ptr_of(b_x_f32), pw + tok * 136, 128)
+            tok = tok + 1
+        }
+        it = it + 1
+    }
+    t1 = now_ns()
+    b_y_f32[0] = acc_kv
+    _ = print_bench(ptr_of(N_Q8KV), N_Q8KV.len, t1 - t0, iters * 4096 * 128 * 2, iters * 4096 * 136)
+
+    // 7. FP8 E4M3 KV-Cache Dot Scan (4096 tokens x head_dim=128 = 524288 B)
+    t0 = now_ns()
+    acc_kv = 0.0
+    it = 0
+    loop {
+        if it >= iters { break }
+        let tok: u64 = 0
+        loop {
+            if tok >= 4096 { break }
+            acc_kv = acc_kv + kv_dequant_dot_fp8(ptr_of(b_x_f32), pw + tok * 128, 1.0, 128)
+            tok = tok + 1
+        }
+        it = it + 1
+    }
+    t1 = now_ns()
+    b_y_f32[1] = acc_kv
+    _ = print_bench(ptr_of(N_FP8KV), N_FP8KV.len, t1 - t0, iters * 4096 * 128 * 2, iters * 4096 * 128)
+    0
+
+fn main() cap(io) -> i64 =
+    _ = arch_ext_init()
+    let rc0: i64 = run_standalone_checks()
+    if rc0 != 0 { return fail(rc0) }
+
+    let alen: i64 = sys_argv_copy(1, g_dir, 500)
+    if alen > 0 {
+        g_dir[u64(alen)] = 0
+        let rc1: i64 = run_pytorch_fixtures(ptr_of(g_dir), u64(alen))
+        if rc1 != 0 { return fail(rc1) }
+    }
+
+    _ = run_benchmarks()
+    _ = io_put_bytes(ptr_of(S_PASS), S_PASS.len)
+    _ = io_flush()
+    0

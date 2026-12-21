@@ -1,0 +1,253 @@
+// ===========================================================================
+// Velvet-LLM Wall-1 SMT-Proved PagedAttention & Multi-Tenant Isolation Core
+// (`src/paged_kv_proof.vlv`) — 100% Pure Velvet (ZERO `cap(io)`, ZERO `--allow-cap`!)
+// ---------------------------------------------------------------------------
+// Verifies with `velvetc --check` AND `velvetc --cert --allow-syscalls 231`:
+//   1. Physical block IDs strictly in `0..MAX_BLOCKS` (zero OOB KV access)
+//      + `opaque PhysBlock` sealing so unvalidated IDs cannot be forged.
+//   2. Refcounts never underflow, free-count conservation
+//      (`allocated + free == total`), and freed blocks (`ref == 0`) cannot
+//      remain readable/mapped.
+//   3. Multi-tenant prefix-cache isolation: Tenant A's cached block can NEVER
+//      match or leak into Tenant B's lookup (`tenant_a != tenant_b => match == 0`).
+//   4. Wall-2 `.secret` constant-time tenant key derivation & tag comparison
+//      (zero secret-dependent branches, divisions, or shifts).
+//   5. Anti-vacuity existential `witness` checks inside custom `modifier`s so
+//      none of the laws can hold vacuously by dead branches or constant collapse.
+// ===========================================================================
+
+// Sealed physical block handle: only `trust(PhysBlock)` gatekeepers may mint one.
+opaque PhysBlock = u64
+
+// ---------------------------------------------------------------------------
+// 1. Custom Velvet Modifiers (`ensures` + `law` + anti-vacuity `witness`)
+// ---------------------------------------------------------------------------
+
+// Proves physical block addressing is strictly in-bounds and never overflows
+// byte offset calculation `phys_id * block_bytes`.
+modifier SoundBlockBounds() {
+    ensures result <= 1
+    law valid_implies_in_range(phys_id: u64, max_blocks: u64)
+        requires proceed(phys_id, max_blocks) == 1
+        : phys_id < max_blocks and max_blocks > 0
+    law oob_always_rejected(phys_id: u64, max_blocks: u64)
+        requires phys_id >= max_blocks
+        : proceed(phys_id, max_blocks) == 0
+    witness accepts_valid_block(phys_id: u64, max_blocks: u64):
+        proceed(phys_id, max_blocks) == 1
+    witness rejects_oob_block(phys_id: u64, max_blocks: u64):
+        proceed(phys_id, max_blocks) == 0
+}
+
+// Proves KV byte-offset calculation never overflows and stays strictly below pool_bytes.
+modifier SoundKvByteOffset() {
+    law offset_within_pool(phys_id: u64 in 0..4095, tok_in_blk: u64 in 0..15)
+        : proceed(phys_id, tok_in_blk) < 4096 * 16 * 1024
+    witness hits_zero_offset(phys_id: u64 in 0..4095, tok_in_blk: u64 in 0..15):
+        proceed(phys_id, tok_in_blk) == 0
+    witness hits_nonzero_offset(phys_id: u64 in 0..4095, tok_in_blk: u64 in 0..15):
+        proceed(phys_id, tok_in_blk) > 0
+}
+
+// Proves refcount decrement never underflows and correctly reports reclamation.
+modifier SoundRefcountDec() {
+    law no_underflow_on_zero():
+        proceed(0) == 0
+    law positive_decrements_by_one(rc: u64 in 1..65535):
+        proceed(rc) == rc - 1
+    law never_exceeds_input(rc: u64 in 0..65535):
+        proceed(rc) <= rc
+    witness reaches_reclaim(rc: u64 in 1..65535):
+        proceed(rc) == 0
+    witness reaches_still_shared(rc: u64 in 1..65535):
+        proceed(rc) > 0
+}
+
+// Proves freed blocks (`rc == 0`) or OOB blocks can NEVER be read/mapped.
+modifier SoundMappedGuard() {
+    ensures result <= 1
+    law freed_cannot_be_mapped(phys_id: u64, max_blocks: u64):
+        proceed(phys_id, 0, max_blocks) == 0
+    law oob_cannot_be_mapped(phys_id: u64, rc: u64, max_blocks: u64)
+        requires phys_id >= max_blocks
+        : proceed(phys_id, rc, max_blocks) == 0
+    law mapped_requires_live_and_inbounds(phys_id: u64, rc: u64, max_blocks: u64)
+        requires proceed(phys_id, rc, max_blocks) == 1
+        : phys_id < max_blocks and rc > 0
+    witness allows_live_block(phys_id: u64, rc: u64, max_blocks: u64):
+        proceed(phys_id, rc, max_blocks) == 1
+    witness blocks_freed_block(phys_id: u64, rc: u64, max_blocks: u64):
+        proceed(phys_id, rc, max_blocks) == 0
+}
+
+// Proves multi-tenant prefix-cache isolation: Tenant A's cached block can NEVER
+// match or leak into Tenant B's lookup (`tenant_a != tenant_b => match == 0`).
+modifier SoundTenantIsolation() {
+    ensures result <= 1
+    law cross_tenant_never_matches(req_t: u64, node_t: u64, req_h: u64, node_h: u64, valid: u64)
+        requires req_t != node_t
+        : proceed(req_t, node_t, req_h, node_h, valid) == 0
+    law hash_mismatch_never_matches(req_t: u64, node_t: u64, req_h: u64, node_h: u64, valid: u64)
+        requires req_h != node_h
+        : proceed(req_t, node_t, req_h, node_h, valid) == 0
+    law invalid_entry_never_matches(req_t: u64, node_t: u64, req_h: u64, node_h: u64):
+        proceed(req_t, node_t, req_h, node_h, 0) == 0
+    law zero_tenant_never_matches(node_t: u64, req_h: u64, node_h: u64, valid: u64):
+        proceed(0, node_t, req_h, node_h, valid) == 0
+    witness same_tenant_hits(req_t: u64, node_t: u64, req_h: u64, node_h: u64, valid: u64):
+        proceed(req_t, node_t, req_h, node_h, valid) == 1
+    witness diff_tenant_blocked(req_t: u64, node_t: u64, req_h: u64, node_h: u64, valid: u64)
+        requires req_t != node_t and req_h == node_h and valid == 1
+        : proceed(req_t, node_t, req_h, node_h, valid) == 0
+}
+
+// Proves pool accounting conservation (`allocated + free == total`) on alloc/free.
+modifier SoundPoolConservation() {
+    law alloc_conserves_total(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 0..4096, total: u64 in 1..4096)
+        requires alloc_cnt + free_cnt == total and free_cnt > 0
+        : proceed(alloc_cnt, free_cnt, total) == total
+    law oom_conserves_total(alloc_cnt: u64 in 0..4096, total: u64 in 1..4096)
+        requires alloc_cnt == total
+        : proceed(alloc_cnt, 0, total) == total
+    witness alloc_succeeds_path(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 1..4096, total: u64 in 1..4096)
+        requires alloc_cnt + free_cnt == total
+        : proceed(alloc_cnt, free_cnt, total) == total
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure Wall-1 Proved Kernel Functions
+// ---------------------------------------------------------------------------
+
+fn kv_block_id_valid(phys_id: u64, max_blocks: u64) with SoundBlockBounds -> u64 =
+    if max_blocks > 0 and phys_id < max_blocks { 1 } else { 0 }
+
+// Sealed minting gatekeeper: returns `PhysBlock.seal(phys_id)` ONLY if valid,
+// otherwise seals sentinel `max_blocks`.
+fn kv_mint_phys_block(phys_id: u64, max_blocks: u64) trust(PhysBlock) -> PhysBlock
+    requires max_blocks > 0
+=
+    if kv_block_id_valid(phys_id, max_blocks) == 1 {
+        PhysBlock.seal(phys_id)
+    } else {
+        PhysBlock.seal(max_blocks)
+    }
+
+fn kv_is_valid_handle(h: PhysBlock, max_blocks: u64) -> u64
+    ensures result <= 1
+=
+    if PhysBlock.raw(h) < max_blocks { 1 } else { 0 }
+
+// Compute byte offset of token `tok_in_blk` inside physical block `phys_id`
+// (each token slot = 1024 B stride unit, 16 tokens/block, max 4096 blocks).
+fn kv_block_byte_offset(phys_id: u64 in 0..4095, tok_in_blk: u64 in 0..15) with SoundKvByteOffset -> u64 =
+    (phys_id * 16 + tok_in_blk) * 1024
+
+// Refcount increment (saturates at 65535 so it can never overflow).
+fn kv_refcnt_inc(rc: u64 in 0..65535) -> u64
+    ensures result >= rc and result <= 65535
+=
+    if rc < 65535 { rc + 1 } else { 65535 }
+
+// Refcount decrement (proved underflow-free).
+fn kv_refcnt_dec(rc: u64 in 0..65535) with SoundRefcountDec -> u64 =
+    if rc > 0 { rc - 1 } else { 0 }
+
+// Guard checked before any KV read/mapping dereference.
+fn kv_can_read_block(phys_id: u64, rc: u64, max_blocks: u64) with SoundMappedGuard -> u64 =
+    if max_blocks > 0 and phys_id < max_blocks and rc > 0 { 1 } else { 0 }
+
+// Pure scalar pool transition helpers (composable inside Wall-1 laws & modifiers,
+// and 100% liftable by Wall-3 `vlv_x86_tv` ELF64 translation validation!)
+fn kv_alloc_can_alloc(free_cnt: u64 in 0..4096) -> u64
+    ensures result <= 1
+=
+    if free_cnt > 0 { 1 } else { 0 }
+
+fn kv_alloc_next_alloc(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 0..4096, total: u64 in 1..4096) -> u64
+    requires alloc_cnt + free_cnt == total
+    ensures result <= total
+=
+    if free_cnt > 0 { alloc_cnt + 1 } else { alloc_cnt }
+
+fn kv_alloc_next_free(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 0..4096, total: u64 in 1..4096) -> u64
+    requires alloc_cnt + free_cnt == total
+    ensures result <= total
+=
+    if free_cnt > 0 { free_cnt - 1 } else { free_cnt }
+
+fn kv_free_reclaims(alloc_cnt: u64 in 0..4096, old_rc: u64 in 0..65535) -> u64
+    ensures result <= 1
+=
+    if old_rc == 1 and alloc_cnt > 0 { 1 } else { 0 }
+
+fn kv_free_next_alloc(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 0..4096, total: u64 in 1..4096, old_rc: u64 in 0..65535) -> u64
+    requires alloc_cnt + free_cnt == total
+    ensures result <= total
+=
+    if old_rc == 1 and alloc_cnt > 0 { alloc_cnt - 1 } else { alloc_cnt }
+
+fn kv_free_next_free(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 0..4096, total: u64 in 1..4096, old_rc: u64 in 0..65535) -> u64
+    requires alloc_cnt + free_cnt == total
+    ensures result <= total
+=
+    if old_rc == 1 and alloc_cnt > 0 { free_cnt + 1 } else { free_cnt }
+
+// Conservation check helper wearing `SoundPoolConservation`.
+fn kv_alloc_total_after(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 0..4096, total: u64 in 1..4096) with SoundPoolConservation -> u64
+    requires alloc_cnt + free_cnt == total
+=
+    kv_alloc_next_alloc(alloc_cnt, free_cnt, total) + kv_alloc_next_free(alloc_cnt, free_cnt, total)
+
+fn kv_free_total_after(alloc_cnt: u64 in 0..4096, free_cnt: u64 in 0..4096, total: u64 in 1..4096, old_rc: u64 in 0..65535) -> u64
+    requires alloc_cnt + free_cnt == total
+    ensures result == total
+=
+    kv_free_next_alloc(alloc_cnt, free_cnt, total, old_rc) + kv_free_next_free(alloc_cnt, free_cnt, total, old_rc)
+
+// Multi-tenant radix prefix-cache match gatekeeper.
+// Tenant 0 is reserved/unauthenticated and can NEVER match a cached block.
+fn kv_prefix_match_ok(req_t: u64, node_t: u64, req_h: u64, node_h: u64, valid: u64) with SoundTenantIsolation -> u64 =
+    if valid == 1 and req_t != 0 and req_t == node_t and req_h == node_h { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 3. Top-Level Algebraic Laws (Conservation, Round-Trip, Non-Interference)
+// ---------------------------------------------------------------------------
+
+law kv_alloc_then_free_restores_counts(alloc_cnt: u64 in 0..4095, free_cnt: u64 in 1..4096, total: u64 in 1..4096)
+    requires alloc_cnt + free_cnt == total
+    : kv_free_total_after(alloc_cnt + 1, free_cnt - 1, total, 1) == total
+
+law kv_shared_decref_does_not_free_pool(alloc_cnt: u64 in 1..4096, free_cnt: u64 in 0..4095, total: u64 in 1..4096, rc: u64 in 2..65535)
+    requires alloc_cnt + free_cnt == total
+    : kv_refcnt_dec(rc) >= 1 and kv_can_read_block(0, kv_refcnt_dec(rc), total) == 1
+
+law kv_last_decref_unmaps_block(phys_id: u64 in 0..4095, max_blocks: u64 in 1..4096):
+    kv_can_read_block(phys_id, kv_refcnt_dec(1), max_blocks) == 0
+
+law kv_mint_oob_is_never_valid(phys_id: u64, max_blocks: u64 in 1..4096)
+    requires phys_id >= max_blocks
+    : kv_is_valid_handle(kv_mint_phys_block(phys_id, max_blocks), max_blocks) == 0
+
+law kv_mint_inbounds_is_valid(phys_id: u64, max_blocks: u64 in 1..4096)
+    requires phys_id < max_blocks
+    : kv_is_valid_handle(kv_mint_phys_block(phys_id, max_blocks), max_blocks) == 1
+
+// ---------------------------------------------------------------------------
+// 4. Wall-2 `.secret` Constant-Time Tenant Key Mixing & Tag Comparison
+// ---------------------------------------------------------------------------
+// No branches, no `/`, no `%`, no secret shift amounts! Proved constant-time
+// by Velvet Wall-2 taint analysis!
+
+fn ct_tenant_tag(tenant_secret: u64.secret, prefix_hash: u64.secret) -> u64.secret =
+    let mixed: u64.secret = tenant_secret ^ prefix_hash
+    let s1: u64.secret = mixed ^ (mixed >> 33)
+    let s2: u64.secret = s1 ^ (s1 >> 17)
+    s2 ^ (tenant_secret >> 7)
+
+// Branchless constant-time difference indicator: 0 iff a == b, non-zero otherwise.
+fn ct_secret_diff(a: u64.secret, b: u64.secret) -> u64.secret =
+    a ^ b
+
+// Constant-time select: when `mask` is 0 returns `b`, when `mask` is all-1s returns `a`.
+fn ct_secret_select(mask: u64.secret, a: u64.secret, b: u64.secret) -> u64.secret =
+    (a & mask) | (b & (mask ^ 0xFFFFFFFFFFFFFFFF))

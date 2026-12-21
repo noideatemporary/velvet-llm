@@ -1,0 +1,718 @@
+// ===========================================================================
+// Velvet-LLM Full OpenAI / vLLM API Parity & Constrained JSON FSM Test Suite
+// (`tests/test_openai_full.vlv`)
+// ---------------------------------------------------------------------------
+// Verifies:
+//   1. 4,096-connection `mmap` arena init & high-slot (0, 1000, 4095) access.
+//   2. Zero-alloc JSON-Schema Constrained Decoding FSM:
+//      - `{"name":"Paris","pop":2161000}` valid token stream & invalid rejections
+//      - Nested objects, typed arrays (`items`), `enum`, `boolean`, `number`, `required`
+//      - Vocab-masking latency across 50,000 AND 152,000 tokens (< 0.5 ms!)
+//   3. Full OpenAI request parsing: `stop` (string & array), `logprobs` +
+//      `top_logprobs`, `n`, 64-bit `seed`, signed `presence_penalty` &
+//      `frequency_penalty`, `stream_options.include_usage`, `response_format`
+//      (`json_object` & `json_schema` -> direct FSM compile!), `tools` /
+//      `tool_choice` (Hermes/Qwen2.5 injection + `<tool_call>` extraction),
+//      `lora` / `X-Lora-Adapter`, `/v1/embeddings`, and `/v1/rerank`.
+//   4. Live loopback TCP server:
+//      - HTTP/1.1 Keep-Alive reuse: 4 requests over ONE single TCP socket
+//        (`/health`, `/v1/chat/completions` ext w/ `tool_calls` + `logprobs` +
+//        `n=2`, `/v1/embeddings`, `/v1/rerank`)
+//      - Streaming SSE with `tool_calls` delta + `stream_options.include_usage`
+//        final usage chunk before `data: [DONE]\n\n`.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "../src/io_util.vlv"
+include "../src/paged_kv_proof.vlv"
+include "../src/paged_kv.vlv"
+include "../src/scheduler.vlv"
+include "../src/constrained_json.vlv"
+include "../src/http_server.vlv"
+
+// ---------------------------------------------------------------------------
+// Test Schemas, Requests & Expected Wire Fragments
+// ---------------------------------------------------------------------------
+
+const MODEL_ID: [u8] = "Qwen2.5-7B-Instruct-Q4_K_M"
+
+const SCH_CITY: [u8] = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"pop\":{\"type\":\"integer\"},\"country\":{\"type\":\"string\",\"enum\":[\"France\",\"Germany\",\"Japan\"]},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"capital\":{\"type\":\"boolean\"},\"score\":{\"type\":\"number\"}},\"required\":[\"name\",\"pop\"]}"
+
+// Valid token stream for `{"name":"Paris","pop":2161000}`
+const TOK_LBRACE: [u8] = "{"
+const TOK_KNAME:  [u8] = "\"name\""
+const TOK_COLQ:   [u8] = ":\""
+const TOK_PARIS:  [u8] = "Paris"
+const TOK_QCOMQ:  [u8] = "\",\""
+const TOK_KPOP:   [u8] = "pop"
+const TOK_QCOL:   [u8] = "\":"
+const TOK_NUM1:   [u8] = "2161"
+const TOK_NUM2:   [u8] = "000"
+const TOK_RBRACE: [u8] = "}"
+
+// Invalid tokens for negative FSM checks
+const BAD_ARR:    [u8] = "["
+const BAD_STR:    [u8] = "\"hello\""
+const BAD_KEY:    [u8] = "\"unknown\""
+const BAD_NUM:    [u8] = "123"
+const BAD_DOT:    [u8] = ".5"
+const BAD_COMMA:  [u8] = ","
+const BAD_ENUM:   [u8] = "\"Italy\""
+
+// Extended valid JSON covering enum, array items, boolean, number
+const FULL_CITY_JSON: [u8] = "{\"name\":\"Paris\",\"pop\":2161000,\"country\":\"France\",\"tags\":[\"eu\",\"cap\"],\"capital\":true,\"score\":9.85}"
+const BAD_ARRAY_JSON: [u8] = "{\"name\":\"Paris\",\"pop\":2161000,\"tags\":[123]}"
+const PFX_ENUM:       [u8] = "{\"name\":\"Paris\",\"pop\":1,\"country\":"
+const OK_ENUM:        [u8] = "\"Japan\"}"
+const PFX_STR:        [u8] = "{\"name\":\""
+const MIN_JSON:       [u8] = "{\"name\":\"Paris\",\"pop\":2161000}"
+
+// Full OpenAI Chat Completions request exercising ALL new parameters
+const REQ_FULL_PARITY: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nX-Tenant-Id: 77\r\nX-Lora-Adapter: finance-v2\r\nContent-Length: 541\r\n\r\n{\"model\":\"Qwen2.5-7B\",\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}],\"max_tokens\":64,\"temperature\":0.6,\"top_p\":0.9,\"n\":3,\"seed\":9876543210123,\"presence_penalty\":0.65,\"frequency_penalty\":-0.35,\"logprobs\":true,\"top_logprobs\":5,\"stop\":[\"\\n\",\"END\",\"<|im_end|>\",\"###\"],\"stream\":false,\"stream_options\":{\"include_usage\":true},\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"city\",\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"pop\":{\"type\":\"integer\"}},\"required\":[\"name\",\"pop\"]}}},\"tool_choice\":\"auto\"}"
+
+// Chat request with `tools` + JSON `"lora"` override
+const REQ_TOOLS: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Length: 326\r\n\r\n{\"model\":\"Qwen2.5-7B\",\"lora\":\"coder-lora\",\"logprobs\":true,\"top_logprobs\":2,\"n\":2,\"messages\":[{\"role\":\"user\",\"content\":\"Check Paris weather\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}],\"tool_choice\":\"auto\"}"
+
+// Streaming SSE request with `stream_options.include_usage: true`
+const REQ_SSE_USAGE: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 135\r\n\r\n{\"model\":\"Qwen2.5-7B\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"Call weather tool\"}]}"
+
+// Keep-Alive `/health` request
+const REQ_HEALTH_KA: [u8] = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+
+// `POST /v1/embeddings` (array of 2 inputs, keep-alive)
+const REQ_EMBED_KA: [u8] = "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Length: 73\r\n\r\n{\"model\":\"bge-small-en\",\"input\":[\"velvet inference\",\"openai embeddings\"]}"
+
+// `POST /v1/rerank` (Cohere/vLLM format, final close on keep-alive socket)
+const REQ_RERANK_CLOSE: [u8] = "POST /v1/rerank HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 125\r\n\r\n{\"model\":\"bge-reranker-v2\",\"query\":\"capital of France\",\"documents\":[\"Berlin is in Germany\",\"Paris is the capital\"],\"top_n\":2}"
+
+// Expected parsed literals
+const EXP_LORA_HDR:  [u8] = "finance-v2"
+const EXP_LORA_JSON: [u8] = "coder-lora"
+const EXP_STOP0:     [u8] = "\n"
+const EXP_STOP1:     [u8] = "END"
+const EXP_STOP2:     [u8] = "<|im_end|>"
+const EXP_STOP3:     [u8] = "###"
+const EXP_TOOLS_TAG: [u8] = "<tools>\n"
+const EXP_TC_TAG:    [u8] = "<tool_call>"
+const EXP_EMB0:      [u8] = "velvet inference"
+const EXP_EMB1:      [u8] = "openai embeddings"
+const EXP_RR_Q:      [u8] = "capital of France"
+const EXP_RR_D1:     [u8] = "Paris is the capital"
+
+// Simulated model outputs
+const MOCK_TC_OUT:   [u8] = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>"
+const MOCK_CH1_OUT:  [u8] = "Let me check Paris."
+const MOCK_TC_NAME:  [u8] = "get_weather"
+const MOCK_TC_ARGS:  [u8] = "{\"city\":\"Paris\"}"
+const MOCK_STOP_TXT: [u8] = "Hello world END trailing"
+const LP_TOK0:       [u8] = "Paris"
+const LP_TOK1:       [u8] = "Lyon"
+
+// Expected wire substrings
+const EXP_KA_HDR:     [u8] = "Connection: keep-alive\r\n"
+const EXP_HEALTH_OK:  [u8] = "{\"status\":\"ok\",\"engine\":\"velvet-llm\"}"
+const EXP_TC_WIRE:    [u8] = "\"tool_calls\":[{\"id\":\"call_velvet_"
+const EXP_TC_FN:      [u8] = "\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\""
+const EXP_TC_FIN:     [u8] = "\"finish_reason\":\"tool_calls\""
+const EXP_LP_WIRE:    [u8] = "\"logprobs\":{\"content\":[{\"token\":\"Paris\",\"logprob\":-0.125"
+const EXP_CH1_WIRE:   [u8] = "{\"index\":1,\"message\":{\"role\":\"assistant\",\"content\":\"Let me check Paris.\"}"
+const EXP_EMB_OBJ:    [u8] = "\"object\":\"embedding\",\"index\":1,\"embedding\":[0.5,-0.25,1.0,0.0]"
+const EXP_RR_WIRE:    [u8] = "\"results\":[{\"index\":1,\"relevance_score\":0.95},{\"index\":0,\"relevance_score\":0.12}]"
+const EXP_SSE_TC:     [u8] = "\"tool_calls\":[{\"index\":0,\"id\":\"call_velvet_"
+const EXP_SSE_USAGE:  [u8] = "\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"total_tokens\":20}"
+const EXP_SSE_DONE:   [u8] = "data: [DONE]\n\n"
+
+// Diagnostic print strings
+const S_ARENA_OK: [u8] = "ARENA_4096_OK max_conns=4096 bytes="
+const S_FSM_OK:   [u8] = "FSM_SCHEMA_OK city_valid=OK invalid_rejected=OK nested_enum=OK\n"
+const S_MASK_OK:  [u8] = "FSM_MASK_BENCH vocab_50k_us="
+const S_MASK_152: [u8] = " vocab_152k_us="
+const S_MASK_ALW: [u8] = " allowed_152k="
+const S_PARSE_OK: [u8] = "OPENAI_PARSE_OK stop=4 logprobs=OK n=3 seed=OK penalties=OK tools=OK lora=OK embed=OK rerank=OK\n"
+const S_LIVE_OK:  [u8] = "OPENAI_LOOPBACK_OK port="
+const S_KA_REUSE: [u8] = " keepalive_reuses="
+const S_SSE_USE:  [u8] = " sse_usage=OK\n"
+const S_ALL_PASS: [u8] = "OPENAI_FULL_TEST_PASS\n"
+const S_FAIL:     [u8] = "OPENAI_FULL_TEST_FAIL code="
+
+state cli_rx:   [u8; 65536].align(64)
+state lp_buf:   [u8; 4096].align(64)
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn buf_contains(hay: u64, hlen: u64, ndl: u64, nlen: u64) cap(io) -> u64 =
+    if nlen == 0 { return 1 }
+    if nlen > hlen { return 0 }
+    let lim: u64 = hlen - nlen + 1
+    let i: u64 = 0
+    loop {
+        if i >= lim { break }
+        if mem_eq(hay + i, ndl, nlen) == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+// Read ONE complete HTTP/1.1 framed response (using Content-Length) from a live Keep-Alive TCP fd!
+// Leaves the TCP socket OPEN so the next request can reuse it!
+fn client_read_http_frame(fd: i64, dst: u64, cap_n: u64) cap(io) -> i64 =
+    let total: u64 = 0
+    let hend: u64 = 0
+    let need: u64 = 0
+    let t0: u64 = now_ns()
+    loop {
+        if total >= cap_n { break }
+        if need > 0 and total >= need { return i64(total) }
+        if now_ns() - t0 > 2000000000 { return -110 }
+        let want: u64 = if need > 0 { need - total } else { 1 }
+        let n: i64 = sys_read_buf(fd, dst, total, want)
+        if n > 0 {
+            total = total + u64(n)
+            if hend == 0 and total >= 4 {
+                hend = http_find_hdr_end(dst, total)
+                if hend > 0 {
+                    // Parse Content-Length from response headers
+                    let cl: u64 = 0
+                    let i: u64 = 0
+                    loop {
+                        if i + 16 >= hend { break }
+                        if http_mem_ieq(dst + i, ptr_of(H_CL), H_CL.len) == 1 and u8(ptr_read_u8(dst + i + 14)) == 58 {
+                            let j: u64 = i + 15
+                            loop {
+                                if j >= hend { break }
+                                let c: u8 = u8(ptr_read_u8(dst + j))
+                                if c == 32 or c == 9 { j = j + 1 } else { break }
+                            }
+                            loop {
+                                if j >= hend { break }
+                                let c: u8 = u8(ptr_read_u8(dst + j))
+                                if c >= 48 and c <= 57 { cl = cl * 10 + u64(c - 48); j = j + 1 } else { break }
+                            }
+                            break
+                        }
+                        i = i + 1
+                    }
+                    need = hend + cl
+                }
+            }
+        } else if n == -4 or n == -11 {
+            _ = http_sys_yield()
+        } else {
+            break
+        }
+    }
+    i64(total)
+
+fn client_read_eof(fd: i64, dst: u64, cap_n: u64) cap(io) -> i64 =
+    let total: u64 = 0
+    loop {
+        if total >= cap_n { break }
+        let n: i64 = sys_read_buf(fd, dst, total, cap_n - total)
+        if n > 0 { total = total + u64(n) }
+        else if n == -4 { _ = http_sys_yield() }
+        else { break }
+    }
+    i64(total)
+
+// ---------------------------------------------------------------------------
+// 1. Test 4,096-Connection Arena & High-Slot Operations
+// ---------------------------------------------------------------------------
+
+fn test_arena_4096() cap(io) -> u64 =
+    if HTTP_MAX_CONNS() != 4096 { return 1 }
+    if http_arena_init() < 0 { return 2 }
+    if http_arena[0] == 0 or http_arena[1] < 160000000 { return 3 }
+
+    // Parse valid requests into slots 0, 1000, and 4095!
+    if http_parse_req(ptr_of(REQ_FULL_PARITY), REQ_FULL_PARITY.len, 0) != 5 { return 4 }
+    if http_parse_req(ptr_of(REQ_FULL_PARITY), REQ_FULL_PARITY.len, 1000) != 5 { return 5 }
+    if http_parse_req(ptr_of(REQ_FULL_PARITY), REQ_FULL_PARITY.len, 4095) != 5 { return 6 }
+    if http_req_seed(4095) != 9876543210123 { return 7 }
+    if http_req_tenant[4095] != 77 { return 8 }
+    if http_req_n(4095) != 3 { return 9 }
+    if http_req_parse_check_out_of_range() != 0 { return 10 }
+    0
+
+fn http_req_parse_check_out_of_range() cap(io) -> u64 =
+    // Slot 4096 must be cleanly rejected with 400 (route 7)
+    if http_parse_req(ptr_of(REQ_HEALTH_KA), REQ_HEALTH_KA.len, 4096) != 7 { return 1 }
+    0
+
+// ---------------------------------------------------------------------------
+// 2. Test JSON-Schema Constrained Decoding FSM & 50k/152k Vocab Masking Bench
+// ---------------------------------------------------------------------------
+
+fn test_constrained_json_fsm() cap(io) -> u64 =
+    let sid: i64 = fsm_compile_schema(ptr_of(SCH_CITY), SCH_CITY.len)
+    if sid < 0 { return 20 }
+    if fsm_init_state(0) != 1 { return 21 }
+
+    // Reject invalid openings
+    if fsm_token_allowed(0, ptr_of(BAD_ARR), BAD_ARR.len) != 0 { return 22 }
+    if fsm_token_allowed(0, ptr_of(BAD_STR), BAD_STR.len) != 0 { return 23 }
+    if fsm_token_allowed(0, ptr_of(BAD_NUM), BAD_NUM.len) != 0 { return 24 }
+
+    // Accept valid stream: {"name":"Paris","pop":2161000}
+    if fsm_token_allowed(0, ptr_of(TOK_LBRACE), TOK_LBRACE.len) != 1 { return 25 }
+    if fsm_advance_token(0, ptr_of(TOK_LBRACE), TOK_LBRACE.len) != 1 { return 26 }
+
+    // Premature '}' must be REJECTED (missing required "name" & "pop")
+    if fsm_token_allowed(0, ptr_of(TOK_RBRACE), TOK_RBRACE.len) != 0 { return 27 }
+    // Unknown property key must be REJECTED
+    if fsm_token_allowed(0, ptr_of(BAD_KEY), BAD_KEY.len) != 0 { return 28 }
+
+    if fsm_advance_token(0, ptr_of(TOK_KNAME), TOK_KNAME.len) != 1 { return 29 }
+    if fsm_advance_token(0, ptr_of(TOK_COLQ), TOK_COLQ.len) != 1 { return 30 }
+    if fsm_advance_token(0, ptr_of(TOK_PARIS), TOK_PARIS.len) != 1 { return 31 }
+    if fsm_advance_token(0, ptr_of(TOK_QCOMQ), TOK_QCOMQ.len) != 1 { return 32 }
+
+    // Duplicate key "name" must be REJECTED!
+    if fsm_token_allowed(0, ptr_of(TOK_KNAME), TOK_KNAME.len) != 0 { return 33 }
+    if fsm_advance_token(0, ptr_of(TOK_KPOP), TOK_KPOP.len) != 1 { return 34 }
+    if fsm_advance_token(0, ptr_of(TOK_QCOL), TOK_QCOL.len) != 1 { return 35 }
+
+    // String value for integer field "pop" must be REJECTED!
+    if fsm_token_allowed(0, ptr_of(BAD_STR), BAD_STR.len) != 0 { return 36 }
+    if fsm_advance_token(0, ptr_of(TOK_NUM1), TOK_NUM1.len) != 1 { return 37 }
+
+    // Float decimal '.' for integer field "pop" must be REJECTED!
+    if fsm_token_allowed(0, ptr_of(BAD_DOT), BAD_DOT.len) != 0 { return 38 }
+    if fsm_advance_token(0, ptr_of(TOK_NUM2), TOK_NUM2.len) != 1 { return 39 }
+
+    // Closing '}' MUST return 2 (JSON object COMPLETE!)
+    if fsm_advance_token(0, ptr_of(TOK_RBRACE), TOK_RBRACE.len) != 2 { return 40 }
+
+    // Test full schema with enum + typed array + boolean + number on slot 1
+    if fsm_bind_schema(1, u64(sid)) != 1 { return 41 }
+    if fsm_advance_token(1, ptr_of(FULL_CITY_JSON), FULL_CITY_JSON.len) != 2 { return 42 }
+
+    // Reject wrong array element type (`"tags":[123]`)
+    if fsm_bind_schema(2, u64(sid)) != 1 { return 43 }
+    if fsm_token_allowed(2, ptr_of(BAD_ARRAY_JSON), BAD_ARRAY_JSON.len) != 0 { return 44 }
+
+    // Reject invalid enum option (`"Italy"`)
+    if fsm_bind_schema(3, u64(sid)) != 1 { return 45 }
+    if fsm_advance_token(3, ptr_of(PFX_ENUM), PFX_ENUM.len) != 1 { return 46 }
+    if fsm_token_allowed(3, ptr_of(BAD_ENUM), BAD_ENUM.len) != 0 { return 47 }
+    if fsm_advance_token(3, ptr_of(OK_ENUM), OK_ENUM.len) != 2 { return 48 }
+    0
+
+// Benchmark `fsm_mask_logits` across 50,000 AND 152,000 tokens (verify < 0.5 ms!)
+fn bench_fsm_vocab_masking(out_us50_ptr: u64, out_us152_ptr: u64, out_alw152_ptr: u64) cap(io) -> u64 =
+    let vocab_n: u64 = 152000
+    let off_bytes: u64 = (vocab_n + 1) * 4
+    let blob_bytes: u64 = vocab_n * 8
+    let logit_bytes: u64 = vocab_n * 4
+    let total_sz: u64 = ((off_bytes + blob_bytes + logit_bytes) + 4095) & (u64(4095) ^ 0xFFFFFFFFFFFFFFFF)
+    let mem_i: i64 = sys_mmap_anon_rw(total_sz)
+    if mem_i < 0 { return 50 }
+    let base: u64 = u64(mem_i)
+    let off_arr: u64 = base
+    let blob: u64 = base + off_bytes
+    let logits: u64 = base + off_bytes + blob_bytes
+
+    // Populate 152,000 realistic synthetic vocab tokens (structural JSON + words + digits)
+    let bpos: u64 = 0
+    let t: u64 = 0
+    loop {
+        if t >= vocab_n { break }
+        _ = ptr_write_u32(off_arr + (t << 2), bpos)
+        let rem: u64 = t & 127
+        if rem == 0 {
+            _ = ptr_write_u8(blob + bpos, 123); bpos = bpos + 1 // '{'
+        } else if rem == 1 {
+            _ = ptr_write_u8(blob + bpos, 125); bpos = bpos + 1 // '}'
+        } else if rem == 2 {
+            _ = ptr_write_u8(blob + bpos, 34); bpos = bpos + 1  // '"'
+        } else if rem == 3 {
+            _ = ptr_write_u8(blob + bpos, 58); bpos = bpos + 1  // ':'
+        } else if rem == 4 {
+            _ = ptr_write_u8(blob + bpos, 44); bpos = bpos + 1  // ','
+        } else if rem == 5 {
+            // "name"
+            _ = ptr_write_u8(blob + bpos, 110); _ = ptr_write_u8(blob + bpos + 1, 97)
+            _ = ptr_write_u8(blob + bpos + 2, 109); _ = ptr_write_u8(blob + bpos + 3, 101)
+            bpos = bpos + 4
+        } else if rem == 6 {
+            // "216"
+            _ = ptr_write_u8(blob + bpos, 50); _ = ptr_write_u8(blob + bpos + 1, 49)
+            _ = ptr_write_u8(blob + bpos + 2, 54); bpos = bpos + 3
+        } else if rem == 7 {
+            // "Paris"
+            _ = ptr_write_u8(blob + bpos, 80); _ = ptr_write_u8(blob + bpos + 1, 97)
+            _ = ptr_write_u8(blob + bpos + 2, 114); _ = ptr_write_u8(blob + bpos + 3, 105)
+            _ = ptr_write_u8(blob + bpos + 4, 115); bpos = bpos + 5
+        } else if rem == 8 {
+            // ":\""
+            _ = ptr_write_u8(blob + bpos, 58); _ = ptr_write_u8(blob + bpos + 1, 34)
+            bpos = bpos + 2
+        } else if rem == 9 {
+            // "\",\"" (valid boundary-crossing transition out of string value into next key)
+            _ = ptr_write_u8(blob + bpos, 34); _ = ptr_write_u8(blob + bpos + 1, 44)
+            _ = ptr_write_u8(blob + bpos + 2, 34); bpos = bpos + 3
+        } else if rem == 10 {
+            // raw '\n' (disallowed control byte inside JSON string!)
+            _ = ptr_write_u8(blob + bpos, 10); bpos = bpos + 1
+        } else if rem == 11 {
+            // "\", \"bad" (invalid boundary-crossing key after closing string!)
+            _ = ptr_write_u8(blob + bpos, 34); _ = ptr_write_u8(blob + bpos + 1, 44)
+            _ = ptr_write_u8(blob + bpos + 2, 34); _ = ptr_write_u8(blob + bpos + 3, 122)
+            bpos = bpos + 4
+        } else {
+            // Ordinary ASCII word tokens ("wordX")
+            _ = ptr_write_u8(blob + bpos, 97 + (t % 26))
+            _ = ptr_write_u8(blob + bpos + 1, 101)
+            _ = ptr_write_u8(blob + bpos + 2, 114)
+            _ = ptr_write_u8(blob + bpos + 3, 116)
+            bpos = bpos + 4
+        }
+        _ = ptr_write_u32(logits + (t << 2), u64(f32_to_bits(1.5)))
+        t = t + 1
+    }
+    _ = ptr_write_u32(off_arr + (vocab_n << 2), bpos)
+
+    // Prepare slot 10 at state right after `{"name":"` (inside string value)
+    // and slot 11 at state right after `{` (structural key start)
+    let sid: i64 = fsm_compile_schema(ptr_of(SCH_CITY), SCH_CITY.len)
+    if sid < 0 { _ = sys_munmap(base, total_sz); return 51 }
+    _ = fsm_bind_schema(10, u64(sid))
+    if fsm_advance_token(10, ptr_of(PFX_STR), PFX_STR.len) != 1 { _ = sys_munmap(base, total_sz); return 52 }
+
+    _ = fsm_bind_schema(11, u64(sid))
+    if fsm_advance_token(11, ptr_of(TOK_LBRACE), TOK_LBRACE.len) != 1 { _ = sys_munmap(base, total_sz); return 53 }
+
+    // Warmup cache (1 call builds 2-byte/token class summary)
+    _ = fsm_mask_logits(11, logits, 50000, off_arr, blob)
+    // Reset logits for correctness check
+    let i: u64 = 0
+    loop { if i >= 50000 { break }; _ = ptr_write_u32(logits + (i << 2), u64(f32_to_bits(1.5))); i = i + 1 }
+
+    // Timed 50,000-token mask (slot 11: after '{', expects '"')
+    let t0: u64 = now_ns()
+    let alw50: u64 = fsm_mask_logits(11, logits, 50000, off_arr, blob)
+    let t1: u64 = now_ns()
+    let us50: u64 = (t1 - t0) / 1000
+
+    // Verify correctness: token 0 ('{') must be masked to -1e30, token 2 ('"') must stay +1.5!
+    let l0: f32 = bits_to_f32(ptr_read_u32(logits))
+    let l2: f32 = bits_to_f32(ptr_read_u32(logits + 8))
+    if l0 > -1.0e29 or l2 < 1.0 or alw50 == 0 {
+        _ = sys_munmap(base, total_sz)
+        return 54
+    }
+
+    // Warmup cache for full 152,000-token vocab
+    _ = fsm_mask_logits(10, logits, vocab_n, off_arr, blob)
+    let j: u64 = 0
+    loop { if j >= vocab_n { break }; _ = ptr_write_u32(logits + (j << 2), u64(f32_to_bits(1.5))); j = j + 1 }
+
+    // Timed 152,000-token mask (slot 10: inside string value `{"name":"`, fast-path!)
+    let t2: u64 = now_ns()
+    let alw152: u64 = fsm_mask_logits(10, logits, vocab_n, off_arr, blob)
+    let t3: u64 = now_ns()
+    let us152: u64 = (t3 - t2) / 1000
+
+    // Inside string value: token 7 ("Paris") & token 2 ('"') & token 9 ('","') allowed;
+    // token 10 (raw '\n') & token 11 ('","z' unknown key) MUST be masked to -1e30!
+    let l7: f32 = bits_to_f32(ptr_read_u32(logits + 28))
+    let l9: f32 = bits_to_f32(ptr_read_u32(logits + 36))
+    let l10: f32 = bits_to_f32(ptr_read_u32(logits + 40))
+    let l11: f32 = bits_to_f32(ptr_read_u32(logits + 44))
+    if l7 < 1.0 or l9 < 1.0 or l10 > -1.0e29 or l11 > -1.0e29 or alw152 < 100000 or alw152 >= vocab_n {
+        _ = sys_munmap(base, total_sz)
+        return 55
+    }
+    if us50 >= 500 or us152 >= 500 {
+        _ = sys_munmap(base, total_sz)
+        return 56
+    }
+
+    _ = ptr_write_u64(out_us50_ptr, us50)
+    _ = ptr_write_u64(out_us152_ptr, us152)
+    _ = ptr_write_u64(out_alw152_ptr, alw152)
+    _ = fsm_reset_vocab_cache()
+    _ = sys_munmap(base, total_sz)
+    0
+
+// ---------------------------------------------------------------------------
+// 3. Test Full OpenAI Request Parsing (`http_parse_req`)
+// ---------------------------------------------------------------------------
+
+fn test_openai_parsing() cap(io) -> u64 =
+    // 1. Full parity chat request on slot 12
+    if http_parse_req(ptr_of(REQ_FULL_PARITY), REQ_FULL_PARITY.len, 12) != 5 { return 60 }
+    if http_req_keepalive[12] != 1 { return 61 }
+    if http_req_tenant[12] != 77 { return 62 }
+    if http_req_n(12) != 3 { return 63 }
+    if http_req_has_seed(12) != 1 or http_req_seed(12) != 9876543210123 { return 64 }
+    if http_req_presence_penalty_milli(12) != 650 { return 65 }
+    if http_req_frequency_penalty_milli(12) != -350 { return 66 }
+    if http_req_logprobs(12) != 1 or http_req_top_logprobs(12) != 5 { return 67 }
+    if http_req_include_usage(12) != 1 { return 68 }
+    if http_req_stop_count(12) != 4 { return 69 }
+    if http_req_stop_len(12, 0) != EXP_STOP0.len or mem_eq(http_req_stop_ptr(12, 0), ptr_of(EXP_STOP0), EXP_STOP0.len) != 1 { return 70 }
+    if http_req_stop_len(12, 1) != EXP_STOP1.len or mem_eq(http_req_stop_ptr(12, 1), ptr_of(EXP_STOP1), EXP_STOP1.len) != 1 { return 71 }
+    if http_req_stop_len(12, 2) != EXP_STOP2.len or mem_eq(http_req_stop_ptr(12, 2), ptr_of(EXP_STOP2), EXP_STOP2.len) != 1 { return 72 }
+    if http_req_stop_len(12, 3) != EXP_STOP3.len or mem_eq(http_req_stop_ptr(12, 3), ptr_of(EXP_STOP3), EXP_STOP3.len) != 1 { return 73 }
+    // Verify `http_check_stop_seqs` matches "END" at offset 12 in "Hello world END trailing"
+    if http_check_stop_seqs(12, ptr_of(MOCK_STOP_TXT), MOCK_STOP_TXT.len) != 12 { return 74 }
+    // Verify X-Lora-Adapter header
+    if http_req_lora_len(12) != EXP_LORA_HDR.len or mem_eq(http_req_lora_ptr(12), ptr_of(EXP_LORA_HDR), EXP_LORA_HDR.len) != 1 { return 75 }
+    // Verify response_format=json_schema extracted raw schema & compiles directly into FSM!
+    if http_req_resp_fmt(12) != 2 or http_req_schema_len(12) == 0 { return 76 }
+    let sid: i64 = fsm_compile_schema(http_req_schema_ptr(12), http_req_schema_len(12))
+    if sid < 0 { return 77 }
+    _ = fsm_bind_schema(12, u64(sid))
+    if fsm_advance_token(12, ptr_of(MIN_JSON), MIN_JSON.len) != 2 { return 78 }
+
+    // 2. Tools + JSON `"lora"` override on slot 13
+    if http_parse_req(ptr_of(REQ_TOOLS), REQ_TOOLS.len, 13) != 5 { return 79 }
+    if http_req_lora_len(13) != EXP_LORA_JSON.len or mem_eq(http_req_lora_ptr(13), ptr_of(EXP_LORA_JSON), EXP_LORA_JSON.len) != 1 { return 80 }
+    if http_req_tool_count(13) != 1 or http_req_tool_choice_mode(13) != 0 { return 81 }
+    // Verify Hermes/Qwen2.5 tool prompt injected into ChatML prompt
+    let p13: u64 = http_req_prompt_ptr(13)
+    let p13_len: u64 = u64(http_req_prompt_len[13])
+    if buf_contains(p13, p13_len, ptr_of(EXP_TOOLS_TAG), EXP_TOOLS_TAG.len) != 1 { return 82 }
+    if buf_contains(p13, p13_len, ptr_of(EXP_TC_TAG), EXP_TC_TAG.len) != 1 { return 83 }
+
+    // Verify `<tool_call>...</tool_call>` extraction
+    buf tn: [u8; 64]
+    buf ta: [u8; 256]
+    buf tnl: [u64; 1]
+    buf tal: [u64; 1]
+    if http_extract_tool_call(ptr_of(MOCK_TC_OUT), MOCK_TC_OUT.len, ptr_of(tn), 64, ptr_of(tnl), ptr_of(ta), 256, ptr_of(tal)) != 1 { return 84 }
+    if ptr_read_u64(ptr_of(tnl)) != MOCK_TC_NAME.len or mem_eq(ptr_of(tn), ptr_of(MOCK_TC_NAME), MOCK_TC_NAME.len) != 1 { return 85 }
+    if ptr_read_u64(ptr_of(tal)) != MOCK_TC_ARGS.len or mem_eq(ptr_of(ta), ptr_of(MOCK_TC_ARGS), MOCK_TC_ARGS.len) != 1 { return 86 }
+
+    // 3. `POST /v1/embeddings` on slot 14
+    if http_parse_req(ptr_of(REQ_EMBED_KA), REQ_EMBED_KA.len, 14) != 9 { return 87 }
+    if http_req_embed_count(14) != 2 { return 88 }
+    if http_req_embed_len(14, 0) != EXP_EMB0.len or mem_eq(http_req_embed_ptr(14, 0), ptr_of(EXP_EMB0), EXP_EMB0.len) != 1 { return 89 }
+    if http_req_embed_len(14, 1) != EXP_EMB1.len or mem_eq(http_req_embed_ptr(14, 1), ptr_of(EXP_EMB1), EXP_EMB1.len) != 1 { return 90 }
+
+    // 4. `POST /v1/rerank` on slot 15
+    if http_parse_req(ptr_of(REQ_RERANK_CLOSE), REQ_RERANK_CLOSE.len, 15) != 10 { return 91 }
+    if http_req_rerank_top_n(15) != 2 or http_req_rerank_doc_count(15) != 2 { return 92 }
+    if http_req_rerank_query_len(15) != EXP_RR_Q.len or mem_eq(http_req_rerank_query_ptr(15), ptr_of(EXP_RR_Q), EXP_RR_Q.len) != 1 { return 93 }
+    if http_req_rerank_doc_len(15, 1) != EXP_RR_D1.len or mem_eq(http_req_rerank_doc_ptr(15, 1), ptr_of(EXP_RR_D1), EXP_RR_D1.len) != 1 { return 94 }
+    0
+
+// ---------------------------------------------------------------------------
+// 4. Live Loopback Client (Keep-Alive Single-Socket Reuse + SSE Usage/Tools)
+// ---------------------------------------------------------------------------
+
+fn run_loopback_client(port: u64) cap(io) -> i64 =
+    let rxp: u64 = ptr_of(cli_rx)
+
+    // --- PART A: 4 requests over ONE SINGLE Keep-Alive TCP Socket! ---
+    let fd: i64 = sys_socket(2, 1, 0)
+    if fd < 0 { return 101 }
+    if sys_connect_ipv4(fd, 0x7F000001, port) < 0 { _ = sys_close(fd); return 102 }
+
+    // Request 1 on fd: GET /health (Connection: keep-alive)
+    if http_send_all(fd, ptr_of(REQ_HEALTH_KA), REQ_HEALTH_KA.len) < 0 { _ = sys_close(fd); return 103 }
+    let n1: i64 = client_read_http_frame(fd, rxp, 65536)
+    if n1 <= 0 { _ = sys_close(fd); return 104 }
+    if buf_contains(rxp, u64(n1), ptr_of(EXP_KA_HDR), EXP_KA_HDR.len) != 1 { _ = sys_close(fd); return 105 }
+    if buf_contains(rxp, u64(n1), ptr_of(EXP_HEALTH_OK), EXP_HEALTH_OK.len) != 1 { _ = sys_close(fd); return 106 }
+
+    // Request 2 on SAME fd: POST /v1/chat/completions (tools + logprobs + n=2 + keep-alive)
+    if http_send_all(fd, ptr_of(REQ_TOOLS), REQ_TOOLS.len) < 0 { _ = sys_close(fd); return 107 }
+    let n2: i64 = client_read_http_frame(fd, rxp, 65536)
+    if n2 <= 0 { _ = sys_close(fd); return 108 }
+    if buf_contains(rxp, u64(n2), ptr_of(EXP_KA_HDR), EXP_KA_HDR.len) != 1 { _ = sys_close(fd); return 109 }
+    if buf_contains(rxp, u64(n2), ptr_of(EXP_TC_WIRE), EXP_TC_WIRE.len) != 1 { _ = sys_close(fd); return 110 }
+    if buf_contains(rxp, u64(n2), ptr_of(EXP_TC_FN), EXP_TC_FN.len) != 1 { _ = sys_close(fd); return 111 }
+    if buf_contains(rxp, u64(n2), ptr_of(EXP_TC_FIN), EXP_TC_FIN.len) != 1 { _ = sys_close(fd); return 112 }
+    if buf_contains(rxp, u64(n2), ptr_of(EXP_LP_WIRE), EXP_LP_WIRE.len) != 1 { _ = sys_close(fd); return 113 }
+    if buf_contains(rxp, u64(n2), ptr_of(EXP_CH1_WIRE), EXP_CH1_WIRE.len) != 1 { _ = sys_close(fd); return 114 }
+
+    // Request 3 on SAME fd: POST /v1/embeddings (keep-alive)
+    if http_send_all(fd, ptr_of(REQ_EMBED_KA), REQ_EMBED_KA.len) < 0 { _ = sys_close(fd); return 115 }
+    let n3: i64 = client_read_http_frame(fd, rxp, 65536)
+    if n3 <= 0 { _ = sys_close(fd); return 116 }
+    if buf_contains(rxp, u64(n3), ptr_of(EXP_KA_HDR), EXP_KA_HDR.len) != 1 { _ = sys_close(fd); return 117 }
+    if buf_contains(rxp, u64(n3), ptr_of(EXP_EMB_OBJ), EXP_EMB_OBJ.len) != 1 { _ = sys_close(fd); return 118 }
+
+    // Request 4 on SAME fd: POST /v1/rerank (Connection: close)
+    if http_send_all(fd, ptr_of(REQ_RERANK_CLOSE), REQ_RERANK_CLOSE.len) < 0 { _ = sys_close(fd); return 119 }
+    let n4: i64 = client_read_eof(fd, rxp, 65536)
+    _ = sys_close(fd)
+    if n4 <= 0 { return 120 }
+    if buf_contains(rxp, u64(n4), ptr_of(EXP_RR_WIRE), EXP_RR_WIRE.len) != 1 { return 121 }
+
+    // --- PART B: Streaming SSE with tool_calls delta + stream_options.include_usage ---
+    let fd2: i64 = sys_socket(2, 1, 0)
+    if fd2 < 0 { return 122 }
+    if sys_connect_ipv4(fd2, 0x7F000001, port) < 0 { _ = sys_close(fd2); return 123 }
+    if http_send_all(fd2, ptr_of(REQ_SSE_USAGE), REQ_SSE_USAGE.len) < 0 { _ = sys_close(fd2); return 124 }
+    let n5: i64 = client_read_eof(fd2, rxp, 65536)
+    _ = sys_close(fd2)
+    if n5 <= 0 { return 125 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_SSE_TC), EXP_SSE_TC.len) != 1 { return 126 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_SSE_USAGE), EXP_SSE_USAGE.len) != 1 { return 127 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_SSE_DONE), EXP_SSE_DONE.len) != 1 { return 128 }
+    0
+
+fn fail_exit(code: u64) cap(io) -> i64 =
+    _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len)
+    _ = io_put_u64(code)
+    _ = io_nl()
+    _ = io_flush()
+    i64(code)
+
+fn main() cap(io) -> i64 =
+    _ = kv_init(128)
+    _ = sched_init(16)
+    _ = http_set_model_name(ptr_of(MODEL_ID), MODEL_ID.len)
+
+    // 1. 4,096-Connection Arena Test
+    let e1: u64 = test_arena_4096()
+    if e1 != 0 { return fail_exit(e1) }
+    _ = io_put_bytes(ptr_of(S_ARENA_OK), S_ARENA_OK.len)
+    _ = io_put_u64(http_arena[1])
+    _ = io_nl()
+
+    // 2. JSON-Schema FSM Unit Tests
+    let e2: u64 = test_constrained_json_fsm()
+    if e2 != 0 { return fail_exit(e2) }
+    _ = io_put_bytes(ptr_of(S_FSM_OK), S_FSM_OK.len)
+
+    // 3. 50k & 152k Vocab-Masking Timing Benchmark
+    buf us50: [u64; 1]
+    buf us152: [u64; 1]
+    buf alw152: [u64; 1]
+    let e3: u64 = bench_fsm_vocab_masking(ptr_of(us50), ptr_of(us152), ptr_of(alw152))
+    if e3 != 0 { return fail_exit(e3) }
+    _ = io_put_bytes(ptr_of(S_MASK_OK), S_MASK_OK.len)
+    _ = io_put_u64(us50[0])
+    _ = io_put_bytes(ptr_of(S_MASK_152), S_MASK_152.len)
+    _ = io_put_u64(us152[0])
+    _ = io_put_bytes(ptr_of(S_MASK_ALW), S_MASK_ALW.len)
+    _ = io_put_u64(alw152[0])
+    _ = io_nl()
+
+    // 4. Full OpenAI Parsing Unit Tests
+    let e4: u64 = test_openai_parsing()
+    if e4 != 0 { return fail_exit(e4) }
+    _ = io_put_bytes(ptr_of(S_PARSE_OK), S_PARSE_OK.len)
+    _ = io_flush()
+
+    // 5. Start ephemeral localhost server & fork loopback client
+    let port_i: i64 = http_server_init(0x7F000001, 0)
+    if port_i <= 0 { return fail_exit(95) }
+    let port: u64 = u64(port_i)
+
+    let pid: i64 = sys_fork()
+    if pid < 0 { _ = http_server_close(); return fail_exit(96) }
+    if pid == 0 {
+        _ = http_server_close()
+        let crc: i64 = run_loopback_client(port)
+        _ = sys_exit(u64(crc))
+        return crc
+    }
+
+    // Prepare mock logprobs, embeddings, and rerank payloads for the server loop
+    buf lp_tptrs: [u64; 1]
+    buf lp_tlens: [u64; 1]
+    buf lp_tlps:  [f32; 1]
+    buf lp_kptrs: [u64; 2]
+    buf lp_klens: [u64; 2]
+    buf lp_klps:  [f32; 2]
+    lp_tptrs[0] = ptr_of(LP_TOK0); lp_tlens[0] = LP_TOK0.len; lp_tlps[0] = -0.125
+    lp_kptrs[0] = ptr_of(LP_TOK0); lp_klens[0] = LP_TOK0.len; lp_klps[0] = -0.125
+    lp_kptrs[1] = ptr_of(LP_TOK1); lp_klens[1] = LP_TOK1.len; lp_klps[1] = -2.5
+    let lp_json_len: u64 = http_fmt_logprobs_json(
+        ptr_of(lp_buf), 4096, 1,
+        ptr_of(lp_tptrs), ptr_of(lp_tlens), ptr_of(lp_tlps),
+        2, ptr_of(lp_kptrs), ptr_of(lp_klens), ptr_of(lp_klps)
+    )
+
+    buf ch_ptrs: [u64; 2]
+    buf ch_lens: [u64; 2]
+    buf ch_fins: [u64; 2]
+    ch_ptrs[0] = ptr_of(MOCK_TC_OUT); ch_lens[0] = MOCK_TC_OUT.len; ch_fins[0] = 0
+    ch_ptrs[1] = ptr_of(MOCK_CH1_OUT); ch_lens[1] = MOCK_CH1_OUT.len; ch_fins[1] = 0
+
+    buf emb_vecs: [f32; 8]
+    emb_vecs[0] = 0.25; emb_vecs[1] = 0.75; emb_vecs[2] = -0.5; emb_vecs[3] = 0.125
+    emb_vecs[4] = 0.5;  emb_vecs[5] = -0.25; emb_vecs[6] = 1.0; emb_vecs[7] = 0.0
+
+    buf rr_idxs: [u32; 2]
+    buf rr_scrs: [f32; 2]
+    rr_idxs[0] = 1; rr_scrs[0] = 0.95
+    rr_idxs[1] = 0; rr_scrs[1] = 0.12
+
+    // Serve all 5 loopback requests (1 health + 1 chat ext + 1 embed + 1 rerank + 1 SSE)
+    let t_start: u64 = now_ns()
+    loop {
+        _ = http_listen_and_step(10)
+        loop {
+            let slot_i: i64 = http_pop_ready_conn()
+            if slot_i < 0 { break }
+            let slot: u64 = u64(slot_i)
+            let fd: i64 = http_conn_fd[slot]
+            let rid: u64 = http_req_id[slot]
+            let rt: u8 = http_req_route[slot]
+            let mp: u64 = http_req_model_ptr(slot)
+            let ml: u64 = u64(http_req_model_len[slot])
+            let ka: u64 = u64(http_req_keepalive[slot])
+
+            if rt == 5 and http_req_stream[slot] == 1 {
+                _ = http_write_sse_headers(fd)
+                _ = http_write_sse_tool_call(fd, rid, mp, ml, 0, ptr_of(MOCK_TC_NAME), MOCK_TC_NAME.len, ptr_of(MOCK_TC_ARGS), MOCK_TC_ARGS.len)
+                _ = http_write_sse_finish(fd, rid, 1, mp, ml, 2)
+                if http_req_include_usage(slot) == 1 {
+                    _ = http_write_sse_usage(fd, rid, 1, mp, ml, 12, 8)
+                }
+                _ = http_write_sse_final_done(fd)
+                _ = http_conn_finish_req(slot)
+            } else if rt == 5 {
+                let nc: u64 = http_req_n(slot)
+                let lpp: u64 = if http_req_logprobs(slot) == 1 { ptr_of(lp_buf) } else { 0 }
+                let lpl: u64 = if http_req_logprobs(slot) == 1 { lp_json_len } else { 0 }
+                _ = http_write_json_resp_ext(
+                    fd, rid, 1, mp, ml, nc,
+                    ptr_of(ch_ptrs), ptr_of(ch_lens), ptr_of(ch_fins),
+                    lpp, lpl, 10, 14, ka
+                )
+                _ = http_conn_finish_req(slot)
+            } else if rt == 9 {
+                _ = http_write_embeddings_resp(fd, mp, ml, http_req_embed_count(slot), 4, ptr_of(emb_vecs), 6, ka)
+                _ = http_conn_finish_req(slot)
+            } else if rt == 10 {
+                _ = http_write_rerank_resp(fd, rid, mp, ml, 2, ptr_of(rr_idxs), ptr_of(rr_scrs), ka)
+                _ = http_conn_finish_req(slot)
+            } else {
+                _ = http_conn_close(slot)
+            }
+        }
+        if http_metrics[0] >= 5 and http_srv[4] == 0 { break }
+        if now_ns() - t_start > 3000000000 { break }
+    }
+
+    _ = http_server_close()
+
+    // Reap child and check exit status
+    buf wstatus: [u32; 2]
+    _ = ptr_write_u32(ptr_of(wstatus), 0)
+    let wr: i64 = sys_syscall(61, pid, ptr_of(wstatus), 0, 0)
+    let st: u64 = u64(ptr_read_u32(ptr_of(wstatus)))
+    let exit_code: u64 = (st >> 8) & 255
+    if wr < 0 or (st & 127) != 0 or exit_code != 0 {
+        return fail_exit(if exit_code != 0 { exit_code } else { 97 })
+    }
+    if http_metrics[10] < 3 { return fail_exit(98) }
+
+    _ = http_arena_free()
+
+    _ = io_put_bytes(ptr_of(S_LIVE_OK), S_LIVE_OK.len)
+    _ = io_put_u64(port)
+    _ = io_put_bytes(ptr_of(S_KA_REUSE), S_KA_REUSE.len)
+    _ = io_put_u64(http_metrics[10])
+    _ = io_put_bytes(ptr_of(S_SSE_USE), S_SSE_USE.len)
+    _ = io_put_bytes(ptr_of(S_ALL_PASS), S_ALL_PASS.len)
+    _ = io_flush()
+    0

@@ -1,0 +1,95 @@
+{
+  "cpu": {
+    "cpu_model": "13th Gen Intel(R) Core(TM) i5-13600K",
+    "logical_cpus": 20,
+    "os": "Linux-6.8.0-151-generic-x86_64-with-glibc2.39"
+  },
+  "model": "/home/jan/velvet-llm/models/SmolLM2-135M-Instruct-Q8_0.gguf",
+  "proof": {
+    "available": true,
+    "certified": true,
+    "wall1": "PROVED",
+    "x86_verify": "OK",
+    "x86_tv": "PROVED",
+    "syscalls": "OK",
+    "elf_bytes": 3280,
+    "raw": "CERTIFIED [velvet:stage19] elf_bytes=3280 wall1=PROVED x86_verify=OK x86_tv=PROVED syscalls=OK",
+    "cert_time_ms": 6.9,
+    "exec_exit": 0
+  },
+  "scheduler": {
+    "available": true,
+    "binary_kb": 17.5,
+    "raw": "SCHED_BENCH_OK steps=100000 ns_per_step=446 total_us=44669 admitted=100000 completed=99969 preemptions=0 resumes=0 prefix_toks_saved=8793337 kv_cons=1 q_cons=1\nSCHED_STRESS_OK steps=110 admitted=12 completed=12 preemptions=8 resumes=8 kv_cons=1 q_cons=1",
+    "steps": 100000,
+    "ns_per_step": 446,
+    "admitted": 100000,
+    "completed": 99969,
+    "prefix_toks_saved": 8793337
+  },
+  "ollama": {
+    "binary": "/usr/local/bin/ollama",
+    "daemon_reachable": true,
+    "models": [],
+    "binary_mb": 393.52
+  },
+  "results": [
+    {
+      "name": "Velvet-LLM",
+      "status": "ok",
+      "cold_start_ms": 20.9,
+      "binary_size_label": "587.5 KB (0 libc)",
+      "rss_mb": 185.7,
+      "single_ttft_ms": 17.48,
+      "single_decode_tps": 194.01,
+      "single_itl_p50_ms": 5.04,
+      "single_itl_p99_ms": 5.81,
+      "concurrent": {
+        "4": {
+          "ok": 4,
+          "total": 4,
+          "agg_tps": 485.6,
+          "ttft_p50_ms": 36.47,
+          "ttft_p99_ms": 62.88,
+          "itl_p50_ms": 5.93,
+          "itl_p99_ms": 20.18
+        },
+        "16": {
+          "ok": 16,
+          "total": 16,
+          "agg_tps": 828.22,
+          "ttft_p50_ms": 108.71,
+          "ttft_p99_ms": 199.77,
+          "itl_p50_ms": 12.99,
+          "itl_p99_ms": 137.62
+        }
+      },
+      "prefix_cold_ttft_ms": 145.11,
+      "prefix_warm_ttft_ms": 20.06,
+      "prefix_speedup": 7.23,
+      "prefix_hit_rate_pct": 100.0,
+      "cross_tenant_isolated": true,
+      "formal_proof": "Wall-1=PROVED + Wall-3=PROVED (3280B)",
+      "notes": ""
+    },
+    {
+      "name": "Ollama (llama.cpp)",
+      "status": "skipped (no local model pulled)",
+      "cold_start_ms": null,
+      "binary_size_label": "393.52 MB",
+      "rss_mb": null,
+      "single_ttft_ms": null,
+      "single_decode_tps": null,
+      "single_itl_p50_ms": null,
+      "single_itl_p99_ms": null,
+      "concurrent": {},
+      "prefix_cold_ttft_ms": null,
+      "prefix_warm_ttft_ms": null,
+      "prefix_speedup": null,
+      "prefix_hit_rate_pct": null,
+      "cross_tenant_isolated": null,
+      "formal_proof": "None",
+      "notes": ""
+    }
+  ]
+}

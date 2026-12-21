@@ -1,0 +1,155 @@
+// ===========================================================================
+// Velvet-LLM Continuous-Batching Scheduler Benchmark (`tests/bench_scheduler.vlv`)
+// ---------------------------------------------------------------------------
+// Runs 100,000 continuous-batching iterations with chunked prefill (budget=512),
+// multi-tenant prefix caching, decode token scheduling, KV block OOM preemption
+// & clean resume, and measures exact average ns/step!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "../src/io_util.vlv"
+include "../src/paged_kv_proof.vlv"
+include "../src/paged_kv.vlv"
+include "../src/scheduler.vlv"
+
+// 4 tenant system-prompt templates (128 tokens each)
+state tmpl_toks: [u32; 512].align(64)
+
+const S_RES:   [u8] = "SCHED_BENCH_OK steps="
+const S_NS:    [u8] = " ns_per_step="
+const S_TOTUS: [u8] = " total_us="
+const S_ADM:   [u8] = " admitted="
+const S_CMP:   [u8] = " completed="
+const S_PRE:   [u8] = " preemptions="
+const S_RESUM: [u8] = " resumes="
+const S_PFX:   [u8] = " prefix_toks_saved="
+const S_CONS:  [u8] = " kv_cons="
+const S_QCONS: [u8] = " q_cons="
+const S_STR:   [u8] = "SCHED_STRESS_OK steps="
+
+fn main() cap(io) -> i64 =
+    // 256 physical KV blocks (4096 token slots) for steady-state multi-tenant throughput bench
+    _ = kv_init(256)
+    _ = sched_init(32)
+
+    // Initialize 4 distinct tenant prompts (each 128 tokens)
+    let i: u64 = 0
+    loop {
+        if i >= 512 { break }
+        tmpl_toks[i] = u32(5000 + i)
+        i = i + 1
+    }
+
+    let steps: u64 = 100000
+    let next_rid: u64 = 1
+
+    // Warm up 1,000 steps
+    let w: u64 = 0
+    loop {
+        if w >= 1000 { break }
+        if sched_q_len[0] < 16 {
+            let tid: u64 = (next_rid & 3) + 1
+            let pptr: u64 = ptr_of(tmpl_toks) + ((tid - 1) * 128) * 4
+            _ = sched_submit(next_rid, tid, pptr, 96, 16, 1)
+            next_rid = next_rid + 1
+        }
+        _ = sched_step(512)
+        _ = sched_commit_step()
+        w = w + 1
+    }
+
+    // Re-init cleanly for timed 100,000-step benchmark (continuous batching, ~24 active seqs)
+    _ = kv_init(256)
+    _ = sched_init(32)
+    next_rid = 1
+
+    let t0: u64 = now_ns()
+    let s: u64 = 0
+    loop {
+        if s >= steps { break }
+        if sched_q_len[0] < 32 {
+            let tid: u64 = (next_rid & 3) + 1
+            let plen: u64 = 64 + ((next_rid * 17) & 63)   // 64..127 tokens
+            let mnew: u64 = 16 + ((next_rid * 13) & 31)   // 16..47 decode tokens
+            let pptr: u64 = ptr_of(tmpl_toks) + ((tid - 1) * 128) * 4
+            _ = sched_submit(next_rid, tid, pptr, plen, mnew, 1)
+            next_rid = next_rid + 1
+        }
+        _ = sched_step(512)
+        _ = sched_commit_step()
+        s = s + 1
+    }
+    let t1: u64 = now_ns()
+
+    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0 }
+    let ns_per_step: u64 = elapsed_ns / steps
+    let kv_ok: u64 = kv_conservation_ok()
+    let q_ok: u64 = sched_conservation_ok()
+    let cmp1: u64 = sched_meta[4]
+
+    _ = io_put_bytes(ptr_of(S_RES), S_RES.len)
+    _ = io_put_u64(steps)
+    _ = io_put_bytes(ptr_of(S_NS), S_NS.len)
+    _ = io_put_u64(ns_per_step)
+    _ = io_put_bytes(ptr_of(S_TOTUS), S_TOTUS.len)
+    _ = io_put_u64(elapsed_ns / 1000)
+    _ = io_put_bytes(ptr_of(S_ADM), S_ADM.len)
+    _ = io_put_u64(sched_meta[3])
+    _ = io_put_bytes(ptr_of(S_CMP), S_CMP.len)
+    _ = io_put_u64(cmp1)
+    _ = io_put_bytes(ptr_of(S_PRE), S_PRE.len)
+    _ = io_put_u64(sched_meta[5])
+    _ = io_put_bytes(ptr_of(S_RESUM), S_RESUM.len)
+    _ = io_put_u64(sched_meta[6])
+    _ = io_put_bytes(ptr_of(S_PFX), S_PFX.len)
+    _ = io_put_u64(sched_meta[7])
+    _ = io_put_bytes(ptr_of(S_CONS), S_CONS.len)
+    _ = io_put_u64(kv_ok)
+    _ = io_put_bytes(ptr_of(S_QCONS), S_QCONS.len)
+    _ = io_put_u64(q_ok)
+    _ = io_nl()
+
+    // Scenario 2: Tight KV pool (24 blocks) with unique tenants to force real OOM preemption & resume!
+    _ = kv_init(24)
+    _ = sched_init(16)
+    let r2: u64 = 1
+    loop {
+        if r2 > 12 { break }
+        // Distinct tenant IDs (1..12) => zero prefix sharing, each needs 2 prefill + 4 decode blocks
+        _ = sched_submit(r2, r2, 0, 32, 48, 1)
+        r2 = r2 + 1
+    }
+    let st2: u64 = 0
+    loop {
+        if st2 >= 2000 { break }
+        _ = sched_step(256)
+        _ = sched_commit_step()
+        st2 = st2 + 1
+        if sched_meta[4] >= 12 { break }
+    }
+    let kv_ok2: u64 = kv_conservation_ok()
+    let q_ok2: u64 = sched_conservation_ok()
+    let pre2: u64 = sched_meta[5]
+    let res2: u64 = sched_meta[6]
+    let cmp2: u64 = sched_meta[4]
+
+    _ = io_put_bytes(ptr_of(S_STR), S_STR.len)
+    _ = io_put_u64(st2)
+    _ = io_put_bytes(ptr_of(S_ADM), S_ADM.len)
+    _ = io_put_u64(sched_meta[3])
+    _ = io_put_bytes(ptr_of(S_CMP), S_CMP.len)
+    _ = io_put_u64(cmp2)
+    _ = io_put_bytes(ptr_of(S_PRE), S_PRE.len)
+    _ = io_put_u64(pre2)
+    _ = io_put_bytes(ptr_of(S_RESUM), S_RESUM.len)
+    _ = io_put_u64(res2)
+    _ = io_put_bytes(ptr_of(S_CONS), S_CONS.len)
+    _ = io_put_u64(kv_ok2)
+    _ = io_put_bytes(ptr_of(S_QCONS), S_QCONS.len)
+    _ = io_put_u64(q_ok2)
+    _ = io_nl()
+    _ = io_flush()
+
+    if kv_ok == 1 and q_ok == 1 and cmp1 > 1000
+       and kv_ok2 == 1 and q_ok2 == 1 and cmp2 == 12 and pre2 > 0 and res2 > 0 { 0 } else { 1 }

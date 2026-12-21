@@ -1,0 +1,133 @@
+{
+  "cpu": {
+    "cpu_model": "13th Gen Intel(R) Core(TM) i5-13600K",
+    "logical_cpus": 20,
+    "os": "Linux-6.8.0-151-generic-x86_64-with-glibc2.39"
+  },
+  "model": "/home/jan/velvet-llm/models/qwen2.5-0.5b-instruct-q8_0.gguf",
+  "proof": {
+    "available": true,
+    "certified": true,
+    "wall1": "PROVED",
+    "x86_verify": "OK",
+    "x86_tv": "PROVED",
+    "syscalls": "OK",
+    "elf_bytes": 3280,
+    "raw": "CERTIFIED [velvet:stage19] elf_bytes=3280 wall1=PROVED x86_verify=OK x86_tv=PROVED syscalls=OK",
+    "cert_time_ms": 7.1,
+    "exec_exit": 0
+  },
+  "scheduler": {
+    "available": true,
+    "binary_kb": 17.5,
+    "raw": "SCHED_BENCH_OK steps=100000 ns_per_step=431 total_us=43142 admitted=100000 completed=99969 preemptions=0 resumes=0 prefix_toks_saved=8793337 kv_cons=1 q_cons=1\nSCHED_STRESS_OK steps=110 admitted=12 completed=12 preemptions=8 resumes=8 kv_cons=1 q_cons=1",
+    "steps": 100000,
+    "ns_per_step": 431,
+    "admitted": 100000,
+    "completed": 99969,
+    "prefix_toks_saved": 8793337
+  },
+  "ollama": {
+    "binary": "/usr/local/bin/ollama",
+    "daemon_reachable": true,
+    "models": [],
+    "binary_mb": 393.52
+  },
+  "results": [
+    {
+      "name": "Velvet-LLM",
+      "status": "ok",
+      "cold_start_ms": 30.94,
+      "binary_size_label": "279.8 KB (0 libc)",
+      "rss_mb": 562.1,
+      "single_ttft_ms": 40.07,
+      "single_decode_tps": 59.97,
+      "single_itl_p50_ms": 16.55,
+      "single_itl_p99_ms": 19.72,
+      "concurrent": {
+        "4": {
+          "ok": 4,
+          "total": 4,
+          "agg_tps": 127.98,
+          "ttft_p50_ms": 90.35,
+          "ttft_p99_ms": 154.12,
+          "itl_p50_ms": 18.63,
+          "itl_p99_ms": 54.29
+        },
+        "16": {
+          "ok": 16,
+          "total": 16,
+          "agg_tps": 309.01,
+          "ttft_p50_ms": 280.89,
+          "ttft_p99_ms": 495.47,
+          "itl_p50_ms": 30.2,
+          "itl_p99_ms": 341.99
+        }
+      },
+      "prefix_cold_ttft_ms": 293.81,
+      "prefix_warm_ttft_ms": 40.62,
+      "prefix_speedup": 7.23,
+      "prefix_hit_rate_pct": 100.0,
+      "cross_tenant_isolated": true,
+      "formal_proof": "Wall-1=PROVED + Wall-3=PROVED (3280B)",
+      "notes": ""
+    },
+    {
+      "name": "PyTorch (14T CPU)",
+      "status": "ok",
+      "cold_start_ms": 1263.37,
+      "binary_size_label": "1497 MB (PyTorch+Python)",
+      "rss_mb": 3438.1,
+      "single_ttft_ms": 86.7,
+      "single_decode_tps": 14.33,
+      "single_itl_p50_ms": 69.19,
+      "single_itl_p99_ms": 75.96,
+      "concurrent": {
+        "4": {
+          "ok": 4,
+          "total": 4,
+          "agg_tps": 14.21,
+          "ttft_p50_ms": 3460.38,
+          "ttft_p99_ms": 6771.22,
+          "itl_p50_ms": 69.29,
+          "itl_p99_ms": 75.67
+        },
+        "16": {
+          "ok": 16,
+          "total": 16,
+          "agg_tps": 14.41,
+          "ttft_p50_ms": 16735.11,
+          "ttft_p99_ms": 33050.55,
+          "itl_p50_ms": 68.38,
+          "itl_p99_ms": 74.45
+        }
+      },
+      "prefix_cold_ttft_ms": 305.96,
+      "prefix_warm_ttft_ms": 329.48,
+      "prefix_speedup": 0.93,
+      "prefix_hit_rate_pct": 0.0,
+      "cross_tenant_isolated": null,
+      "formal_proof": "None",
+      "notes": "torch 2.2.2+cu121, 14 threads, arch=qwen2, prompt_toks=23"
+    },
+    {
+      "name": "Ollama (llama.cpp)",
+      "status": "skipped (no local model pulled)",
+      "cold_start_ms": null,
+      "binary_size_label": "393.52 MB",
+      "rss_mb": null,
+      "single_ttft_ms": null,
+      "single_decode_tps": null,
+      "single_itl_p50_ms": null,
+      "single_itl_p99_ms": null,
+      "concurrent": {},
+      "prefix_cold_ttft_ms": null,
+      "prefix_warm_ttft_ms": null,
+      "prefix_speedup": null,
+      "prefix_hit_rate_pct": null,
+      "cross_tenant_isolated": null,
+      "formal_proof": "None",
+      "notes": ""
+    }
+  ]
+}

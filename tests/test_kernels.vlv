@@ -1,0 +1,210 @@
+// ===========================================================================
+// Velvet-LLM Threadpool & CPU Kernels Unit Test (`tests/test_kernels.vlv`)
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "../src/io_util.vlv"
+include "../src/paged_kv_proof.vlv"
+include "../src/paged_kv.vlv"
+include "../src/threadpool.vlv"
+include "../src/kernels_cpu.vlv"
+include "../src/quant_ext.vlv"
+
+state t_x_f32:  [f32; 256].align(64)
+state t_x_qs:   [u8; 256].align(64)
+state t_x_ds:   [f32; 32].align(64)
+state t_w_q8:   [u8; 1024].align(64)
+state t_w_q4:   [u8; 1024].align(64)
+state t_w_q6:   [u8; 256].align(64)
+state t_y_out:  [f32; 16].align(64)
+
+const S_TP:   [u8] = "THREADPOOL_OK threads="
+const S_NS:   [u8] = " barrier_ns="
+const S_PASS: [u8] = "KERNELS_TEST_PASS\n"
+const S_FAIL: [u8] = "KERNELS_TEST_FAIL code="
+
+fn abs_f32(x: f32) with Inline -> f32 =
+    bits_to_f32(f32_to_bits(x) & 0x7FFFFFFF)
+
+fn fail(code: i64) cap(io) -> i64 =
+    _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len)
+    _ = io_put_i64(code)
+    _ = io_nl()
+    _ = io_flush()
+    _ = tp_shutdown()
+    code
+
+fn main() cap(io) -> i64 =
+    _ = kernels_init()
+
+    // 1. Math checks: f16, exp_f32, ln_f64, sin_cos_f64
+    if abs_f32(f16_to_f32(0x3C00) - 1.0) > 1.0e-6 { return fail(1) }
+    if abs_f32(f16_to_f32(0xC100) - (-2.5)) > 1.0e-6 { return fail(2) }
+    if f32_to_f16(1.5) != 0x3E00 { return fail(3) }
+    if f32_to_f16(-0.25) != 0xB400 { return fail(4) }
+    if abs_f32(exp_f32(0.0) - 1.0) > 1.0e-6 { return fail(5) }
+    if abs_f32(exp_f32(1.0) - 2.7182818) > 1.0e-5 { return fail(6) }
+    if abs_f32(exp_f32(-2.0) - 0.13533528) > 1.0e-5 { return fail(7) }
+    let s_pi2: f32 = f32(sin_cos_f64(1.5707963267948966, 0))
+    let c_pi2: f32 = f32(sin_cos_f64(1.5707963267948966, 1))
+    if abs_f32(s_pi2 - 1.0) > 1.0e-6 { return fail(8) }
+    if abs_f32(c_pi2) > 1.0e-6 { return fail(9) }
+    let ln10: f32 = f32(ln_f64(10.0))
+    if abs_f32(ln10 - 2.3025851) > 1.0e-5 { return fail(10) }
+
+    // 2. Quantize 256 elements (8 blocks) and verify Q8_0, Q4_0, Q6_K dot products!
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        let v: f32 = f32(i64((i % 13)) - 6) * 0.25
+        t_x_f32[i] = v
+        i = i + 1
+    }
+    _ = quantize_f32_to_q8_1(ptr_of(t_x_f32), ptr_of(t_x_qs), ptr_of(t_x_ds), 256)
+
+    // Build 2 rows of Q8_0 (8 blocks * 34 B = 272 B/row) with known weights
+    let ref_q8_0: f32 = 0.0
+    let ref_q8_1: f32 = 0.0
+    let b: u64 = 0
+    loop {
+        if b >= 8 { break }
+        let off0: u64 = b * 34
+        let off1: u64 = 272 + b * 34
+        let d0_h: u16 = f32_to_f16(0.5)
+        let d1_h: u16 = f32_to_f16(-0.25)
+        _ = ptr_write_u16(ptr_of(t_w_q8) + off0, u64(d0_h))
+        _ = ptr_write_u16(ptr_of(t_w_q8) + off1, u64(d1_h))
+        let j: u64 = 0
+        loop {
+            if j >= 32 { break }
+            let w0: i64 = i64((j % 7)) - 3
+            let w1: i64 = i64((j % 5)) - 2
+            _ = ptr_write_u8(ptr_of(t_w_q8) + off0 + 2 + j, u64(w0 & 255))
+            _ = ptr_write_u8(ptr_of(t_w_q8) + off1 + 2 + j, u64(w1 & 255))
+            let xv: f32 = t_x_f32[b * 32 + j]
+            ref_q8_0 = ref_q8_0 + f32(w0) * xv * 0.5
+            ref_q8_1 = ref_q8_1 + f32(w1) * xv * -0.25
+            j = j + 1
+        }
+        b = b + 1
+    }
+    _ = gemv_q8_0_2row(ptr_of(t_w_q8), ptr_of(t_w_q8) + 272, ptr_of(t_x_qs), ptr_of(t_x_ds), 8, ptr_of(k_f16_lut), ptr_of(t_y_out))
+    if abs_f32(t_y_out[0] - ref_q8_0) > 0.25 { return fail(20) }
+    if abs_f32(t_y_out[1] - ref_q8_1) > 0.25 { return fail(21) }
+
+    // Build 2 rows of Q4_0 (8 blocks * 18 B = 144 B/row) with known nibbles
+    let ref_q4_0: f32 = 0.0
+    let ref_q4_1: f32 = 0.0
+    b = 0
+    loop {
+        if b >= 8 { break }
+        let off0: u64 = b * 18
+        let off1: u64 = 144 + b * 18
+        _ = ptr_write_u16(ptr_of(t_w_q4) + off0, u64(f32_to_f16(0.5)))
+        _ = ptr_write_u16(ptr_of(t_w_q4) + off1, u64(f32_to_f16(0.25)))
+        let j: u64 = 0
+        loop {
+            if j >= 16 { break }
+            let lo0: u64 = (j * 3 + 2) & 15
+            let hi0: u64 = (j * 5 + 1) & 15
+            let lo1: u64 = (j * 7 + 4) & 15
+            let hi1: u64 = (j * 2 + 9) & 15
+            _ = ptr_write_u8(ptr_of(t_w_q4) + off0 + 2 + j, lo0 | (hi0 << 4))
+            _ = ptr_write_u8(ptr_of(t_w_q4) + off1 + 2 + j, lo1 | (hi1 << 4))
+            ref_q4_0 = ref_q4_0 + f32(i64(lo0) - 8) * t_x_f32[b * 32 + j] * 0.5
+            ref_q4_0 = ref_q4_0 + f32(i64(hi0) - 8) * t_x_f32[b * 32 + j + 16] * 0.5
+            ref_q4_1 = ref_q4_1 + f32(i64(lo1) - 8) * t_x_f32[b * 32 + j] * 0.25
+            ref_q4_1 = ref_q4_1 + f32(i64(hi1) - 8) * t_x_f32[b * 32 + j + 16] * 0.25
+            j = j + 1
+        }
+        b = b + 1
+    }
+    _ = gemv_q4_0_2row(ptr_of(t_w_q4), ptr_of(t_w_q4) + 144, ptr_of(t_x_qs), ptr_of(t_x_ds), 8, ptr_of(k_f16_lut), ptr_of(t_y_out))
+    if abs_f32(t_y_out[0] - ref_q4_0) > 0.5 { return fail(22) }
+    if abs_f32(t_y_out[1] - ref_q4_1) > 0.5 { return fail(23) }
+
+    // Build 1 superblock of Q6_K (256 elems, 210 bytes) and verify exact dot!
+    let pq6: u64 = ptr_of(t_w_q6)
+    let j: u64 = 0
+    loop {
+        if j >= 128 { break }
+        _ = ptr_write_u8(pq6 + j, ((j * 7 + 3) & 15) | (((j * 5 + 1) & 15) << 4))
+        j = j + 1
+    }
+    j = 0
+    loop {
+        if j >= 64 { break }
+        _ = ptr_write_u8(pq6 + 128 + j, (j * 19 + 5) & 255)
+        j = j + 1
+    }
+    j = 0
+    loop {
+        if j >= 16 { break }
+        let sc: i64 = i64((j % 7)) - 3
+        _ = ptr_write_u8(pq6 + 192 + j, u64(sc & 255))
+        j = j + 1
+    }
+    _ = ptr_write_u16(pq6 + 208, u64(f32_to_f16(0.125)))
+    // Reference scalar Q6_K dot
+    let ref_q6: f32 = 0.0
+    let hh: u64 = 0
+    loop {
+        if hh >= 2 { break }
+        let l: u64 = 0
+        loop {
+            if l >= 32 { break }
+            let is_i: u64 = l >> 4
+            let ql0: u64 = u64(ptr_read_u8(pq6 + hh * 64 + l))
+            let ql1: u64 = u64(ptr_read_u8(pq6 + hh * 64 + l + 32))
+            let qhb: u64 = u64(ptr_read_u8(pq6 + 128 + hh * 32 + l))
+            let q1: i64 = i64((ql0 & 15) | (((qhb >> 0) & 3) << 4)) - 32
+            let q2: i64 = i64((ql1 & 15) | (((qhb >> 2) & 3) << 4)) - 32
+            let q3: i64 = i64((ql0 >> 4) | (((qhb >> 4) & 3) << 4)) - 32
+            let q4: i64 = i64((ql1 >> 4) | (((qhb >> 6) & 3) << 4)) - 32
+            let s0: f32 = f32(i64(i8(ptr_read_u8(pq6 + 192 + hh * 8 + is_i + 0))))
+            let s2: f32 = f32(i64(i8(ptr_read_u8(pq6 + 192 + hh * 8 + is_i + 2))))
+            let s4: f32 = f32(i64(i8(ptr_read_u8(pq6 + 192 + hh * 8 + is_i + 4))))
+            let s6: f32 = f32(i64(i8(ptr_read_u8(pq6 + 192 + hh * 8 + is_i + 6))))
+            let base: u64 = hh * 128
+            ref_q6 = ref_q6 + s0 * f32(q1) * t_x_f32[base + l] * 0.125
+            ref_q6 = ref_q6 + s2 * f32(q2) * t_x_f32[base + l + 32] * 0.125
+            ref_q6 = ref_q6 + s4 * f32(q3) * t_x_f32[base + l + 64] * 0.125
+            ref_q6 = ref_q6 + s6 * f32(q4) * t_x_f32[base + l + 96] * 0.125
+            l = l + 1
+        }
+        hh = hh + 1
+    }
+    _ = gemv_q6_k_1row(pq6, ptr_of(t_x_qs), ptr_of(t_x_ds), 1, ptr_of(k_f16_lut), ptr_of(t_y_out))
+    if abs_f32(t_y_out[0] - ref_q6) > 1.0 { return fail(24) }
+
+    // 3. Threadpool 14-core barrier latency benchmark (1000 barriers)
+    let nt: i64 = tp_init(14)
+    if nt != 14 { return fail(30) }
+    // Warm up 50 barriers
+    let w: u64 = 0
+    loop {
+        if w >= 50 { break }
+        _ = tp_dispatch(90, 14, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        w = w + 1
+    }
+    let t0: u64 = now_ns()
+    let it: u64 = 0
+    loop {
+        if it >= 1000 { break }
+        _ = tp_dispatch(90, 14, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        it = it + 1
+    }
+    let t1: u64 = now_ns()
+    let avg_ns: u64 = (t1 - t0) / 1000
+
+    _ = io_put_bytes(ptr_of(S_TP), S_TP.len)
+    _ = io_put_u64(u64(nt))
+    _ = io_put_bytes(ptr_of(S_NS), S_NS.len)
+    _ = io_put_u64(avg_ns)
+    _ = io_nl()
+    _ = io_put_bytes(ptr_of(S_PASS), S_PASS.len)
+    _ = io_flush()
+    _ = tp_shutdown()
+    0

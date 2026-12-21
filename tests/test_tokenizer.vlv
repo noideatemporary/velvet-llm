@@ -1,0 +1,83 @@
+// ===========================================================================
+// Velvet-LLM Tokenizer Verification Test (`tests/test_tokenizer.vlv`)
+// ---------------------------------------------------------------------------
+// Usage: test_tokenizer <path/to/model.gguf>
+// Encodes 5 canonical prompts, prints exact token IDs, verifies lossless
+// round-trip decode, and reports init/encode timing!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "../src/io_util.vlv"
+include "../src/gguf.vlv"
+include "../src/tokenizer.vlv"
+
+state arg_model: [u8; 512].align(64)
+state out_toks:  [u32; 1024].align(64)
+state dec_buf:   [u8; 4096].align(64)
+
+const P0: [u8] = "Hello, world!"
+const P1: [u8] = "The capital of France is"
+const P2: [u8] = "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)"
+const P3: [u8] = "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n"
+const P4: [u8] = "1234567890 + 42 = 1234567932"
+
+const S_INIT:   [u8] = "TOK_INIT_OK init_ms="
+const S_SPEC:   [u8] = " special_cnt="
+const S_CASE:   [u8] = "CASE "
+const S_IDS:    [u8] = " ids=["
+const S_RT:     [u8] = "] roundtrip="
+const S_OK:     [u8] = "OK"
+const S_FAIL:   [u8] = "FAIL"
+const S_US:     [u8] = " encode_ns="
+
+fn run_case(idx: u64, txt_p: u64, txt_n: u64) cap(io) -> u64 =
+    let t0: u64 = now_ns()
+    let nt: u64 = tok_encode(txt_p, txt_n, ptr_of(out_toks), 1024, 0)
+    let t1: u64 = now_ns()
+    let dn: u64 = tok_decode(ptr_of(out_toks), nt, ptr_of(dec_buf), 4096)
+    let rt_ok: u64 = if dn == txt_n and mem_eq(ptr_of(dec_buf), txt_p, txt_n) == 1 { 1 } else { 0 }
+
+    _ = io_put_bytes(ptr_of(S_CASE), S_CASE.len)
+    _ = io_put_u64(idx)
+    _ = io_put_bytes(ptr_of(S_IDS), S_IDS.len)
+    let i: u64 = 0
+    loop {
+        if i >= nt { break }
+        if i > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(out_toks[i]))
+        i = i + 1
+    }
+    _ = io_put_bytes(ptr_of(S_RT), S_RT.len)
+    if rt_ok == 1 {
+        _ = io_put_bytes(ptr_of(S_OK), S_OK.len)
+    } else {
+        _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len)
+    }
+    _ = io_put_bytes(ptr_of(S_US), S_US.len)
+    _ = io_put_u64(if t1 >= t0 { t1 - t0 } else { 0 })
+    _ = io_nl()
+    rt_ok
+
+fn main() cap(io) -> i64 =
+    let alen: i64 = sys_argv_copy(1, arg_model, 510)
+    if alen <= 0 { return 1 }
+    arg_model[u64(alen)] = 0
+
+    if gguf_open_and_parse(ptr_of(arg_model)) < 0 { return 2 }
+    if tok_init() < 0 { return 3 }
+
+    _ = io_put_bytes(ptr_of(S_INIT), S_INIT.len)
+    _ = io_put_u64(tok_init_ns[0] / 1000000)
+    _ = io_put_bytes(ptr_of(S_SPEC), S_SPEC.len)
+    _ = io_put_u64(tok_spec_cnt[0])
+    _ = io_nl()
+
+    let ok: u64 = run_case(0, ptr_of(P0), P0.len)
+                + run_case(1, ptr_of(P1), P1.len)
+                + run_case(2, ptr_of(P2), P2.len)
+                + run_case(3, ptr_of(P3), P3.len)
+                + run_case(4, ptr_of(P4), P4.len)
+    _ = io_flush()
+    _ = gguf_close()
+    if ok == 5 { 0 } else { 4 }

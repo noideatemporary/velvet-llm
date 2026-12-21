@@ -1,0 +1,898 @@
+// ===========================================================================
+// Velvet-LLM Tensor Parallelism (TP=2/4/8) & Pipeline Parallelism (PP) Runtime
+// (`src/tp_pp_comm.vlv`) — Zero libc, Zero OpenMPI, Pure-Velvet AVX2 + NCCL!
+// ---------------------------------------------------------------------------
+// Expects `std/linux.vlv` and `std/simd.vlv` to be included by the caller.
+//
+// 1. Wall-1 SMT-Proved Sharding Geometry (`tp_shard_range`, `tp_head_owner`,
+//    `pp_stage_range`): proves disjoint, contiguous, exhaustive partitioning
+//    across all `tp_size in {1, 2, 4, 8}` with zero overlap & zero dropped rows.
+// 2. NVIDIA NCCL FFI Backend (`libnccl.so.2` via `ffi_dlopen`/`ffi_dlsym`/
+//    `ffi_invoke`): `ncclGetUniqueId`, `ncclCommInitRank`, `ncclAllReduce`,
+//    `ncclAllGather`, `ncclSend`, `ncclRecv`, `ncclGroupStart`, `ncclGroupEnd`,
+//    `ncclCommDestroy` — gracefully reports `nccl_available() == 0` on CPU hosts.
+// 3. Live Lock-Free Multi-Process `MAP_SHARED` SHM Ring-AllReduce & P2P:
+//    - `tp_comm_init(world_size)` / `tp_comm_destroy()`
+//    - `tp_comm_barrier(rank, world_size)` (ABA-free monotonic atomic barrier)
+//    - `tp_allreduce_sum_f32(rank, world_size, buf_ptr, n_elems)` (AVX2 `f32x8`
+//      parallel reduce-scatter + allgather in deterministic rank order!)
+//    - `pp_send_activations(src, dst, buf, n)` & `pp_recv_activations(...)`
+// 4. Sharded Megatron-Style Transformer Layer (`tp_layer_forward`):
+//    - Column-parallel Wq/Wk/Wv + local GQA heads + Row-parallel Wo -> AllReduce #1
+//    - Column-parallel Wgate/Wup + local SwiGLU + Row-parallel Wdown -> AllReduce #2
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Proved Sharding Geometry (100% Pure Velvet — Zero `cap(io)`)
+// ---------------------------------------------------------------------------
+
+fn tp_valid_world(tp_size: u64) -> u64
+    ensures result <= 1
+=
+    if tp_size == 1 or tp_size == 2 or tp_size == 4 or tp_size == 8 { 1 } else { 0 }
+
+// Wall-1 Proved Core: contiguous partition start index for `rank` splitting `total`
+// into `tp_size in {1,2,4,8}` shards of base width `q = total / tp_size`.
+// Ranks `0..tp_size-2` own `[r*q, (r+1)*q)`; rank `tp_size-1` owns `[(tp_size-1)*q, total)`.
+// Parameterizing over `q` keeps the core 100% pure linear integer arithmetic so Velvet's
+// Wall-1 SMT prover discharges every bounds, disjointness, ordering, exhaustiveness &
+// unique-owner law universally across all `tp_size in {1, 2, 4, 8}`!
+fn tp_shard_start_q(total: u64 in 0..65536, q: u64 in 0..65536, tp_size: u64 in 1..8, rank: u64 in 0..8) -> u64
+    requires rank <= tp_size
+    ensures result <= total
+=
+    if rank == 0 {
+        0
+    } else if rank >= tp_size {
+        total
+    } else if tp_size == 2 {
+        if q <= 32768 and q <= total { q } else { total }
+    } else if tp_size == 4 {
+        if q <= 16384 and q <= total and 2 * q <= total and 3 * q <= total {
+            if rank <= 1 { q }
+            else if rank <= 2 { 2 * q }
+            else { 3 * q }
+        } else {
+            total
+        }
+    } else if tp_size == 8 {
+        if q <= 8192 and q <= total and 2 * q <= total and 3 * q <= total and 4 * q <= total and 5 * q <= total and 6 * q <= total and 7 * q <= total {
+            if rank <= 1 { q }
+            else if rank <= 2 { 2 * q }
+            else if rank <= 3 { 3 * q }
+            else if rank <= 4 { 4 * q }
+            else if rank <= 5 { 5 * q }
+            else if rank <= 6 { 6 * q }
+            else { 7 * q }
+        } else {
+            total
+        }
+    } else {
+        total
+    }
+
+fn tp_shard_end_q(total: u64 in 0..65536, q: u64 in 0..65536, tp_size: u64 in 1..8, rank: u64 in 0..7) -> u64
+    requires rank < tp_size
+    ensures result <= total
+=
+    tp_shard_start_q(total, q, tp_size, rank + 1)
+
+// Unique rank owner of head/row `head_idx` in `0..n_heads` for base shard width `q`.
+fn tp_head_owner_q(head_idx: u64 in 0..65535, n_heads: u64 in 1..65536, q: u64 in 0..65536, tp_size: u64 in 1..8) -> u64
+    requires head_idx < n_heads
+    ensures result < tp_size
+=
+    if tp_size == 1 {
+        0
+    } else if tp_size == 2 {
+        if q <= 32768 and q <= n_heads {
+            if head_idx < q { 0 } else { 1 }
+        } else {
+            0
+        }
+    } else if tp_size == 4 {
+        if q <= 16384 and q <= n_heads and 2 * q <= n_heads and 3 * q <= n_heads {
+            if head_idx < 2 * q {
+                if head_idx < q { 0 } else { 1 }
+            } else {
+                if head_idx < 3 * q { 2 } else { 3 }
+            }
+        } else {
+            0
+        }
+    } else if tp_size == 8 {
+        if q <= 8192 and q <= n_heads and 2 * q <= n_heads and 3 * q <= n_heads and 4 * q <= n_heads and 5 * q <= n_heads and 6 * q <= n_heads and 7 * q <= n_heads {
+            if head_idx < 4 * q {
+                if head_idx < 2 * q {
+                    if head_idx < q { 0 } else { 1 }
+                } else {
+                    if head_idx < 3 * q { 2 } else { 3 }
+                }
+            } else {
+                if head_idx < 6 * q {
+                    if head_idx < 5 * q { 4 } else { 5 }
+                } else {
+                    if head_idx < 7 * q { 6 } else { 7 }
+                }
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+
+// Direct runtime entrypoints computing `q = total / tp_size` and delegating to proved core!
+fn tp_shard_start(total: u64 in 0..65536, tp_size: u64 in 1..8, rank: u64 in 0..8) -> u64
+    requires rank <= tp_size
+=
+    tp_shard_start_q(total, total / tp_size, tp_size, rank)
+
+fn tp_shard_end(total: u64 in 0..65536, tp_size: u64 in 1..8, rank: u64 in 0..7) -> u64
+    requires rank < tp_size
+=
+    tp_shard_end_q(total, total / tp_size, tp_size, rank)
+
+// Packed shard range: `(start << 32) | end` (for `total <= 65536`).
+fn tp_shard_range(total: u64 in 0..65536, tp_size: u64 in 1..8, rank: u64 in 0..7) -> u64
+    requires rank < tp_size
+=
+    let q: u64 = total / tp_size
+    (tp_shard_start_q(total, q, tp_size, rank) << 32) | tp_shard_end_q(total, q, tp_size, rank)
+
+fn tp_range_start(packed: u64) with Inline -> u64 =
+    packed >> 32
+
+fn tp_range_end(packed: u64) with Inline -> u64 =
+    packed & 0xFFFFFFFF
+
+fn tp_head_owner(head_idx: u64 in 0..65535, n_heads: u64 in 1..65536, tp_size: u64 in 1..8) -> u64
+    requires head_idx < n_heads
+=
+    tp_head_owner_q(head_idx, n_heads, n_heads / tp_size, tp_size)
+
+// --- Wall-1 Algebraic Sharding Laws (Zero Overlap, Exhaustive Coverage) ---
+
+law tp_shard_starts_at_zero(total: u64 in 0..65536, q: u64 in 0..65536, tp_size: u64 in 1..8):
+    tp_shard_start_q(total, q, tp_size, 0) == 0
+
+law tp_shard_exhaustive_tp1(total: u64 in 0..65536, q: u64 in 0..65536):
+    tp_shard_end_q(total, q, 1, 0) == total
+
+law tp_shard_exhaustive_tp2(total: u64 in 0..65536, q: u64 in 0..65536):
+    tp_shard_end_q(total, q, 2, 1) == total
+
+law tp_shard_exhaustive_tp4(total: u64 in 0..65536, q: u64 in 0..65536):
+    tp_shard_end_q(total, q, 4, 3) == total
+
+law tp_shard_exhaustive_tp8(total: u64 in 0..65536, q: u64 in 0..65536):
+    tp_shard_end_q(total, q, 8, 7) == total
+
+law tp_shard_contiguous_disjoint(total: u64 in 0..65536, q: u64 in 0..65536, tp_size: u64 in 2..8, r: u64 in 0..6)
+    requires r + 1 < tp_size
+    : tp_shard_end_q(total, q, tp_size, r) == tp_shard_start_q(total, q, tp_size, r + 1)
+
+law tp_shard_non_negative_tp2(total: u64 in 0..65536, q: u64 in 0..65536, r: u64 in 0..1):
+    tp_shard_start_q(total, q, 2, r) <= tp_shard_end_q(total, q, 2, r)
+
+law tp_shard_non_negative_tp4(total: u64 in 0..65536, q: u64 in 0..65536, r: u64 in 0..3):
+    tp_shard_start_q(total, q, 4, r) <= tp_shard_end_q(total, q, 4, r)
+
+law tp_shard_non_negative_tp8(total: u64 in 0..65536, q: u64 in 0..65536, r: u64 in 0..7):
+    tp_shard_start_q(total, q, 8, r) <= tp_shard_end_q(total, q, 8, r)
+
+law tp_shard_no_overlap_tp2(total: u64 in 0..65536, q: u64 in 0..65536):
+    tp_shard_end_q(total, q, 2, 0) <= tp_shard_start_q(total, q, 2, 1)
+
+law tp_shard_no_overlap_tp4(total: u64 in 0..65536, q: u64 in 0..16384, r1: u64 in 0..2, r2: u64 in 1..3)
+    requires r1 < r2 and q <= total and 2 * q <= total and 3 * q <= total
+    : tp_shard_end_q(total, q, 4, r1) <= tp_shard_start_q(total, q, 4, r2)
+
+law tp_shard_no_overlap_tp8(total: u64 in 0..65536, q: u64 in 0..8192, r1: u64 in 0..6, r2: u64 in 1..7)
+    requires r1 < r2 and q <= total and 2 * q <= total and 3 * q <= total and 4 * q <= total and 5 * q <= total and 6 * q <= total and 7 * q <= total
+    : tp_shard_end_q(total, q, 8, r1) <= tp_shard_start_q(total, q, 8, r2)
+
+law tp_head_owner_exact_tp1(h: u64 in 0..65535, n_heads: u64 in 1..65536, q: u64 in 0..65536)
+    requires h < n_heads
+    : tp_head_owner_q(h, n_heads, q, 1) == 0
+      and tp_shard_start_q(n_heads, q, 1, 0) <= h
+      and h < tp_shard_end_q(n_heads, q, 1, 0)
+
+law tp_head_owner_exact_tp2(h: u64 in 0..65535, n_heads: u64 in 1..65536, q: u64 in 0..65536, r: u64 in 0..1)
+    requires h < n_heads and r == tp_head_owner_q(h, n_heads, q, 2)
+    : tp_shard_start_q(n_heads, q, 2, r) <= h and h < tp_shard_end_q(n_heads, q, 2, r)
+
+law tp_head_owner_exact_tp4(h: u64 in 0..65535, n_heads: u64 in 1..65536, q: u64 in 0..65536, r: u64 in 0..3)
+    requires h < n_heads and r == tp_head_owner_q(h, n_heads, q, 4)
+    : tp_shard_start_q(n_heads, q, 4, r) <= h and h < tp_shard_end_q(n_heads, q, 4, r)
+
+law tp_head_owner_exact_tp8(h: u64 in 0..65535, n_heads: u64 in 1..65536, q: u64 in 0..65536, r: u64 in 0..7)
+    requires h < n_heads and r == tp_head_owner_q(h, n_heads, q, 8)
+    : tp_shard_start_q(n_heads, q, 8, r) <= h and h < tp_shard_end_q(n_heads, q, 8, r)
+
+// Pipeline Parallelism stage layer range reuses the exact same proved partition!
+fn pp_stage_range(n_layers: u64 in 1..1024, pp_size: u64 in 1..8, stage: u64 in 0..7) -> u64
+    requires stage < pp_size
+=
+    tp_shard_range(n_layers, pp_size, stage)
+
+// ---------------------------------------------------------------------------
+// 2. NVIDIA NCCL FFI Backend (`libnccl.so.2` via `ffi_dlopen`/`ffi_dlsym`)
+// ---------------------------------------------------------------------------
+
+const NCCL_LIB:    [u8] = "libnccl.so.2\u0000"
+const NCCL_SYM_00: [u8] = "ncclGetUniqueId\u0000"
+const NCCL_SYM_01: [u8] = "ncclCommInitRank\u0000"
+const NCCL_SYM_02: [u8] = "ncclAllReduce\u0000"
+const NCCL_SYM_03: [u8] = "ncclAllGather\u0000"
+const NCCL_SYM_04: [u8] = "ncclSend\u0000"
+const NCCL_SYM_05: [u8] = "ncclRecv\u0000"
+const NCCL_SYM_06: [u8] = "ncclGroupStart\u0000"
+const NCCL_SYM_07: [u8] = "ncclGroupEnd\u0000"
+const NCCL_SYM_08: [u8] = "ncclCommDestroy\u0000"
+
+// NCCL dataType & redOp constants
+const NCCL_FLOAT16:  u64 = 6
+const NCCL_FLOAT32:  u64 = 7
+const NCCL_BFLOAT16: u64 = 9
+const NCCL_SUM:      u64 = 0
+
+state nccl_fp: [u64; 12].align(64)
+// nccl_h: [0]=lib, [1]=probed, [2]=available
+state nccl_h:  [u64; 8].align(64)
+
+fn nccl_ok(r: u64) -> u32
+    ensures result <= 1
+=
+    if i32(r & 0xFFFFFFFF) == 0 { 1 } else { 0 }
+
+fn nccl_load_syms(lib: u64) cap(io) -> u32 =
+    nccl_fp[0] = ffi_dlsym(lib, NCCL_SYM_00)
+    nccl_fp[1] = ffi_dlsym(lib, NCCL_SYM_01)
+    nccl_fp[2] = ffi_dlsym(lib, NCCL_SYM_02)
+    nccl_fp[3] = ffi_dlsym(lib, NCCL_SYM_03)
+    nccl_fp[4] = ffi_dlsym(lib, NCCL_SYM_04)
+    nccl_fp[5] = ffi_dlsym(lib, NCCL_SYM_05)
+    nccl_fp[6] = ffi_dlsym(lib, NCCL_SYM_06)
+    nccl_fp[7] = ffi_dlsym(lib, NCCL_SYM_07)
+    nccl_fp[8] = ffi_dlsym(lib, NCCL_SYM_08)
+    let i: u32 = 0
+    loop {
+        if i >= 9 { break }
+        if nccl_fp[i] == 0 { return i + 1 }
+        i = i + 1
+    }
+    0
+
+// Graceful runtime probe: returns 1 iff `libnccl.so.2` and all 9 NCCL symbols load; 0 on CPU-only hosts.
+fn nccl_available() cap(io) -> u32 =
+    if nccl_h[1] != 0 { return u32(nccl_h[2]) }
+    nccl_h[1] = 1
+    nccl_h[2] = 0
+    let lib: u64 = ffi_dlopen(NCCL_LIB, 1)
+    if lib == 0 { return 0 }
+    nccl_h[0] = lib
+    if nccl_load_syms(lib) != 0 { return 0 }
+    nccl_h[2] = 1
+    1
+
+fn nccl_get_unique_id(uid_128b_ptr: u64) cap(io) -> u32 =
+    if nccl_available() == 0 or uid_128b_ptr == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[0], uid_128b_ptr)) == 0 { 2 } else { 0 }
+
+fn nccl_comm_init_rank(comm_out_ptr: u64, nranks: u32, uid_ptr: u64, rank: u32) cap(io) -> u32 =
+    if nccl_available() == 0 or comm_out_ptr == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[1], comm_out_ptr, u64(nranks), uid_ptr, u64(rank))) == 0 { 2 } else { 0 }
+
+fn nccl_all_reduce(sendbuf: u64, recvbuf: u64, count: u64, dtype: u64, op: u64, comm: u64, stream: u64) cap(io) -> u32 =
+    if nccl_available() == 0 or comm == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[2], sendbuf, recvbuf, count, dtype, op, comm, stream)) == 0 { 2 } else { 0 }
+
+fn nccl_all_gather(sendbuf: u64, recvbuf: u64, sendcount: u64, dtype: u64, comm: u64, stream: u64) cap(io) -> u32 =
+    if nccl_available() == 0 or comm == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[3], sendbuf, recvbuf, sendcount, dtype, comm, stream)) == 0 { 2 } else { 0 }
+
+fn nccl_send(sendbuf: u64, count: u64, dtype: u64, peer: u32, comm: u64, stream: u64) cap(io) -> u32 =
+    if nccl_available() == 0 or comm == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[4], sendbuf, count, dtype, u64(peer), comm, stream)) == 0 { 2 } else { 0 }
+
+fn nccl_recv(recvbuf: u64, count: u64, dtype: u64, peer: u32, comm: u64, stream: u64) cap(io) -> u32 =
+    if nccl_available() == 0 or comm == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[5], recvbuf, count, dtype, u64(peer), comm, stream)) == 0 { 2 } else { 0 }
+
+fn nccl_group_start() cap(io) -> u32 =
+    if nccl_available() == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[6])) == 0 { 2 } else { 0 }
+
+fn nccl_group_end() cap(io) -> u32 =
+    if nccl_available() == 0 { return 1 }
+    if nccl_ok(ffi_invoke(nccl_fp[7])) == 0 { 2 } else { 0 }
+
+fn nccl_comm_destroy(comm: u64) cap(io) -> u32 =
+    if nccl_available() == 0 or comm == 0 { return 0 }
+    if nccl_ok(ffi_invoke(nccl_fp[8], comm)) == 0 { 2 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 3. Live Lock-Free Multi-Process `MAP_SHARED` SHM Ring-AllReduce & P2P
+// ---------------------------------------------------------------------------
+// Memory layout inside `tp_shm_m[0]` (4,521,984 bytes, MAP_SHARED | ANON):
+//   +0       : world_size (u64)
+//   +64      : bar_arrived (u64, monotonic lock-free arrival counter)
+//   +512 + dst*128 + 0  : pp_seq_ready (u64, sender release counter)
+//   +512 + dst*128 + 8  : pp_n_elems   (u64)
+//   +512 + dst*128 + 16 : pp_src_rank  (u64)
+//   +512 + dst*128 + 64 : pp_seq_ack   (u64, receiver ack counter)
+//   +65536   + r*262144 : stage[r] (65536 f32s per rank r in 0..7)
+//   +2162688            : reduced_out (65536 f32s shared reduced output)
+//   +2424832 + d*262144 : pp_buf[d] (65536 f32s P2P inbox for stage d in 0..7)
+
+const TP_SHM_MAX_ELEMS:   u64 = 65536
+const TP_SHM_SLOT_BYTES:  u64 = 262144
+const TP_SHM_STAGE_BASE:  u64 = 65536
+const TP_SHM_OUT_BASE:    u64 = 2162688
+const TP_SHM_PP_CTL_BASE: u64 = 512
+const TP_SHM_PP_BUF_BASE: u64 = 2424832
+const TP_SHM_TOTAL_BYTES: u64 = 4521984
+
+state tp_shm_m:     [u64; 2].align(64) // [0]=base, [1]=len (for atomic_xadd_u64)
+state tp_local_bar: [u64; 4].align(64) // [0]=local_epoch, [1]=world_size, [2]=ar_calls, [3]=pp_calls
+
+fn tp_comm_init(world_size: u64) cap(io) -> i64 =
+    if tp_valid_world(world_size) == 0 { return -22 }
+    if tp_shm_m[0] != 0 {
+        _ = sys_munmap(tp_shm_m[0], tp_shm_m[1])
+        tp_shm_m[0] = 0
+        tp_shm_m[1] = 0
+    }
+    let p: i64 = sys_mmap_shared_rw(TP_SHM_TOTAL_BYTES)
+    if p < 0 { return p }
+    let base: u64 = u64(p)
+    tp_shm_m[0] = base
+    tp_shm_m[1] = TP_SHM_TOTAL_BYTES
+    // Zero control header (first 4096 bytes)
+    let i: u64 = 0
+    loop {
+        if i >= 4096 { break }
+        _ = ptr_write_u64(base + i, 0)
+        i = i + 8
+    }
+    _ = ptr_write_u64(base, world_size)
+    tp_local_bar[0] = 0
+    tp_local_bar[1] = world_size
+    tp_local_bar[2] = 0
+    tp_local_bar[3] = 0
+    0
+
+fn tp_comm_destroy() cap(io) -> i64 =
+    if tp_shm_m[0] != 0 {
+        _ = sys_munmap(tp_shm_m[0], tp_shm_m[1])
+        tp_shm_m[0] = 0
+        tp_shm_m[1] = 0
+    }
+    tp_local_bar[0] = 0
+    tp_local_bar[1] = 0
+    0
+
+// ABA-free lock-free monotonic atomic generation barrier across forked processes.
+fn tp_comm_barrier(rank: u64, world_size: u64) cap(io) -> u64 =
+    if world_size <= 1 or tp_shm_m[0] == 0 { return 0 }
+    let base: u64 = tp_shm_m[0]
+    let next_ep: u64 = tp_local_bar[0] + 1
+    let target: u64 = next_ep * world_size
+    // Full sequential-consistency release (`lock xadd`)
+    _ = atomic_xadd_u64(tp_shm_m, 64, 1)
+    let spins: u64 = 0
+    loop {
+        if ptr_read_u64(base + 64) >= target { break }
+        _ = cpu_pause()
+        spins = spins + 1
+        if (spins & 16383) == 0 {
+            _ = sys_sched_yield()
+        }
+    }
+    tp_local_bar[0] = next_ep
+    next_ep
+
+// Vectorized AVX2 `f32x8` fast copy (`dst` <- `src`, `n` floats)
+fn tp_copy_f32_avx2(dst: u64, src: u64, n: u64) cap(io) -> u64 =
+    let pd: u64 = dst
+    let ps: u64 = src
+    let rem: u64 = n
+    if rem >= 8 {
+        let v0: f32x8 = 0
+        let v1: f32x8 = 0
+        let v2: f32x8 = 0
+        let v3: f32x8 = 0
+        loop {
+            if rem < 32 { break }
+            _ = simd_load(v0, ps);      _ = simd_store(v0, pd)
+            _ = simd_load(v1, ps + 32); _ = simd_store(v1, pd + 32)
+            _ = simd_load(v2, ps + 64); _ = simd_store(v2, pd + 64)
+            _ = simd_load(v3, ps + 96); _ = simd_store(v3, pd + 96)
+            ps = ps + 128; pd = pd + 128; rem = rem - 32
+        }
+        loop {
+            if rem < 8 { break }
+            _ = simd_load(v0, ps); _ = simd_store(v0, pd)
+            ps = ps + 32; pd = pd + 32; rem = rem - 8
+        }
+        _ = simd_end()
+    }
+    loop {
+        if rem == 0 { break }
+        _ = ptr_write_u32(pd, ptr_read_u32(ps))
+        ps = ps + 4; pd = pd + 4; rem = rem - 1
+    }
+    n
+
+// Vectorized AVX2 `f32x8` Reduce-Scatter + AllGather AllReduce (SUM) across `world_size` processes.
+// Deterministic rank accumulation order `0, 1, ..., W-1` ensures bit-identical output on all ranks!
+fn tp_allreduce_chunk_f32(rank: u64, world_size: u64, buf_ptr: u64, n: u64) cap(io) -> u64 =
+    let base: u64 = tp_shm_m[0]
+    let my_stage: u64 = base + TP_SHM_STAGE_BASE + rank * TP_SHM_SLOT_BYTES
+    let out_shm: u64  = base + TP_SHM_OUT_BASE
+
+    // 1. Copy local partial vector into private SHM staging slot
+    _ = tp_copy_f32_avx2(my_stage, buf_ptr, n)
+
+    // 2. Barrier 1: all ranks finished publishing `stage[0..W-1]`
+    _ = tp_comm_barrier(rank, world_size)
+
+    // 3. Parallel Reduce-Scatter: each rank reduces its proved disjoint slice `[s0, s1)`
+    let rng: u64 = tp_shard_range(n, world_size, rank)
+    let s0: u64 = tp_range_start(rng)
+    let s1: u64 = tp_range_end(rng)
+    let cnt: u64 = s1 - s0
+    let off_b: u64 = s0 << 2
+    let dst_p: u64 = out_shm + off_b
+    let s0_p: u64  = base + TP_SHM_STAGE_BASE + off_b
+
+    // Initialize reduced slice with rank 0's contribution, then AVX2-accumulate ranks 1..W-1
+    if cnt >= 8 {
+        let acc0: f32x8 = 0
+        let acc1: f32x8 = 0
+        let vr0: f32x8 = 0
+        let vr1: f32x8 = 0
+        let idx: u64 = 0
+        loop {
+            if idx + 16 > cnt { break }
+            let ib: u64 = idx << 2
+            _ = simd_load(acc0, s0_p + ib)
+            _ = simd_load(acc1, s0_p + ib + 32)
+            let r: u64 = 1
+            loop {
+                if r >= world_size { break }
+                let rp: u64 = s0_p + r * TP_SHM_SLOT_BYTES + ib
+                _ = simd_load(vr0, rp)
+                _ = simd_load(vr1, rp + 32)
+                _ = simd_add_f32(acc0, acc0, vr0)
+                _ = simd_add_f32(acc1, acc1, vr1)
+                r = r + 1
+            }
+            _ = simd_store(acc0, dst_p + ib)
+            _ = simd_store(acc1, dst_p + ib + 32)
+            idx = idx + 16
+        }
+        loop {
+            if idx + 8 > cnt { break }
+            let ib: u64 = idx << 2
+            _ = simd_load(acc0, s0_p + ib)
+            let r: u64 = 1
+            loop {
+                if r >= world_size { break }
+                let rp: u64 = s0_p + r * TP_SHM_SLOT_BYTES + ib
+                _ = simd_load(vr0, rp)
+                _ = simd_add_f32(acc0, acc0, vr0)
+                r = r + 1
+            }
+            _ = simd_store(acc0, dst_p + ib)
+            idx = idx + 8
+        }
+        _ = simd_end()
+        loop {
+            if idx >= cnt { break }
+            let ib: u64 = idx << 2
+            let sum: f32 = bits_to_f32(u32(ptr_read_u32(s0_p + ib)))
+            let r: u64 = 1
+            loop {
+                if r >= world_size { break }
+                let rp: u64 = s0_p + r * TP_SHM_SLOT_BYTES + ib
+                sum = sum + bits_to_f32(u32(ptr_read_u32(rp)))
+                r = r + 1
+            }
+            _ = ptr_write_u32(dst_p + ib, u64(f32_to_bits(sum)))
+            idx = idx + 1
+        }
+    } else {
+        let idx: u64 = 0
+        loop {
+            if idx >= cnt { break }
+            let ib: u64 = idx << 2
+            let sum: f32 = bits_to_f32(u32(ptr_read_u32(s0_p + ib)))
+            let r: u64 = 1
+            loop {
+                if r >= world_size { break }
+                let rp: u64 = s0_p + r * TP_SHM_SLOT_BYTES + ib
+                sum = sum + bits_to_f32(u32(ptr_read_u32(rp)))
+                r = r + 1
+            }
+            _ = ptr_write_u32(dst_p + ib, u64(f32_to_bits(sum)))
+            idx = idx + 1
+        }
+    }
+
+    // 4. Barrier 2: all reduced slices in `out_shm[0..n)` are complete
+    _ = tp_comm_barrier(rank, world_size)
+
+    // 5. AllGather: copy full reduced buffer back into caller's `buf_ptr`
+    _ = tp_copy_f32_avx2(buf_ptr, out_shm, n)
+    tp_local_bar[2] = tp_local_bar[2] + 1
+    n
+
+fn tp_allreduce_sum_f32(rank: u64, world_size: u64, buf_ptr: u64, n_elems: u64) cap(io) -> u64 =
+    if world_size <= 1 or n_elems == 0 or tp_shm_m[0] == 0 { return n_elems }
+    let done: u64 = 0
+    loop {
+        if done >= n_elems { break }
+        let rem: u64 = n_elems - done
+        let chunk: u64 = if rem > TP_SHM_MAX_ELEMS { TP_SHM_MAX_ELEMS } else { rem }
+        _ = tp_allreduce_chunk_f32(rank, world_size, buf_ptr + (done << 2), chunk)
+        done = done + chunk
+    }
+    n_elems
+
+// Zero-copy SHM P2P Send/Recv for Pipeline Parallelism stage handoff.
+fn pp_send_activations(src_rank: u64, dst_rank: u64, buf_ptr: u64, n_elems: u64) cap(io) -> u64 =
+    if tp_shm_m[0] == 0 or dst_rank >= 8 or n_elems > TP_SHM_MAX_ELEMS { return 0 }
+    let base: u64 = tp_shm_m[0]
+    let ctl_off: u64 = TP_SHM_PP_CTL_BASE + dst_rank * 128
+    let dst_buf: u64 = base + TP_SHM_PP_BUF_BASE + dst_rank * TP_SHM_SLOT_BYTES
+    // Wait until receiver has acked any previous in-flight transfer
+    let spins: u64 = 0
+    loop {
+        if ptr_read_u64(base + ctl_off + 64) == ptr_read_u64(base + ctl_off) { break }
+        _ = cpu_pause()
+        spins = spins + 1
+        if (spins & 16383) == 0 { _ = sys_sched_yield() }
+    }
+    _ = tp_copy_f32_avx2(dst_buf, buf_ptr, n_elems)
+    _ = ptr_write_u64(base + ctl_off + 8, n_elems)
+    _ = ptr_write_u64(base + ctl_off + 16, src_rank)
+    // Release fence + publish sequence increment
+    _ = atomic_xadd_u64(tp_shm_m, ctl_off, 1)
+    tp_local_bar[3] = tp_local_bar[3] + 1
+    n_elems
+
+fn pp_recv_activations(src_rank: u64, dst_rank: u64, buf_ptr: u64, n_elems: u64) cap(io) -> u64 =
+    if tp_shm_m[0] == 0 or dst_rank >= 8 or n_elems > TP_SHM_MAX_ELEMS { return 0 }
+    let base: u64 = tp_shm_m[0]
+    let ctl_off: u64 = TP_SHM_PP_CTL_BASE + dst_rank * 128
+    let src_buf: u64 = base + TP_SHM_PP_BUF_BASE + dst_rank * TP_SHM_SLOT_BYTES
+    let want: u64 = ptr_read_u64(base + ctl_off + 64) + 1
+    let spins: u64 = 0
+    loop {
+        if ptr_read_u64(base + ctl_off) >= want { break }
+        _ = cpu_pause()
+        spins = spins + 1
+        if (spins & 16383) == 0 { _ = sys_sched_yield() }
+    }
+    let got_n: u64 = ptr_read_u64(base + ctl_off + 8)
+    let copy_n: u64 = if got_n < n_elems { got_n } else { n_elems }
+    _ = tp_copy_f32_avx2(buf_ptr, src_buf, copy_n)
+    // Release fence + ack consumption
+    _ = atomic_xadd_u64(tp_shm_m, ctl_off + 64, 1)
+    copy_n
+
+// ---------------------------------------------------------------------------
+// 4. Sharded Megatron-Style Transformer Layer (`tp_layer_forward`)
+// ---------------------------------------------------------------------------
+// Layer descriptor layout (`desc: u64`, 24 x u64):
+//   [0]  dim         (u64, e.g. 512)
+//   [1]  hidden      (u64, e.g. 1536)
+//   [2]  n_heads     (u64, e.g. 8)
+//   [3]  n_kv_heads  (u64, e.g. 4)
+//   [4]  head_dim    (u64, e.g. 64)
+//   [5]  pos         (u64, 0-indexed token position; seq_len = pos + 1)
+//   [6]  w_rms1      (f32[dim])
+//   [7]  wq          (f32[n_heads * head_dim, dim])
+//   [8]  wk          (f32[n_kv_heads * head_dim, dim])
+//   [9]  wv          (f32[n_kv_heads * head_dim, dim])
+//   [10] wo          (f32[dim, n_heads * head_dim])
+//   [11] w_rms2      (f32[dim])
+//   [12] wgate       (f32[hidden, dim])
+//   [13] wup         (f32[hidden, dim])
+//   [14] wdown       (f32[dim, hidden])
+//   [15] k_cache     (f32[max_seq, local_n_kv_heads, head_dim])
+//   [16] v_cache     (f32[max_seq, local_n_kv_heads, head_dim])
+//   [17] scratch     (local scratch buffer: >= (4*dim + 2*hidden) * 4 bytes)
+
+fn tp_exp_f32(x: f32) with Inline -> f32 =
+    if x < -87.3 { return 0.0 }
+    if x > 88.3 { return 3.4028234e38 }
+    let scaled: f32 = x * 1.4426950408889634
+    let ki: i64 = if scaled >= 0.0 { i64(scaled + 0.5) } else { i64(scaled - 0.5) }
+    let kf: f32 = f32(ki)
+    let r: f32 = (x - kf * 0.693359375) + kf * 0.00021219444
+    let p6: f32 = r * 0.0013888889 + 0.008333334
+    let p5: f32 = r * p6 + 0.041666668
+    let p4: f32 = r * p5 + 0.16666667
+    let p3: f32 = r * p4 + 0.5
+    let p2: f32 = r * p3 + 1.0
+    let p: f32 = r * p2 + 1.0
+    let pow2k: f32 = bits_to_f32(u32((ki + 127) << 23))
+    p * pow2k
+
+fn tp_rmsnorm_f32(out_ptr: u64, x_ptr: u64, w_ptr: u64, dim: u64, eps: f32) cap(io) -> u64 =
+    let ss: f32 = simd_dot_f32(x_ptr, x_ptr, dim)
+    let one: f32 = 1.0
+    let inv_rms: f32 = one / f32_sqrt(ss / f32(i64(dim)) + eps)
+    let sc: f32x8 = 0
+    let x0: f32x8 = 0
+    let w0: f32x8 = 0
+    _ = simd_splat_f32(sc, inv_rms)
+    let i: u64 = 0
+    loop {
+        if i + 8 > dim { break }
+        let off: u64 = i << 2
+        _ = simd_load(x0, x_ptr + off)
+        _ = simd_load(w0, w_ptr + off)
+        _ = simd_mul_f32(x0, x0, sc)
+        _ = simd_mul_f32(x0, x0, w0)
+        _ = simd_store(x0, out_ptr + off)
+        i = i + 8
+    }
+    _ = simd_end()
+    loop {
+        if i >= dim { break }
+        let off: u64 = i << 2
+        let xv: f32 = bits_to_f32(u32(ptr_read_u32(x_ptr + off)))
+        let wv: f32 = bits_to_f32(u32(ptr_read_u32(w_ptr + off)))
+        _ = ptr_write_u32(out_ptr + off, u64(f32_to_bits(xv * inv_rms * wv)))
+        i = i + 1
+    }
+    0
+
+fn tp_vec_add_inplace_f32(dst: u64, src: u64, n: u64) cap(io) -> u64 =
+    let a0: f32x8 = 0
+    let b0: f32x8 = 0
+    let i: u64 = 0
+    loop {
+        if i + 8 > n { break }
+        let off: u64 = i << 2
+        _ = simd_load(a0, dst + off)
+        _ = simd_load(b0, src + off)
+        _ = simd_add_f32(a0, a0, b0)
+        _ = simd_store(a0, dst + off)
+        i = i + 8
+    }
+    _ = simd_end()
+    loop {
+        if i >= n { break }
+        let off: u64 = i << 2
+        let av: f32 = bits_to_f32(u32(ptr_read_u32(dst + off)))
+        let bv: f32 = bits_to_f32(u32(ptr_read_u32(src + off)))
+        _ = ptr_write_u32(dst + off, u64(f32_to_bits(av + bv)))
+        i = i + 1
+    }
+    0
+
+// Column-parallel linear projection: computes output rows `[r0..r1)` of `y = W @ x`,
+// where `W` has shape `[rows_total, K]` (row-major). Writes `y_local[0 .. r1-r0)`.
+fn tp_linear_col_parallel_f32(y_local: u64, w_base: u64, x_ptr: u64, r0: u64, r1: u64, K: u64) cap(io) -> u64 =
+    let row_b: u64 = K << 2
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let wp: u64 = w_base + r * row_b
+        let v: f32 = simd_dot_f32(wp, x_ptr, K)
+        _ = ptr_write_u32(y_local + ((r - r0) << 2), u64(f32_to_bits(v)))
+        r = r + 1
+    }
+    r1 - r0
+
+// Row-parallel linear projection: computes partial `y_partial[0..M)` using ONLY
+// input columns `[c0..c1)` of `W[M, K_total]` multiplied by `x_local[0..c1-c0)`.
+fn tp_linear_row_parallel_f32(y_partial: u64, w_base: u64, x_local: u64, M: u64, K_total: u64, c0: u64, c1: u64) cap(io) -> u64 =
+    let row_b: u64 = K_total << 2
+    let col_off_b: u64 = c0 << 2
+    let k_loc: u64 = c1 - c0
+    let r: u64 = 0
+    loop {
+        if r >= M { break }
+        let wp: u64 = w_base + r * row_b + col_off_b
+        let v: f32 = simd_dot_f32(wp, x_local, k_loc)
+        _ = ptr_write_u32(y_partial + (r << 2), u64(f32_to_bits(v)))
+        r = r + 1
+    }
+    M
+
+fn tp_swiglu_inplace_f32(gate_ptr: u64, up_ptr: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let off: u64 = i << 2
+        let g: f32 = bits_to_f32(u32(ptr_read_u32(gate_ptr + off)))
+        let u: f32 = bits_to_f32(u32(ptr_read_u32(up_ptr + off)))
+        let neg_g: f32 = bits_to_f32(f32_to_bits(g) ^ 0x80000000)
+        let silu: f32 = g / (tp_exp_f32(neg_g) + 1.0)
+        _ = ptr_write_u32(gate_ptr + off, u64(f32_to_bits(silu * u)))
+        i = i + 1
+    }
+    n
+
+// Local GQA Flash online-softmax attention over `[0..seq_len)` for local Q heads `[q_h0..q_h1)`.
+fn tp_gqa_attention_local_f32(
+    attn_loc: u64, q_loc: u64, k_cache: u64, v_cache: u64,
+    q_h0: u64, q_h1: u64, kv_h0: u64, local_n_kv: u64,
+    n_rep: u64, head_dim: u64, seq_len: u64
+) cap(io) -> u64 =
+    let one: f32 = 1.0
+    let scale: f32 = one / f32_sqrt(f32(i64(head_dim)))
+    let hd_b: u64 = head_dim << 2
+    let tok_stride_b: u64 = local_n_kv * hd_b
+    let vs: f32x8 = 0
+    let vv: f32x8 = 0
+    let vo: f32x8 = 0
+
+    let h: u64 = q_h0
+    loop {
+        if h >= q_h1 { break }
+        let lh: u64 = h - q_h0
+        let kvh_glob: u64 = h / n_rep
+        let kvh_loc: u64 = kvh_glob - kv_h0
+        let qp: u64 = q_loc + lh * hd_b
+        let op: u64 = attn_loc + lh * hd_b
+        let d0: u64 = 0
+        loop {
+            if d0 >= head_dim { break }
+            _ = ptr_write_u32(op + (d0 << 2), 0)
+            d0 = d0 + 1
+        }
+
+        let m_max: f32 = -1.0e30
+        let l_sum: f32 = 0.0
+        let t: u64 = 0
+        loop {
+            if t >= seq_len { break }
+            let kv_off: u64 = t * tok_stride_b + kvh_loc * hd_b
+            let kp: u64 = k_cache + kv_off
+            let vp: u64 = v_cache + kv_off
+            let score: f32 = simd_dot_f32(qp, kp, head_dim) * scale
+            let pw: f32 = 0.0
+            if score > m_max {
+                let resc: f32 = tp_exp_f32(m_max - score)
+                _ = simd_splat_f32(vs, resc)
+                let d: u64 = 0
+                loop {
+                    if d + 8 > head_dim { break }
+                    let db: u64 = d << 2
+                    _ = simd_load(vo, op + db); _ = simd_mul_f32(vo, vo, vs); _ = simd_store(vo, op + db)
+                    d = d + 8
+                }
+                _ = simd_end()
+                l_sum = l_sum * resc + 1.0
+                m_max = score
+                pw = 1.0
+            } else {
+                pw = tp_exp_f32(score - m_max)
+                l_sum = l_sum + pw
+            }
+            _ = simd_splat_f32(vs, pw)
+            let d2: u64 = 0
+            loop {
+                if d2 + 8 > head_dim { break }
+                let db: u64 = d2 << 2
+                _ = simd_load(vv, vp + db)
+                _ = simd_load(vo, op + db)
+                _ = simd_fma_f32(vo, vv, vs)
+                _ = simd_store(vo, op + db)
+                d2 = d2 + 8
+            }
+            _ = simd_end()
+            t = t + 1
+        }
+        let inv_l: f32 = if l_sum > 0.0 { one / l_sum } else { 0.0 }
+        _ = simd_splat_f32(vs, inv_l)
+        let d3: u64 = 0
+        loop {
+            if d3 + 8 > head_dim { break }
+            let db: u64 = d3 << 2
+            _ = simd_load(vo, op + db); _ = simd_mul_f32(vo, vo, vs); _ = simd_store(vo, op + db)
+            d3 = d3 + 8
+        }
+        _ = simd_end()
+        h = h + 1
+    }
+    q_h1 - q_h0
+
+// Full Megatron-Style Tensor-Parallel Transformer Layer Forward Pass:
+//   1. RMSNorm1 (replicated)
+//   2. Column-parallel Wq/Wk/Wv -> local GQA attention -> Row-parallel Wo -> AllReduce #1
+//   3. Residual add + RMSNorm2 (replicated)
+//   4. Column-parallel Wgate/Wup -> local SwiGLU -> Row-parallel Wdown -> AllReduce #2
+//   5. Residual add -> exact replicated hidden state `x[0..dim)` on every rank!
+fn tp_layer_forward(rank: u64, tp_size: u64, x_ptr: u64, desc: u64) cap(io) -> u64 =
+    let dim: u64        = ptr_read_u64(desc + 0)
+    let hidden: u64     = ptr_read_u64(desc + 8)
+    let n_heads: u64    = ptr_read_u64(desc + 16)
+    let n_kv_heads: u64 = ptr_read_u64(desc + 24)
+    let head_dim: u64   = ptr_read_u64(desc + 32)
+    let pos: u64        = ptr_read_u64(desc + 40)
+    let w_rms1: u64     = ptr_read_u64(desc + 48)
+    let wq: u64         = ptr_read_u64(desc + 56)
+    let wk: u64         = ptr_read_u64(desc + 64)
+    let wv: u64         = ptr_read_u64(desc + 72)
+    let wo: u64         = ptr_read_u64(desc + 80)
+    let w_rms2: u64     = ptr_read_u64(desc + 88)
+    let wgate: u64      = ptr_read_u64(desc + 96)
+    let wup: u64        = ptr_read_u64(desc + 104)
+    let wdown: u64      = ptr_read_u64(desc + 112)
+    let k_cache: u64    = ptr_read_u64(desc + 120)
+    let v_cache: u64    = ptr_read_u64(desc + 128)
+    let scratch: u64    = ptr_read_u64(desc + 136)
+
+    // Partition scratch space (all 64B-friendly sizes for realistic dim/hidden multiples of 16)
+    let dim_b: u64      = dim << 2
+    let hid_b: u64      = hidden << 2
+    let xn_p: u64       = scratch
+    let q_loc_p: u64    = xn_p + dim_b
+    let attn_loc_p: u64 = q_loc_p + dim_b
+    let proj_p: u64     = attn_loc_p + dim_b
+    let gate_loc_p: u64 = proj_p + dim_b
+    let up_loc_p: u64   = gate_loc_p + hid_b
+
+    // Wall-1 proved disjoint shard ranges for Q heads, KV heads, and FFN hidden rows
+    let q_rng: u64  = tp_shard_range(n_heads, tp_size, rank)
+    let qh0: u64    = tp_range_start(q_rng)
+    let qh1: u64    = tp_range_end(q_rng)
+    let kv_rng: u64 = tp_shard_range(n_kv_heads, tp_size, rank)
+    let kvh0: u64   = tp_range_start(kv_rng)
+    let kvh1: u64   = tp_range_end(kv_rng)
+    let ff_rng: u64 = tp_shard_range(hidden, tp_size, rank)
+    let ff0: u64    = tp_range_start(ff_rng)
+    let ff1: u64    = tp_range_end(ff_rng)
+
+    let q_r0: u64  = qh0 * head_dim
+    let q_r1: u64  = qh1 * head_dim
+    let kv_r0: u64 = kvh0 * head_dim
+    let kv_r1: u64 = kvh1 * head_dim
+    let local_n_kv: u64 = kvh1 - kvh0
+    let n_rep: u64 = n_heads / n_kv_heads
+    let tok_kv_off: u64 = pos * local_n_kv * (head_dim << 2)
+
+    // 1. Pre-Attention RMSNorm (replicated)
+    _ = tp_rmsnorm_f32(xn_p, x_ptr, w_rms1, dim, 1.0e-5)
+
+    // 2. Column-Parallel Wq / Wk / Wv projections
+    _ = tp_linear_col_parallel_f32(q_loc_p, wq, xn_p, q_r0, q_r1, dim)
+    _ = tp_linear_col_parallel_f32(k_cache + tok_kv_off, wk, xn_p, kv_r0, kv_r1, dim)
+    _ = tp_linear_col_parallel_f32(v_cache + tok_kv_off, wv, xn_p, kv_r0, kv_r1, dim)
+
+    // 3. Local GQA Attention over local KV heads
+    _ = tp_gqa_attention_local_f32(
+        attn_loc_p, q_loc_p, k_cache, v_cache,
+        qh0, qh1, kvh0, local_n_kv, n_rep, head_dim, pos + 1
+    )
+
+    // 4. Row-Parallel Wo projection -> partial sum in `proj_p[0..dim)`
+    _ = tp_linear_row_parallel_f32(proj_p, wo, attn_loc_p, dim, n_heads * head_dim, q_r0, q_r1)
+
+    // 5. AllReduce #1 (Attention output) + Residual add
+    _ = tp_allreduce_sum_f32(rank, tp_size, proj_p, dim)
+    _ = tp_vec_add_inplace_f32(x_ptr, proj_p, dim)
+
+    // 6. Pre-FFN RMSNorm (replicated)
+    _ = tp_rmsnorm_f32(xn_p, x_ptr, w_rms2, dim, 1.0e-5)
+
+    // 7. Column-Parallel Wgate / Wup + Local SwiGLU
+    _ = tp_linear_col_parallel_f32(gate_loc_p, wgate, xn_p, ff0, ff1, dim)
+    _ = tp_linear_col_parallel_f32(up_loc_p, wup, xn_p, ff0, ff1, dim)
+    _ = tp_swiglu_inplace_f32(gate_loc_p, up_loc_p, ff1 - ff0)
+
+    // 8. Row-Parallel Wdown projection -> partial sum in `proj_p[0..dim)`
+    _ = tp_linear_row_parallel_f32(proj_p, wdown, gate_loc_p, dim, hidden, ff0, ff1)
+
+    // 9. AllReduce #2 (FFN output) + Residual add
+    _ = tp_allreduce_sum_f32(rank, tp_size, proj_p, dim)
+    _ = tp_vec_add_inplace_f32(x_ptr, proj_p, dim)
+    0

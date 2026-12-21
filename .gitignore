@@ -1,0 +1,16 @@
+# Model weights & runtime data (never commit multi-GB weights!)
+models/
+*.gguf
+*.safetensors
+*.bin
+*.wal
+
+# Build outputs (published as GitHub Release binaries)
+build/
+
+# Python & scratch artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+tmp/
+*.tmp

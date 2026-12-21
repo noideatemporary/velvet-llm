@@ -1,0 +1,2325 @@
+// ===========================================================================
+// Velvet-LLM Qwen4-35B-A3B Hybrid MoE Inference Engine (`src/qwen4_moe.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure Velvet — Zero C, Zero Python, Zero External Libraries!
+//
+// Expects:
+//   `std/linux.vlv`, `std/arena.vlv`, `std/simd.vlv`, `src/io_util.vlv`,
+//   `src/gguf.vlv`, `src/tokenizer.vlv`, `src/paged_kv_proof.vlv`,
+//   `src/paged_kv.vlv`, `src/threadpool.vlv`, `src/kernels_cpu.vlv`,
+//   `src/quant_ext.vlv`.
+//
+// Exact `qwen4exp` (Qwen4-35B-A3B) 40-Layer Hybrid Architecture:
+//   - Multi-shard zero-copy `mmap` GGUF loader (maps shard 1 + engram shard 2+
+//     and indexes all tensors across shards into a unified O(1) hash table).
+//   - 4-Stream GatedResidual Hyper-Connections (`hc_count=4`, `hc_low_rank=256`):
+//     grouped per-stream RMSNorm -> low-rank SiLU gate -> sigmoid stream mean,
+//     and `2 * sigmoid(inject)` per-stream residual combination.
+//   - Per-Layer N-Gram Engram Embeddings (PLE, layer 1, 160M-row IQ4_NL table):
+//     64-bit wrapping XOR bigram/trigram hash -> 16-head 128-d gather ->
+//     BF16 key/value projections -> signed-sqrt sigmoid gate -> dilated causal
+//     depthwise conv1d (`kernel=4`, `dilation=3`) + SiLU residual injection.
+//   - 30x Gated DeltaNet (`linear_attention`) layers:
+//     merged `attn_qkv_gate` + `ssm_beta_alpha`, depthwise causal `conv1d(k=4)`
+//     + SiLU, L2-normalized Q/K (`x / sqrt(sum(x^2) + eps)`), 14-core AVX2
+//     fused Delta-Rule state recurrence `S[32, 128, 128]` (tiled K-heads
+//     `hk = hv % 16`), sigmoid-gated RMSNorm (`ssm_norm`), `ssm_out`.
+//   - 10x Full / Qwen Sparse Attention (QSA) layers (every 4th layer):
+//     interleaved `[Q | Gate]` projection (`16` Q heads, `2` KV heads, `d=256`),
+//     QK-RMSNorm, Partial IMRoPE (`rope_dim=64`, NeoX split-half, `theta=1e7`),
+//     FP16 KV cache (exact dense causal attention for `pos < 2048` and optional
+//     QSA 4-token block-pooled lightning indexer beyond 2048), sigmoid head
+//     output gate, `attn_output`.
+//   - 256-Expert Sparse MoE (`top_k=8`, softmax router + renorm) + Gated Shared
+//     Expert (`sigmoid(ffn_gate_inp_shexp . x)`), dispatched across 14 pinned
+//     physical cores (6 P-cores + 8 E-cores) with dynamic work-stealing and
+//     zero-copy AVX2/AVX-VNNI `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` /
+//     `BF16` / `F16` / `F32` kernels!
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Static State: Multi-Shard GGUF Registry & Qwen4 Config
+// ---------------------------------------------------------------------------
+
+// Up to 8 shards: [s*4 + 0]=base, [+1]=size, [+2]=fd, [+3]=loaded
+state q4_shards: [u64; 32].align(64)
+state q4_n_shards: [u64; 1].align(64)
+
+// Unified multi-shard tensor table (up to 2048 tensors, 4096-slot O(1) HT)
+state q4_t_cnt:      [u64; 1].align(64)
+state q4_t_name_ptr: [u64; 2048].align(64)
+state q4_t_name_len: [u64; 2048].align(64)
+state q4_t_data_ptr: [u64; 2048].align(64)
+state q4_t_type:     [u32; 2048].align(64)
+state q4_t_dim0:     [u64; 2048].align(64)
+state q4_t_dim1:     [u64; 2048].align(64)
+state q4_t_dim2:     [u64; 2048].align(64)
+state q4_t_hash:     [u64; 2048].align(64)
+state q4_t_ht:       [u32; 4096].align(64)
+
+// Model hyperparameters `q4_cfg[48]`:
+//   [0]  loaded (0/1)
+//   [1]  n_layers (trunk layers = block_count - nextn_predict_layers = 40)
+//   [2]  block_count_all (41)
+//   [3]  nextn_layers (1)
+//   [4]  dim (2048)
+//   [5]  vocab (248320)
+//   [6]  n_heads (16)
+//   [7]  n_kv_heads (2)
+//   [8]  head_dim (256)
+//   [9]  rope_dim (64)
+//   [10] rope_theta_bits (f32 bits, 10000000.0)
+//   [11] rms_eps_bits (f32 bits, 1e-6)
+//   [12] hc_count (4)
+//   [13] hc_low_rank (256)
+//   [14] hc_dim (hc_count * dim = 8192)
+//   [15] n_expert (256)
+//   [16] n_expert_used (8)
+//   [17] n_ff_exp (512)
+//   [18] n_ff_shexp (512)
+//   [19] ssm_d_conv (4)
+//   [20] ssm_d_state (128)
+//   [21] ssm_n_group (16 = n_k_heads)
+//   [22] ssm_dt_rank (32 = n_v_heads)
+//   [23] ssm_d_inner (4096)
+//   [24] ple_enabled (0/1)
+//   [25] ple_layer (1)
+//   [26] ple_ngram_size (3)
+//   [27] ple_heads_per_ngram (8)
+//   [28] ple_n_heads (16)
+//   [29] ple_head_dim (128)
+//   [30] ple_conv_kernel (4)
+//   [31] ple_eos_token_id (248044)
+//   [32] max_ctx (2048)
+//   [33] n_threads (14)
+//   [34] load_ns
+//   [35] eos_token_id (248046)
+//   [36] n_recr_layers (30)
+//   [37] n_attn_layers (10)
+state q4_cfg: [u64; 48].align(64)
+
+// Per-layer classification & dense cache index
+state q4_is_recr:  [u8; 64].align(64)
+state q4_recr_idx: [u32; 64].align(64)   // 0..29 for GDN layers
+state q4_attn_idx: [u32; 64].align(64)   // 0..9 for QSA layers
+
+// PLE n-gram hash constants (read from GGUF metadata)
+state q4_ple_mult:   [u64; 8].align(64)
+state q4_ple_hoff:   [u64; 32].align(64)
+state q4_ple_hvocab: [u64; 32].align(64)
+
+// Global weight pointers & GGML types:
+//   [0]=tok_embd_p, [1]=tok_embd_t,
+//   [2]=out_hc_norm_p, [3]=out_hc_down_p, [4]=out_hc_down_t,
+//   [5]=out_hc_up_p, [6]=out_hc_up_t,
+//   [7]=output_p, [8]=output_t,
+//   [9]=ple_embd_p, [10]=ple_embd_t
+state q4_gw: [u64; 16].align(64)
+
+// PLE layer weights (at ple_layer = 1):
+//   [0]=ple_key_p, [1]=ple_key_t, [2]=ple_val_p, [3]=ple_val_t,
+//   [4]=ple_nrm_k_p, [5]=ple_nrm_q_p, [6]=ple_nrm_c_p,
+//   [7]=ple_conv_p, [8]=ple_conv_t
+state q4_ple_w: [u64; 16].align(64)
+
+// Per-layer weight pointers & GGML types (up to 48 trunk layers)
+state q4_hc_an_p:   [u64; 48].align(64)
+state q4_hc_adi_p:  [u64; 48].align(64)
+state q4_hc_adi_t:  [u32; 48].align(64)
+state q4_hc_au_p:   [u64; 48].align(64)
+state q4_hc_au_t:   [u32; 48].align(64)
+
+state q4_hc_fn_p:   [u64; 48].align(64)
+state q4_hc_fdi_p:  [u64; 48].align(64)
+state q4_hc_fdi_t:  [u32; 48].align(64)
+state q4_hc_fu_p:   [u64; 48].align(64)
+state q4_hc_fu_t:   [u32; 48].align(64)
+
+// GDN weights
+state q4_qkvg_p:    [u64; 48].align(64)
+state q4_qkvg_t:    [u32; 48].align(64)
+state q4_ba_p:      [u64; 48].align(64)
+state q4_ba_t:      [u32; 48].align(64)
+state q4_sconv_p:   [u64; 48].align(64)
+state q4_sconv_t:   [u32; 48].align(64)
+state q4_sdt_p:     [u64; 48].align(64)
+state q4_sa_p:      [u64; 48].align(64)
+state q4_snrm_p:    [u64; 48].align(64)
+state q4_sout_p:    [u64; 48].align(64)
+state q4_sout_t:    [u32; 48].align(64)
+
+// Full/QSA attention weights
+state q4_wq_p:      [u64; 48].align(64)
+state q4_wq_t:      [u32; 48].align(64)
+state q4_wk_p:      [u64; 48].align(64)
+state q4_wk_t:      [u32; 48].align(64)
+state q4_wv_p:      [u64; 48].align(64)
+state q4_wv_t:      [u32; 48].align(64)
+state q4_wo_p:      [u64; 48].align(64)
+state q4_wo_t:      [u32; 48].align(64)
+state q4_qnrm_p:    [u64; 48].align(64)
+state q4_knrm_p:    [u64; 48].align(64)
+
+// Sparse MoE + Shared Expert weights
+state q4_rgate_p:   [u64; 48].align(64)
+state q4_rgate_t:   [u32; 48].align(64)
+state q4_egate_p:   [u64; 48].align(64)
+state q4_egate_t:   [u32; 48].align(64)
+state q4_eup_p:     [u64; 48].align(64)
+state q4_eup_t:     [u32; 48].align(64)
+state q4_edown_p:   [u64; 48].align(64)
+state q4_edown_t:   [u32; 48].align(64)
+state q4_shinp_p:   [u64; 48].align(64)
+state q4_shgate_p:  [u64; 48].align(64)
+state q4_shgate_t:  [u32; 48].align(64)
+state q4_shup_p:    [u64; 48].align(64)
+state q4_shup_t:    [u32; 48].align(64)
+state q4_shdown_p:  [u64; 48].align(64)
+state q4_shdown_t:  [u32; 48].align(64)
+
+// Memory arenas (all anonymous RW mmap, cleanly freed on q4_close)
+state q4_act_arena:  [u64; 2].align(64)
+state q4_ssm_arena:  [u64; 2].align(64)
+state q4_kv_arena:   [u64; 2].align(64)
+state q4_rope_arena: [u64; 2].align(64)
+state q4_ple_arena:  [u64; 2].align(64)
+
+// Activation buffer pointers `q4_buf[32]` inside `q4_act_arena`:
+//   [0]=res_hc(8192)     [1]=xn(8192)         [2]=lo_inj(260)      [3]=hc_gate(8192)
+//   [4]=cur(2048)        [5]=blk_out(2048)    [6]=qkvz(12288)      [7]=ba(64)
+//   [8]=conv_out(8192)   [9]=gdn_out(4096)    [10]=q_full(8192)    [11]=k_cur(512)
+//   [12]=v_cur(512)      [13]=attn_out(4096)  [14]=router(256)     [15]=moe_h(9*512)
+//   [16]=moe_h_qs(9*512) [17]=moe_h_ds(9*64)  [18]=x_qs(8192)      [19]=x_ds(4096)
+//   [20]=ple_emb(2048)   [21]=ple_k(8192)     [22]=ple_v(2048)     [23]=ple_q(8192)
+//   [24]=ple_g(8192)     [25]=ple_n(8192)     [26]=logits(248320)
+//   [27]=cos_base        [28]=sin_base        [29]=ssm_conv_base   [30]=ssm_state_base
+//   [31]=kv_base
+state q4_buf: [u64; 32].align(64)
+
+// Sequence state for PLE n-gram history & conv ring
+state q4_seq_pos:      [u64; 1].align(64)
+state q4_prev_toks:    [i64; 4].align(64)   // [0]=t-1, [1]=t-2
+state q4_ple_conv_pos: [u64; 1].align(64)
+
+// MoE active selection descriptor (read by 14 worker threads)
+state q4_moe_desc:     [u64; 32].align(64)
+state q4_moe_exp_ids:  [u64; 16].align(64)
+state q4_moe_exp_wts:  [f32; 16].align(64)
+state q4_moe_sh_scale: [f32; 4].align(64)
+
+// GDN parallel dispatch descriptor (read by 14 worker threads)
+state q4_gdn_desc:     [u64; 16].align(64)
+state q4_gdn_decay:    [f32; 32].align(64)
+state q4_gdn_beta:     [f32; 32].align(64)
+
+// Attention parallel dispatch descriptor (read by 14 worker threads)
+state q4_attn_desc:    [u64; 16].align(64)
+
+// Tensor name scratch
+state q4_tname: [u8; 96].align(64)
+
+// Aligned AVX2 math constants for Pure-VEX 8-wide sigmoid & SiLU
+state q4_exp_c: [u32; 16].align(64)
+state q4_exp_inited: [u64; 1].align(64)
+
+fn q4_init_math() cap(io) -> u64 =
+    if q4_exp_inited[0] == 1 { return 0 }
+    q4_exp_c[0]  = f32_to_bits(-20.0)          // clamp lo
+    q4_exp_c[1]  = f32_to_bits(20.0)           // clamp hi
+    q4_exp_c[2]  = f32_to_bits(1.44269504)     // log2(e)
+    q4_exp_c[3]  = f32_to_bits(-0.693359375)   // -ln2_hi
+    q4_exp_c[4]  = f32_to_bits(0.00021219444)  // +ln2_lo
+    q4_exp_c[5]  = f32_to_bits(0.0013888889)   // 1/720
+    q4_exp_c[6]  = f32_to_bits(0.008333334)    // 1/120
+    q4_exp_c[7]  = f32_to_bits(0.041666668)    // 1/24
+    q4_exp_c[8]  = f32_to_bits(0.16666667)     // 1/6
+    q4_exp_c[9]  = f32_to_bits(0.5)            // 1/2
+    q4_exp_c[10] = f32_to_bits(1.0)            // 1.0
+    q4_exp_c[11] = 127                         // f32 exp bias
+    q4_exp_c[12] = 0x80000000                  // sign bit (negate)
+    q4_exp_c[13] = f32_to_bits(0.25)           // 1/4 for hc=4
+    q4_exp_inited[0] = 1
+    0
+
+// Pure-VEX AVX2 8-wide in-place SiLU: `x[i] = x[i] / (1 + exp(-x[i]))`
+fn q4_silu_inplace_avx2(ptr: u64, n: u64) cap(io) -> u64 =
+    let pc: u64 = ptr_of(q4_exp_c)
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vx: f32x8 = 0
+    let vz: f32x8 = 0
+    let vki: i32x8 = 0
+    let vkf: f32x8 = 0
+    let vp: f32x8 = 0
+    let vc: f32x8 = 0
+    let vr: f32x8 = 0
+    let p: u64 = ptr
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, p)
+        // z = clamp(-x, -20, 20)
+        _ = simd_bcast_f32(vc, pc + 48); _ = simd_xor(vz, vx, vc)
+        _ = simd_bcast_f32(vr, pc + 0);  _ = simd_max_f32(vz, vz, vr)
+        _ = simd_xor(vz, vz, vc); _ = simd_max_f32(vz, vz, vr); _ = simd_xor(vz, vz, vc)
+        // exp(z)
+        _ = simd_bcast_f32(vc, pc + 8);  _ = simd_mul_f32(vp, vz, vc)
+        _ = simd_cvt_f32_i32(vki, vp)
+        _ = simd_cvt_i32_f32(vkf, vki)
+        _ = simd_bcast_f32(vc, pc + 12); _ = simd_fma_f32(vz, vkf, vc)
+        _ = simd_bcast_f32(vc, pc + 16); _ = simd_fma_f32(vz, vkf, vc)
+        _ = simd_bcast_f32(vp, pc + 24); _ = simd_bcast_f32(vc, pc + 20); _ = simd_fma_f32(vp, vz, vc)
+        _ = simd_bcast_f32(vc, pc + 28); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+        _ = simd_bcast_f32(vc, pc + 32); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+        _ = simd_bcast_f32(vc, pc + 36); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+        _ = simd_bcast_f32(vc, pc + 40); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+        _ = simd_mul_f32(vp, vp, vz);    _ = simd_add_f32(vp, vp, vc)
+        _ = simd_bcast_f32(vr, pc + 44); _ = simd_add_i32(vki, vki, vr); _ = simd_shl_u32(vki, vki, 23)
+        _ = simd_mul_f32(vp, vp, vki)
+        // silu = x / (1 + exp(-x))
+        _ = simd_add_f32(vp, vp, vc)
+        _ = simd_div_f32(vx, vx, vp)
+        _ = simd_store(vx, p)
+        p = p + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    0
+
+// Pure-VEX AVX2 8-wide fused HC sigmoid-gate & 4-stream mean:
+//   out[d] = 0.25 * sum_{c=0..3} xn[c*dim + d] / (1 + exp(-gate[c*dim + d]))
+fn q4_hc_gate_mean4_avx2(xn_p: u64, gt_p: u64, out_p: u64, dim: u64) cap(io) -> u64 =
+    let pc: u64 = ptr_of(q4_exp_c)
+    let st: u64 = dim << 2
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vx: f32x8 = 0
+    let vz: f32x8 = 0
+    let vki: i32x8 = 0
+    let vkf: f32x8 = 0
+    let vp: f32x8 = 0
+    let vc: f32x8 = 0
+    let vr: f32x8 = 0
+    let acc: f32x8 = 0
+    let off: u64 = 0
+    let lim: u64 = dim << 2
+    loop {
+        if off >= lim { break }
+        _ = simd_xor(acc, acc, acc)
+        let c: u64 = 0
+        loop {
+            if c >= 4 { break }
+            let co: u64 = c * st + off
+            _ = simd_load(vx, xn_p + co)
+            _ = simd_load(vz, gt_p + co)
+            _ = simd_bcast_f32(vc, pc + 48); _ = simd_xor(vz, vz, vc)
+            _ = simd_bcast_f32(vr, pc + 0);  _ = simd_max_f32(vz, vz, vr)
+            _ = simd_xor(vz, vz, vc); _ = simd_max_f32(vz, vz, vr); _ = simd_xor(vz, vz, vc)
+            _ = simd_bcast_f32(vc, pc + 8);  _ = simd_mul_f32(vp, vz, vc)
+            _ = simd_cvt_f32_i32(vki, vp)
+            _ = simd_cvt_i32_f32(vkf, vki)
+            _ = simd_bcast_f32(vc, pc + 12); _ = simd_fma_f32(vz, vkf, vc)
+            _ = simd_bcast_f32(vc, pc + 16); _ = simd_fma_f32(vz, vkf, vc)
+            _ = simd_bcast_f32(vp, pc + 24); _ = simd_bcast_f32(vc, pc + 20); _ = simd_fma_f32(vp, vz, vc)
+            _ = simd_bcast_f32(vc, pc + 28); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+            _ = simd_bcast_f32(vc, pc + 32); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+            _ = simd_bcast_f32(vc, pc + 36); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+            _ = simd_bcast_f32(vc, pc + 40); _ = simd_mul_f32(vp, vp, vz); _ = simd_add_f32(vp, vp, vc)
+            _ = simd_mul_f32(vp, vp, vz);    _ = simd_add_f32(vp, vp, vc)
+            _ = simd_bcast_f32(vr, pc + 44); _ = simd_add_i32(vki, vki, vr); _ = simd_shl_u32(vki, vki, 23)
+            _ = simd_mul_f32(vp, vp, vki)
+            _ = simd_add_f32(vp, vp, vc)
+            _ = simd_div_f32(vx, vx, vp)
+            _ = simd_add_f32(acc, acc, vx)
+            c = c + 1
+        }
+        _ = simd_bcast_f32(vc, pc + 52)
+        _ = simd_mul_f32(acc, acc, vc)
+        _ = simd_store(acc, out_p + off)
+        off = off + 32
+    }
+    _ = simd_end()
+    0
+
+// ---------------------------------------------------------------------------
+// 2. Self-Contained 14-Core P+E Pinned Persistent Worker Pool (`q4_tp_*`)
+// ---------------------------------------------------------------------------
+
+state q4_tp_ctl:  [u64; 2].align(64)
+state q4_tp_stk:  [u64; 2].align(64)
+state q4_tp_one:  [u64; 2].align(64)
+state q4_tp_meta: [u64; 4].align(64) // [0]=inited, [1]=nt, [2]=nw
+
+fn q4_tp_steal(chunk: u64) with Inline cap(io) -> u64 =
+    atomic_xadd_u64(q4_tp_ctl, 192, chunk)
+
+fn q4_tp_worker(tid: u64) cap(io) -> u64 =
+    if tid < 32 and tp_cpu_map[tid] < 1024 {
+        _ = sys_sched_setaffinity_cpu(u64(tp_cpu_map[tid]))
+    }
+    let cb: u64 = q4_tp_ctl[0]
+    let seen: u64 = 0
+    loop {
+        let gcur: u64 = ptr_read_u64(cb)
+        if gcur == seen {
+            let sp: u64 = 0
+            let woke: u64 = 0
+            loop {
+                if sp >= 16000 { break }
+                gcur = ptr_read_u64(cb)
+                if gcur != seen {
+                    woke = 1
+                    break
+                }
+                _ = cpu_pause()
+                sp = sp + 1
+            }
+            if woke == 0 {
+                _ = atomic_xadd_u64(q4_tp_ctl, 64, 1)
+                gcur = ptr_read_u64(cb)
+                if gcur == seen {
+                    _ = sys_futex_wait(q4_tp_ctl, 0, seen & 0xFFFFFFFF)
+                }
+                _ = atomic_xadd_u64(q4_tp_ctl, 64, 0xFFFFFFFFFFFFFFFF)
+                continue
+            }
+        }
+        seen = gcur
+        let kind: u64 = ptr_read_u64(cb + 256)
+        if kind == 99 {
+            _ = atomic_xadd_u64(q4_tp_ctl, 128, 1)
+            break
+        }
+        let active_nt: u64 = ptr_read_u64(cb + 264)
+        if tid < active_nt {
+            _ = q4_tp_exec(tid, kind, cb)
+        }
+        _ = atomic_xadd_u64(q4_tp_ctl, 128, 1)
+    }
+    0
+
+fn q4_tp_init(n_threads: u64) cap(io) -> i64 =
+    if q4_tp_meta[0] == 1 { return i64(q4_tp_meta[1]) }
+    let nt: u64 = if n_threads == 0 { 14 } else if n_threads > 32 { 32 } else { n_threads }
+    let cp: i64 = sys_mmap_anon_rw(4096)
+    if cp < 0 { return -1 }
+    let cb: u64 = u64(cp)
+    q4_tp_ctl[0] = cb
+    q4_tp_ctl[1] = 4096
+    let i: u64 = 0
+    loop {
+        if i >= 512 { break }
+        _ = ptr_write_u64(cb + i, 0)
+        i = i + 8
+    }
+    _ = tp_build_cpu_map(nt)
+    if tp_cpu_map[0] < 1024 {
+        _ = sys_sched_setaffinity_cpu(u64(tp_cpu_map[0]))
+    }
+    let nw: u64 = if nt > 1 { nt - 1 } else { 0 }
+    if nw > 0 {
+        let sb: u64 = nw * 131072
+        let sp: i64 = sys_mmap_anon_rw(sb)
+        if sp < 0 { return -2 }
+        q4_tp_stk[0] = u64(sp)
+        q4_tp_stk[1] = sb
+        let w: u64 = 1
+        loop {
+            if w > nw { break }
+            q4_tp_one[0] = u64(sp) + (w - 1) * 131072
+            q4_tp_one[1] = 131072
+            if sys_clone_thread(q4_tp_one, q4_tp_worker, w) == 0 { return -3 }
+            w = w + 1
+        }
+    }
+    q4_tp_meta[0] = 1
+    q4_tp_meta[1] = nt
+    q4_tp_meta[2] = nw
+    i64(nt)
+
+fn q4_tp_dispatch(kind: u64, total_work: u64, chunk: u64,
+                  a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) cap(io) -> u64 =
+    let cb: u64 = q4_tp_ctl[0]
+    let pool_nt: u64 = q4_tp_meta[1]
+    let nw: u64 = q4_tp_meta[2]
+    let nt: u64 = pool_nt
+    if total_work < nt { nt = if total_work == 0 { 1 } else { total_work } }
+
+    _ = ptr_write_u64(cb + 128, 0)
+    _ = ptr_write_u64(cb + 192, 0)
+    _ = ptr_write_u64(cb + 256, kind)
+    _ = ptr_write_u64(cb + 264, nt)
+    _ = ptr_write_u64(cb + 272, total_work)
+    _ = ptr_write_u64(cb + 280, chunk)
+    _ = ptr_write_u64(cb + 288, a0)
+    _ = ptr_write_u64(cb + 296, a1)
+    _ = ptr_write_u64(cb + 304, a2)
+    _ = ptr_write_u64(cb + 312, a3)
+    _ = ptr_write_u64(cb + 320, a4)
+    _ = ptr_write_u64(cb + 328, a5)
+    _ = ptr_write_u64(cb + 336, a6)
+
+    if nw > 0 and nt > 1 {
+        _ = atomic_xadd_u64(q4_tp_ctl, 0, 1)
+        if ptr_read_u64(cb + 64) != 0 {
+            _ = sys_futex_wake(q4_tp_ctl, 0, nw)
+        }
+    }
+    _ = q4_tp_exec(0, kind, cb)
+    if nw > 0 and nt > 1 {
+        loop {
+            if ptr_read_u64(cb + 128) >= nw { break }
+            _ = cpu_pause()
+        }
+    }
+    0
+
+fn q4_tp_shutdown() cap(io) -> u64 =
+    if q4_tp_meta[0] == 0 { return 0 }
+    let cb: u64 = q4_tp_ctl[0]
+    let nw: u64 = q4_tp_meta[2]
+    if nw > 0 {
+        _ = ptr_write_u64(cb + 128, 0)
+        _ = ptr_write_u64(cb + 256, 99)
+        _ = atomic_xadd_u64(q4_tp_ctl, 0, 1)
+        _ = sys_futex_wake(q4_tp_ctl, 0, nw)
+        loop {
+            if ptr_read_u64(cb + 128) >= nw { break }
+            _ = cpu_pause()
+        }
+        _ = sys_munmap(q4_tp_stk[0], q4_tp_stk[1])
+    }
+    _ = sys_munmap(q4_tp_ctl[0], q4_tp_ctl[1])
+    q4_tp_meta[0] = 0
+    0
+
+// ---------------------------------------------------------------------------
+// 3. Universal Row Byte Stride, Quantized GEMV & IQ4_NL Dequant
+// ---------------------------------------------------------------------------
+
+fn q4_row_bytes(K: u64 in 0..1073741824, gtype: u64) with Inline -> u64 =
+    if gtype == 0 { K << 2 }
+    else if gtype == 1 or gtype == 30 { K << 1 }
+    else if gtype == 2 { (K >> 5) * 18 }
+    else if gtype == 8 { (K >> 5) * 34 }
+    else if gtype == 12 { (K >> 8) * 144 }
+    else if gtype == 13 { (K >> 8) * 176 }
+    else if gtype == 14 { (K >> 8) * 210 }
+    else if gtype == 20 { (K >> 5) * 18 }
+    else if gtype == 23 { (K >> 8) * 136 }
+    else { K << 2 }
+
+fn q4_needs_q8(gtype: u64) with Inline -> u64 =
+    if gtype == 2 or gtype == 8 or gtype == 12 or gtype == 13 or gtype == 14 or gtype == 23 { 1 } else { 0 }
+
+// Exact GGML IQ4_NL row dequantization (18 bytes / 32 weights, kvalues_iq4nl LUT)
+fn q4_dequant_iq4_nl_row(w_ptr: u64, K: u64, out_f32: u64) cap(io) -> u64 =
+    let n_blk: u64 = K >> 5
+    let src: u64 = w_ptr
+    let dst: u64 = out_f32
+    let b: u64 = 0
+    loop {
+        if b >= n_blk { break }
+        let d: f32 = k_f16_lut[u64(ptr_read_u16(src))]
+        let j: u64 = 0
+        loop {
+            if j >= 16 { break }
+            let pk: u64 = u64(ptr_read_u8(src + 2 + j))
+            _ = ptr_write_u32(dst + (j << 2),        u64(f32_to_bits(d * qext_iq4nl_f32[pk & 15])))
+            _ = ptr_write_u32(dst + ((j + 16) << 2), u64(f32_to_bits(d * qext_iq4nl_f32[pk >> 4])))
+            j = j + 1
+        }
+        src = src + 18
+        dst = dst + 128
+        b = b + 1
+    }
+    0
+
+// Universal single-row dot product for ALL GGML quant types used in Qwen4-35B-A3B
+fn q4_dot_row(pw: u64, gtype: u64, pXqs: u64, pXds: u64, pXf32: u64, K: u64) with Inline cap(io) -> f32 =
+    let p_lut: u64 = ptr_of(k_f16_lut)
+    if gtype == 23 { return dot_iq4_xs_q8_1(pw, pXqs, pXds, K >> 8) }
+    if gtype == 12 { return dot_q4_k_q8_1(pw, pXqs, pXds, K >> 8) }
+    if gtype == 13 { return dot_q5_k_q8_1(pw, pXqs, pXds, K >> 8) }
+    if gtype == 14 {
+        buf y1: [f32; 1]
+        _ = gemv_q6_k_1row(pw, pXqs, pXds, K >> 8, p_lut, ptr_of(y1))
+        return y1[0]
+    }
+    if gtype == 8 {
+        buf y2: [f32; 1]
+        _ = gemv_q8_0_1row(pw, pXqs, pXds, K >> 5, p_lut, ptr_of(y2))
+        return y2[0]
+    }
+    if gtype == 2 {
+        buf y3: [f32; 1]
+        _ = gemv_q4_0_1row(pw, pXqs, pXds, K >> 5, p_lut, ptr_of(y3))
+        return y3[0]
+    }
+    if gtype == 30 {
+        buf y4: [f32; 1]
+        _ = gemv_bf16_chunk(pw, pXf32, ptr_of(y4), 0, 1, K)
+        return y4[0]
+    }
+    if gtype == 1 { return simd_dot_f16_f32(pw, pXf32, K) }
+    simd_dot_f32(pw, pXf32, K)
+
+// Universal GEMV row slice `[r0..r1)` supporting ALL Qwen4 GGML tensor types
+fn q4_gemv_range(pW: u64, gtype: u64, pXqs: u64, pXds: u64, pXf32: u64, pY: u64, K: u64, r0: u64, r1: u64) cap(io) -> u64 =
+    let p_lut: u64 = ptr_of(k_f16_lut)
+    if gtype == 8 {
+        return gemv_q8_0_chunk(pW, pXqs, pXds, pY, r0, r1, K >> 5, p_lut)
+    }
+    if gtype == 12 {
+        return gemv_q4_k_chunk(pW, pXqs, pXds, pY, r0, r1, K >> 8)
+    }
+    if gtype == 13 {
+        return gemv_q5_k_chunk(pW, pXqs, pXds, pY, r0, r1, K >> 8)
+    }
+    if gtype == 14 {
+        return gemv_q6_k_chunk(pW, pXqs, pXds, pY, r0, r1, K >> 8, p_lut)
+    }
+    if gtype == 23 {
+        return gemv_iq4_xs_chunk(pW, pXqs, pXds, pY, r0, r1, K >> 8)
+    }
+    if gtype == 30 {
+        return gemv_bf16_chunk(pW, pXf32, pY, r0, r1, K)
+    }
+    if gtype == 2 {
+        return gemv_q4_0_chunk(pW, pXqs, pXds, pY, r0, r1, K >> 5, p_lut)
+    }
+    if gtype == 1 {
+        let rb: u64 = K << 1
+        let r: u64 = r0
+        loop {
+            if r >= r1 { break }
+            let s: f32 = simd_dot_f16_f32(pW + r * rb, pXf32, K)
+            _ = ptr_write_u32(pY + (r << 2), u64(f32_to_bits(s)))
+            r = r + 1
+        }
+        return 0
+    }
+    let rb: u64 = K << 2
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let s: f32 = simd_dot_f32(pW + r * rb, pXf32, K)
+        _ = ptr_write_u32(pY + (r << 2), u64(f32_to_bits(s)))
+        r = r + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 4. Scalar & AVX2 Math Primitives (Sigmoid, Softplus, SiLU, L2-Norm, GDN)
+// ---------------------------------------------------------------------------
+
+fn q4_sigmoid_f32(x: f32) with Inline -> f32 =
+    let one: f32 = 1.0
+    if x >= 0.0 {
+        let e: f32 = exp_f32(0.0 - x)
+        return one / (one + e)
+    }
+    let e: f32 = exp_f32(x)
+    e / (one + e)
+
+fn q4_silu_f32(x: f32) with Inline -> f32 =
+    x * q4_sigmoid_f32(x)
+
+fn q4_softplus_f32(x: f32) with Inline cap(io) -> f32 =
+    if x > 20.0 { return x }
+    if x < -20.0 { return exp_f32(x) }
+    let e: f32 = exp_f32(x)
+    f32(ln_f64(1.0 + f64(e)))
+
+// Exact `build_gdn_l2_norm`: x[i] = x[i] / sqrt(sum_j x[j]^2 + eps)
+fn q4_l2_norm_inplace(ptr: u64, n: u64, eps: f32) cap(io) -> u64 =
+    let ss: f32 = simd_dot_f32(ptr, ptr, n)
+    let one: f32 = 1.0
+    let inv: f32 = one / f32_sqrt(ss + eps)
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vx: f32x8 = 0
+    let vs: f32x8 = 0
+    _ = simd_splat_f32(vs, inv)
+    let p: u64 = ptr
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, p)
+        _ = simd_mul_f32(vx, vx, vs)
+        _ = simd_store(vx, p)
+        p = p + 32
+        rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(p))) * inv
+        _ = ptr_write_u32(p, u64(f32_to_bits(fv)))
+        p = p + 4
+        rem = rem - 1
+    }
+    0
+
+// Pure-VEX AVX2 single-row Gated DeltaNet fused update (128 floats = 512 B in L1d!):
+// Pass 1: row[i] *= decay; v_hat = dot(row, k)
+// Pass 2: row[i] += delta_j * k[i]; out_j = dot(row, q)
+fn q4_gdn_row_pass1(row_p: u64, k_p: u64, decay: f32) cap(io) -> f32 =
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vd: f32x8 = 0
+    let vm0: f32x8 = 0
+    let vm1: f32x8 = 0
+    let vk0: f32x8 = 0
+    let vk1: f32x8 = 0
+    let acc0: f32x8 = 0
+    let acc1: f32x8 = 0
+    _ = simd_splat_f32(vd, decay)
+    _ = simd_xor(acc0, acc0, acc0)
+    _ = simd_xor(acc1, acc1, acc1)
+    let pm: u64 = row_p
+    let pk: u64 = k_p
+    let rem: u64 = 128
+    loop {
+        if rem == 0 { break }
+        _ = simd_load(vm0, pm)
+        _ = simd_load(vm1, pm + 32)
+        _ = simd_load(vk0, pk)
+        _ = simd_load(vk1, pk + 32)
+        _ = simd_mul_f32(vm0, vm0, vd)
+        _ = simd_mul_f32(vm1, vm1, vd)
+        _ = simd_store(vm0, pm)
+        _ = simd_store(vm1, pm + 32)
+        _ = simd_fma_f32(acc0, vm0, vk0)
+        _ = simd_fma_f32(acc1, vm1, vk1)
+        pm = pm + 64
+        pk = pk + 64
+        rem = rem - 16
+    }
+    _ = simd_add_f32(acc0, acc0, acc1)
+    let res: f32 = simd_hsum_f32(acc0)
+    _ = simd_end()
+    res
+
+fn q4_gdn_row_pass2(row_p: u64, k_p: u64, q_p: u64, delta_j: f32) cap(io) -> f32 =
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vdj: f32x8 = 0
+    let vm0: f32x8 = 0
+    let vm1: f32x8 = 0
+    let vk0: f32x8 = 0
+    let vk1: f32x8 = 0
+    let vq0: f32x8 = 0
+    let vq1: f32x8 = 0
+    let acc0: f32x8 = 0
+    let acc1: f32x8 = 0
+    _ = simd_splat_f32(vdj, delta_j)
+    _ = simd_xor(acc0, acc0, acc0)
+    _ = simd_xor(acc1, acc1, acc1)
+    let pm: u64 = row_p
+    let pk: u64 = k_p
+    let pq: u64 = q_p
+    let rem: u64 = 128
+    loop {
+        if rem == 0 { break }
+        _ = simd_load(vm0, pm)
+        _ = simd_load(vm1, pm + 32)
+        _ = simd_load(vk0, pk)
+        _ = simd_load(vk1, pk + 32)
+        _ = simd_load(vq0, pq)
+        _ = simd_load(vq1, pq + 32)
+        _ = simd_fma_f32(vm0, vk0, vdj)
+        _ = simd_fma_f32(vm1, vk1, vdj)
+        _ = simd_store(vm0, pm)
+        _ = simd_store(vm1, pm + 32)
+        _ = simd_fma_f32(acc0, vm0, vq0)
+        _ = simd_fma_f32(acc1, vm1, vq1)
+        pm = pm + 64
+        pk = pk + 64
+        pq = pq + 64
+        rem = rem - 16
+    }
+    _ = simd_add_f32(acc0, acc0, acc1)
+    let res: f32 = simd_hsum_f32(acc0)
+    _ = simd_end()
+    res
+
+// ---------------------------------------------------------------------------
+// 5. Parallel Worker Dispatchers (`q4_tp_exec`: kinds 1..5)
+// ---------------------------------------------------------------------------
+
+// kind == 1: Universal Quantized GEMV (dynamic work-stealing over output rows)
+fn q4_w_gemv(cb: u64) cap(io) -> u64 =
+    let total: u64 = ptr_read_u64(cb + 272)
+    let chunk: u64 = ptr_read_u64(cb + 280)
+    let pW: u64    = ptr_read_u64(cb + 288)
+    let gtype: u64 = ptr_read_u64(cb + 296)
+    let pXqs: u64  = ptr_read_u64(cb + 304)
+    let pXds: u64  = ptr_read_u64(cb + 312)
+    let pXf32: u64 = ptr_read_u64(cb + 320)
+    let pY: u64    = ptr_read_u64(cb + 328)
+    let K: u64     = ptr_read_u64(cb + 336)
+    loop {
+        let r0: u64 = q4_tp_steal(chunk)
+        if r0 >= total { break }
+        let r1: u64 = r0 + chunk
+        if r1 > total { r1 = total }
+        _ = q4_gemv_range(pW, gtype, pXqs, pXds, pXf32, pY, K, r0, r1)
+    }
+    0
+
+// kind == 2: Fused 9-Expert (8 routed + 1 shared) Gate+Up+SwiGLU (1 barrier!)
+// Work items = 9 * n_ff_exp rows (e.g. 9 * 512 = 4608), stolen in chunks of 32.
+fn q4_w_moe_gate_up(cb: u64) cap(io) -> u64 =
+    let total: u64 = ptr_read_u64(cb + 272)
+    let chunk: u64 = ptr_read_u64(cb + 280)
+    let dim: u64   = q4_moe_desc[0]
+    let n_ff: u64  = q4_moe_desc[1]
+    let wg_p: u64  = q4_moe_desc[2]
+    let wg_t: u64  = q4_moe_desc[3]
+    let wu_p: u64  = q4_moe_desc[4]
+    let wu_t: u64  = q4_moe_desc[5]
+    let shg_p: u64 = q4_moe_desc[8]
+    let shg_t: u64 = q4_moe_desc[9]
+    let shu_p: u64 = q4_moe_desc[10]
+    let shu_t: u64 = q4_moe_desc[11]
+    let pXqs: u64  = q4_moe_desc[14]
+    let pXds: u64  = q4_moe_desc[15]
+    let pXf32: u64 = q4_moe_desc[16]
+    let pH: u64    = q4_moe_desc[17]
+    let g_rb: u64  = q4_row_bytes(dim, wg_t)
+    let u_rb: u64  = q4_row_bytes(dim, wu_t)
+    let sg_rb: u64 = q4_row_bytes(dim, shg_t)
+    let su_rb: u64 = q4_row_bytes(dim, shu_t)
+    let g_eb: u64  = n_ff * g_rb
+    let u_eb: u64  = n_ff * u_rb
+    loop {
+        let idx0: u64 = q4_tp_steal(chunk)
+        if idx0 >= total { break }
+        let idx1: u64 = idx0 + chunk
+        if idx1 > total { idx1 = total }
+        let idx: u64 = idx0
+        loop {
+            if idx >= idx1 { break }
+            let slot: u64 = idx / n_ff
+            let r: u64 = idx - slot * n_ff
+            let gv: f32 = 0.0
+            let uv: f32 = 0.0
+            if slot < 8 {
+                let eid: u64 = q4_moe_exp_ids[slot]
+                gv = q4_dot_row(wg_p + eid * g_eb + r * g_rb, wg_t, pXqs, pXds, pXf32, dim)
+                uv = q4_dot_row(wu_p + eid * u_eb + r * u_rb, wu_t, pXqs, pXds, pXf32, dim)
+            } else {
+                gv = q4_dot_row(shg_p + r * sg_rb, shg_t, pXqs, pXds, pXf32, dim)
+                uv = q4_dot_row(shu_p + r * su_rb, shu_t, pXqs, pXds, pXf32, dim)
+            }
+            let hv: f32 = q4_silu_f32(gv) * uv
+            _ = ptr_write_u32(pH + (idx << 2), u64(f32_to_bits(hv)))
+            idx = idx + 1
+        }
+    }
+    0
+
+// kind == 3: Fused 9-Expert Down-Proj + Weighted Reduction directly into `blk_out[0..dim)`
+fn q4_w_moe_down(cb: u64) cap(io) -> u64 =
+    let total: u64  = ptr_read_u64(cb + 272)
+    let chunk: u64  = ptr_read_u64(cb + 280)
+    let dim: u64    = q4_moe_desc[0]
+    let n_ff: u64   = q4_moe_desc[1]
+    let wd_p: u64   = q4_moe_desc[6]
+    let wd_t: u64   = q4_moe_desc[7]
+    let shd_p: u64  = q4_moe_desc[12]
+    let shd_t: u64  = q4_moe_desc[13]
+    let pH: u64     = q4_moe_desc[17]
+    let pHqs: u64   = q4_moe_desc[18]
+    let pHds: u64   = q4_moe_desc[19]
+    let pOut: u64   = q4_moe_desc[20]
+    let d_rb: u64   = q4_row_bytes(n_ff, wd_t)
+    let sd_rb: u64  = q4_row_bytes(n_ff, shd_t)
+    let d_eb: u64   = dim * d_rb
+    let h_f_st: u64 = n_ff << 2
+    let h_q_st: u64 = n_ff
+    let h_d_st: u64 = (n_ff >> 5) << 4
+    let sh_sc: f32  = q4_moe_sh_scale[0]
+    loop {
+        let r0: u64 = q4_tp_steal(chunk)
+        if r0 >= total { break }
+        let r1: u64 = r0 + chunk
+        if r1 > total { r1 = total }
+        let r: u64 = r0
+        loop {
+            if r >= r1 { break }
+            let acc: f32 = 0.0
+            let s: u64 = 0
+            loop {
+                if s >= 8 { break }
+                let eid: u64 = q4_moe_exp_ids[s]
+                let dv: f32 = q4_dot_row(wd_p + eid * d_eb + r * d_rb, wd_t,
+                                         pHqs + s * h_q_st, pHds + s * h_d_st, pH + s * h_f_st, n_ff)
+                acc = acc + q4_moe_exp_wts[s] * dv
+                s = s + 1
+            }
+            let sdv: f32 = q4_dot_row(shd_p + r * sd_rb, shd_t,
+                                      pHqs + 8 * h_q_st, pHds + 8 * h_d_st, pH + 8 * h_f_st, n_ff)
+            acc = acc + sh_sc * sdv
+            _ = ptr_write_u32(pOut + (r << 2), u64(f32_to_bits(acc)))
+            r = r + 1
+        }
+    }
+    0
+
+// kind == 4: Parallel Gated DeltaNet 32-Head State Update + Sigmoid-Gated RMSNorm
+fn q4_w_gdn_heads(cb: u64) cap(io) -> u64 =
+    let total: u64   = ptr_read_u64(cb + 272)
+    let pQ: u64      = q4_gdn_desc[0]
+    let pK: u64      = q4_gdn_desc[1]
+    let pV: u64      = q4_gdn_desc[2]
+    let pZ: u64      = q4_gdn_desc[3]
+    let pS_base: u64 = q4_gdn_desc[4]
+    let pOut: u64    = q4_gdn_desc[5]
+    let pNrm: u64    = q4_gdn_desc[6]
+    let n_kh: u64    = q4_gdn_desc[7]
+    let eps: f32     = bits_to_f32(u32(q4_gdn_desc[8]))
+    let inv_sd: f32  = 0.08838834764831845  // 1 / sqrt(128)
+    buf head_tmp: [f32; 128]
+    let ptmp: u64 = ptr_of(head_tmp)
+    loop {
+        let hv: u64 = q4_tp_steal(1)
+        if hv >= total { break }
+        // Exact llama.cpp GDN head mapping: hk = hv % n_k_heads (tiled!)
+        let hk: u64 = hv % n_kh
+        let qp: u64 = pQ + (hk << 9)
+        let kp: u64 = pK + (hk << 9)
+        let vp: u64 = pV + (hv << 9)
+        let zp: u64 = pZ + (hv << 9)
+        let op: u64 = pOut + (hv << 9)
+        let sp: u64 = pS_base + (hv << 16)  // 128 * 128 * 4 = 65536 bytes per head
+        let dec: f32 = q4_gdn_decay[hv]
+        let bet: f32 = q4_gdn_beta[hv]
+
+        let j: u64 = 0
+        loop {
+            if j >= 128 { break }
+            let row_p: u64 = sp + (j << 9)
+            let v_hat: f32 = q4_gdn_row_pass1(row_p, kp, dec)
+            let vj: f32 = bits_to_f32(u32(ptr_read_u32(vp + (j << 2))))
+            let dj: f32 = (vj - v_hat) * bet
+            let oj: f32 = q4_gdn_row_pass2(row_p, kp, qp, dj) * inv_sd
+            _ = ptr_write_u32(ptmp + (j << 2), u64(f32_to_bits(oj)))
+            j = j + 1
+        }
+        // Sigmoid-gated RMSNorm (`build_norm_gated`: rmsnorm(out, ssm_norm) * sigmoid(z))
+        _ = rmsnorm_f32(op, ptmp, pNrm, 128, eps)
+        j = 0
+        loop {
+            if j >= 128 { break }
+            let off: u64 = j << 2
+            let ov: f32 = bits_to_f32(u32(ptr_read_u32(op + off)))
+            let zv: f32 = bits_to_f32(u32(ptr_read_u32(zp + off)))
+            _ = ptr_write_u32(op + off, u64(f32_to_bits(ov * q4_sigmoid_f32(zv))))
+            j = j + 1
+        }
+    }
+    0
+
+// kind == 5: Parallel Full/QSA Causal GQA Attention (16 Q heads, 2 KV heads, d=256) + Sigmoid Output Gate
+fn q4_w_full_attn(cb: u64) cap(io) -> u64 =
+    let total: u64    = ptr_read_u64(cb + 272)
+    let pQfull: u64   = q4_attn_desc[0]
+    let pOut: u64     = q4_attn_desc[1]
+    let pKcache: u64  = q4_attn_desc[2]
+    let pVcache: u64  = q4_attn_desc[3]
+    let n_rep: u64    = q4_attn_desc[4]
+    let hd: u64       = q4_attn_desc[5]
+    let seq_len: u64  = q4_attn_desc[6]
+    let kvh_st: u64   = q4_attn_desc[7]  // bytes per kv_head in cache (max_ctx * hd * 2)
+    let scale: f32    = 1.0 / f32_sqrt(f32(i64(hd)))
+    buf scores: [f32; 2048]
+    buf acc:    [f32; 256]
+    let psc: u64 = ptr_of(scores)
+    let pac: u64 = ptr_of(acc)
+    loop {
+        let h: u64 = q4_tp_steal(1)
+        if h >= total { break }
+        let kvh: u64 = h / n_rep
+        let qp: u64 = pQfull + h * (hd << 3)         // Q_h is first hd floats of 2*hd block
+        let gp: u64 = qp + (hd << 2)                 // Gate_h is second hd floats
+        let op: u64 = pOut + h * (hd << 2)
+        let kc: u64 = pKcache + kvh * kvh_st
+        let vc: u64 = pVcache + kvh * kvh_st
+        let row_b: u64 = hd << 1                     // F16 row bytes
+
+        let max_s: f32 = -1.0e30
+        let t: u64 = 0
+        loop {
+            if t >= seq_len { break }
+            let sc: f32 = simd_dot_f16_f32(kc + t * row_b, qp, hd) * scale
+            scores[t] = sc
+            if sc > max_s { max_s = sc }
+            t = t + 1
+        }
+        let sum_e: f32 = 0.0
+        t = 0
+        loop {
+            if t >= seq_len { break }
+            let ev: f32 = exp_f32(scores[t] - max_s)
+            scores[t] = ev
+            sum_e = sum_e + ev
+            t = t + 1
+        }
+        let inv_s: f32 = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+        let d: u64 = 0
+        loop {
+            if d >= hd { break }
+            acc[d] = 0.0
+            d = d + 1
+        }
+        t = 0
+        loop {
+            if t >= seq_len { break }
+            let w: f32 = scores[t] * inv_s
+            let vr: u64 = vc + t * row_b
+            d = 0
+            loop {
+                if d >= hd { break }
+                let vv: f32 = k_f16_lut[u64(ptr_read_u16(vr + (d << 1)))]
+                acc[d] = acc[d] + w * vv
+                d = d + 1
+            }
+            t = t + 1
+        }
+        // Apply per-head sigmoid output gate
+        d = 0
+        loop {
+            if d >= hd { break }
+            let gv: f32 = bits_to_f32(u32(ptr_read_u32(gp + (d << 2))))
+            _ = ptr_write_u32(op + (d << 2), u64(f32_to_bits(acc[d] * q4_sigmoid_f32(gv))))
+            d = d + 1
+        }
+    }
+    0
+
+fn q4_tp_exec(tid: u64, kind: u64, cb: u64) cap(io) -> u64 =
+    if kind == 1 { return q4_w_gemv(cb) }
+    if kind == 2 { return q4_w_moe_gate_up(cb) }
+    if kind == 3 { return q4_w_moe_down(cb) }
+    if kind == 4 { return q4_w_gdn_heads(cb) }
+    if kind == 5 { return q4_w_full_attn(cb) }
+    0
+
+// Helper: quantize `x_f32` once if needed, then run 14-core parallel GEMV `W[N, K] @ x -> y[N]`
+fn q4_linear(pW: u64, gtype: u64, pXf32: u64, pY: u64, N: u64, K: u64, already_q8: u64) cap(io) -> u64 =
+    let pXqs: u64 = q4_buf[18]
+    let pXds: u64 = q4_buf[19]
+    if already_q8 == 0 and q4_needs_q8(gtype) == 1 {
+        _ = quantize_f32_to_q8_1(pXf32, pXqs, pXds, K)
+    }
+    if N < 128 {
+        return q4_gemv_range(pW, gtype, pXqs, pXds, pXf32, pY, K, 0, N)
+    }
+    let ch: u64 = if N >= 65536 { 256 } else if N >= 4096 { 64 } else if N >= 1024 { 32 } else { 16 }
+    q4_tp_dispatch(1, N, ch, pW, gtype, pXqs, pXds, pXf32, pY, K)
+
+// ---------------------------------------------------------------------------
+// 6. Multi-Shard Zero-Copy GGUF Indexer & Qwen4 Metadata Extractor
+// ---------------------------------------------------------------------------
+
+const Q4K_BLK_CNT:    [u8] = "qwen4exp.block_count"
+const Q4K_NEXTN:      [u8] = "qwen4exp.nextn_predict_layers"
+const Q4K_DIM:        [u8] = "qwen4exp.embedding_length"
+const Q4K_HEADS:      [u8] = "qwen4exp.attention.head_count"
+const Q4K_KVHEADS:    [u8] = "qwen4exp.attention.head_count_kv"
+const Q4K_KLEN:       [u8] = "qwen4exp.attention.key_length"
+const Q4K_ROPEDIM:    [u8] = "qwen4exp.rope.dimension_count"
+const Q4K_ROPEFRQ:    [u8] = "qwen4exp.rope.freq_base"
+const Q4K_RMSEPS:     [u8] = "qwen4exp.attention.layer_norm_rms_epsilon"
+const Q4K_HC_CNT:     [u8] = "qwen4exp.hyper_connection.count"
+const Q4K_HC_LR:      [u8] = "qwen4exp.hyper_connection.low_rank"
+const Q4K_EXP_CNT:    [u8] = "qwen4exp.expert_count"
+const Q4K_EXP_USED:   [u8] = "qwen4exp.expert_used_count"
+const Q4K_EXP_FF:     [u8] = "qwen4exp.expert_feed_forward_length"
+const Q4K_SHEXP_FF:   [u8] = "qwen4exp.expert_shared_feed_forward_length"
+const Q4K_SSM_CONV:   [u8] = "qwen4exp.ssm.conv_kernel"
+const Q4K_SSM_STATE:  [u8] = "qwen4exp.ssm.state_size"
+const Q4K_SSM_GRP:    [u8] = "qwen4exp.ssm.group_count"
+const Q4K_SSM_DTR:    [u8] = "qwen4exp.ssm.time_step_rank"
+const Q4K_SSM_DIN:    [u8] = "qwen4exp.ssm.inner_size"
+const Q4K_RECR_ARR:   [u8] = "qwen4exp.attention.recurrent_layers"
+const Q4K_PLE_LAY:    [u8] = "qwen4exp.ple.layers"
+const Q4K_PLE_NG:     [u8] = "qwen4exp.ple.ngram_size"
+const Q4K_PLE_HPN:    [u8] = "qwen4exp.ple.heads_per_ngram"
+const Q4K_PLE_CONV:   [u8] = "qwen4exp.ple.conv_kernel"
+const Q4K_PLE_EOS:    [u8] = "qwen4exp.ple.eos_token_id"
+const Q4K_PLE_DIM:    [u8] = "qwen4exp.embedding_length_per_layer_input"
+const Q4K_PLE_MULT:   [u8] = "qwen4exp.ple.layer_multipliers"
+const Q4K_PLE_HOFF:   [u8] = "qwen4exp.ple.head_offsets"
+const Q4K_PLE_HVOC:   [u8] = "qwen4exp.ple.head_vocab_sizes"
+
+// Tensor name literals
+const Q4T_EMBD:       [u8] = "token_embd.weight"
+const Q4T_OUT_HCN:    [u8] = "output_hc_norm.weight"
+const Q4T_OUT_HCD:    [u8] = "output_hc_down.weight"
+const Q4T_OUT_HCU:    [u8] = "output_hc_up.weight"
+const Q4T_OUTPUT:     [u8] = "output.weight"
+const Q4T_PLE_EMBD:   [u8] = "per_layer_token_embd.weight"
+
+const Q4T_HC_AN:      [u8] = ".hc_attn_norm.weight"
+const Q4T_HC_ADI:     [u8] = ".hc_attn_down_inject.weight"
+const Q4T_HC_AU:      [u8] = ".hc_attn_up.weight"
+const Q4T_HC_FN:      [u8] = ".hc_ffn_norm.weight"
+const Q4T_HC_FDI:     [u8] = ".hc_ffn_down_inject.weight"
+const Q4T_HC_FU:      [u8] = ".hc_ffn_up.weight"
+
+const Q4T_QKVG:       [u8] = ".attn_qkv_gate.weight"
+const Q4T_BA:         [u8] = ".ssm_beta_alpha.weight"
+const Q4T_SCONV:      [u8] = ".ssm_conv1d.weight"
+const Q4T_SDT:        [u8] = ".ssm_dt.bias"
+const Q4T_SA:         [u8] = ".ssm_a"
+const Q4T_SNRM:       [u8] = ".ssm_norm.weight"
+const Q4T_SOUT:       [u8] = ".ssm_out.weight"
+
+const Q4T_WQ:         [u8] = ".attn_q.weight"
+const Q4T_WK:         [u8] = ".attn_k.weight"
+const Q4T_WV:         [u8] = ".attn_v.weight"
+const Q4T_WO:         [u8] = ".attn_output.weight"
+const Q4T_QNRM:       [u8] = ".attn_q_norm.weight"
+const Q4T_KNRM:       [u8] = ".attn_k_norm.weight"
+
+const Q4T_RGATE:      [u8] = ".ffn_gate_inp.weight"
+const Q4T_EGATE:      [u8] = ".ffn_gate_exps.weight"
+const Q4T_EUP:        [u8] = ".ffn_up_exps.weight"
+const Q4T_EDOWN:      [u8] = ".ffn_down_exps.weight"
+const Q4T_SHINP:      [u8] = ".ffn_gate_inp_shexp.weight"
+const Q4T_SHGATE:     [u8] = ".ffn_gate_shexp.weight"
+const Q4T_SHUP:       [u8] = ".ffn_up_shexp.weight"
+const Q4T_SHDOWN:     [u8] = ".ffn_down_shexp.weight"
+
+const Q4T_PLE_K:      [u8] = ".ple_key.weight"
+const Q4T_PLE_V:      [u8] = ".ple_value.weight"
+const Q4T_PLE_NK:     [u8] = ".ple_norm_key.weight"
+const Q4T_PLE_NQ:     [u8] = ".ple_norm_query.weight"
+const Q4T_PLE_NC:     [u8] = ".ple_norm_conv.weight"
+const Q4T_PLE_C1D:    [u8] = ".ple_conv1d.weight"
+
+fn q4_t_insert(name_ptr: u64, name_len: u64, data_ptr: u64, gtype: u32, d0: u64, d1: u64, d2: u64) cap(io) -> i64 =
+    let idx: u64 = q4_t_cnt[0]
+    if idx >= 2048 { return -1 }
+    let h: u64 = hash_bytes64(name_ptr, name_len)
+    q4_t_name_ptr[idx] = name_ptr
+    q4_t_name_len[idx] = name_len
+    q4_t_data_ptr[idx] = data_ptr
+    q4_t_type[idx] = gtype
+    q4_t_dim0[idx] = d0
+    q4_t_dim1[idx] = d1
+    q4_t_dim2[idx] = d2
+    q4_t_hash[idx] = h
+    let slot: u64 = h & 4095
+    loop {
+        if q4_t_ht[slot] == 0 {
+            q4_t_ht[slot] = u32(idx + 1)
+            break
+        }
+        slot = (slot + 1) & 4095
+    }
+    q4_t_cnt[0] = idx + 1
+    i64(idx)
+
+fn q4_t_find(name_ptr: u64, name_len: u64) cap(io) -> i64 =
+    let h: u64 = hash_bytes64(name_ptr, name_len)
+    let slot: u64 = h & 4095
+    let p: u64 = 0
+    loop {
+        if p >= 4096 { break }
+        let ent: u64 = u64(q4_t_ht[slot])
+        if ent == 0 { return -1 }
+        let idx: u64 = ent - 1
+        if q4_t_hash[idx] == h and q4_t_name_len[idx] == name_len {
+            if mem_eq(q4_t_name_ptr[idx], name_ptr, name_len) == 1 {
+                return i64(idx)
+            }
+        }
+        slot = (slot + 1) & 4095
+        p = p + 1
+    }
+    -1
+
+fn q4_fmt_blk(layer: u64, sfx_ptr: u64, sfx_len: u64) cap(io) -> u64 =
+    q4_tname[0] = 98; q4_tname[1] = 108; q4_tname[2] = 107; q4_tname[3] = 46
+    let p: u64 = 4
+    if layer >= 10 {
+        q4_tname[p] = u8(48 + (layer / 10))
+        p = p + 1
+    }
+    q4_tname[p] = u8(48 + (layer % 10))
+    p = p + 1
+    let i: u64 = 0
+    loop {
+        if i >= sfx_len { break }
+        q4_tname[p] = u8(ptr_read_u8(sfx_ptr + i))
+        p = p + 1
+        i = i + 1
+    }
+    p
+
+fn q4_find_blk(layer: u64, sfx_ptr: u64, sfx_len: u64) cap(io) -> i64 =
+    let nlen: u64 = q4_fmt_blk(layer, sfx_ptr, sfx_len)
+    q4_t_find(ptr_of(q4_tname), nlen)
+
+// Parse an already-mmap'd GGUF shard: extracts qwen4exp.* KV metadata (if
+// `parse_meta == 1`) and registers all shard tensors in the unified hash table.
+fn q4_parse_shard_mem(base: u64, fsz: u64, parse_meta: u64) cap(io) -> i64 =
+    if fsz < 24 { return -1 }
+    if u64(ptr_read_u32(base)) != 0x46554747 { return -2 }
+    let n_tensors: u64 = ptr_read_u64(base + 8)
+    let n_kv: u64 = ptr_read_u64(base + 16)
+    let align_sz: u64 = 32
+    let off: u64 = 24
+    let ki: u64 = 0
+    loop {
+        if ki >= n_kv { break }
+        if gguf_range_ok(off, 8, fsz) == 0 { return -3 }
+        let klen: u64 = ptr_read_u64(base + off)
+        off = off + 8
+        if gguf_range_ok(off, klen, fsz) == 0 { return -4 }
+        let kp: u64 = base + off
+        off = off + klen
+        if gguf_range_ok(off, 4, fsz) == 0 { return -5 }
+        let vtype: u64 = u64(ptr_read_u32(base + off))
+        off = off + 4
+        let ssz: u64 = gguf_scalar_size(vtype)
+        if ssz > 0 {
+            if gguf_range_ok(off, ssz, fsz) == 0 { return -6 }
+            let val: u64 = gguf_read_int_val(base, off, vtype)
+            off = off + ssz
+            if gguf_str_eq(kp, klen, ptr_of(K_GEN_ALIGN), K_GEN_ALIGN.len) == 1 {
+                if val >= 1 and val <= 65536 { align_sz = val }
+            }
+            if parse_meta == 1 {
+                if gguf_str_eq(kp, klen, ptr_of(Q4K_BLK_CNT), Q4K_BLK_CNT.len) == 1 { q4_cfg[2] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_NEXTN), Q4K_NEXTN.len) == 1 { q4_cfg[3] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_DIM), Q4K_DIM.len) == 1 { q4_cfg[4] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_HEADS), Q4K_HEADS.len) == 1 { q4_cfg[6] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_KVHEADS), Q4K_KVHEADS.len) == 1 { q4_cfg[7] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_KLEN), Q4K_KLEN.len) == 1 { q4_cfg[8] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_ROPEDIM), Q4K_ROPEDIM.len) == 1 { q4_cfg[9] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_ROPEFRQ), Q4K_ROPEFRQ.len) == 1 { q4_cfg[10] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_RMSEPS), Q4K_RMSEPS.len) == 1 { q4_cfg[11] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_HC_CNT), Q4K_HC_CNT.len) == 1 { q4_cfg[12] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_HC_LR), Q4K_HC_LR.len) == 1 { q4_cfg[13] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_EXP_CNT), Q4K_EXP_CNT.len) == 1 { q4_cfg[15] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_EXP_USED), Q4K_EXP_USED.len) == 1 { q4_cfg[16] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_EXP_FF), Q4K_EXP_FF.len) == 1 { q4_cfg[17] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_SHEXP_FF), Q4K_SHEXP_FF.len) == 1 { q4_cfg[18] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_SSM_CONV), Q4K_SSM_CONV.len) == 1 { q4_cfg[19] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_SSM_STATE), Q4K_SSM_STATE.len) == 1 { q4_cfg[20] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_SSM_GRP), Q4K_SSM_GRP.len) == 1 { q4_cfg[21] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_SSM_DTR), Q4K_SSM_DTR.len) == 1 { q4_cfg[22] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_SSM_DIN), Q4K_SSM_DIN.len) == 1 { q4_cfg[23] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_NG), Q4K_PLE_NG.len) == 1 { q4_cfg[26] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_HPN), Q4K_PLE_HPN.len) == 1 { q4_cfg[27] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_CONV), Q4K_PLE_CONV.len) == 1 { q4_cfg[30] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_EOS), Q4K_PLE_EOS.len) == 1 { q4_cfg[31] = val }
+                else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_DIM), Q4K_PLE_DIM.len) == 1 { q4_cfg[29] = val }
+            }
+        } else if vtype == 8 {
+            if gguf_range_ok(off, 8, fsz) == 0 { return -7 }
+            let slen: u64 = ptr_read_u64(base + off)
+            off = off + 8
+            if gguf_range_ok(off, slen, fsz) == 0 { return -8 }
+            off = off + slen
+        } else if vtype == 9 {
+            if gguf_range_ok(off, 12, fsz) == 0 { return -9 }
+            let etype: u64 = u64(ptr_read_u32(base + off))
+            let alen: u64 = ptr_read_u64(base + off + 4)
+            off = off + 12
+            let esz: u64 = gguf_scalar_size(etype)
+            if esz > 0 {
+                let tb: u64 = alen * esz
+                if gguf_range_ok(off, tb, fsz) == 0 { return -10 }
+                if parse_meta == 1 {
+                    if gguf_str_eq(kp, klen, ptr_of(Q4K_RECR_ARR), Q4K_RECR_ARR.len) == 1 {
+                        let ai: u64 = 0
+                        loop {
+                            if ai >= alen or ai >= 64 { break }
+                            q4_is_recr[ai] = u8(gguf_read_int_val(base, off + ai * esz, etype))
+                            ai = ai + 1
+                        }
+                    } else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_LAY), Q4K_PLE_LAY.len) == 1 and alen >= 1 {
+                        q4_cfg[24] = 1
+                        q4_cfg[25] = gguf_read_int_val(base, off, etype)
+                    } else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_MULT), Q4K_PLE_MULT.len) == 1 {
+                        let ai: u64 = 0
+                        loop {
+                            if ai >= alen or ai >= 8 { break }
+                            q4_ple_mult[ai] = gguf_read_int_val(base, off + ai * esz, etype)
+                            ai = ai + 1
+                        }
+                    } else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_HOFF), Q4K_PLE_HOFF.len) == 1 {
+                        let ai: u64 = 0
+                        loop {
+                            if ai >= alen or ai >= 32 { break }
+                            q4_ple_hoff[ai] = gguf_read_int_val(base, off + ai * esz, etype)
+                            ai = ai + 1
+                        }
+                    } else if gguf_str_eq(kp, klen, ptr_of(Q4K_PLE_HVOC), Q4K_PLE_HVOC.len) == 1 {
+                        let ai: u64 = 0
+                        loop {
+                            if ai >= alen or ai >= 32 { break }
+                            q4_ple_hvocab[ai] = gguf_read_int_val(base, off + ai * esz, etype)
+                            ai = ai + 1
+                        }
+                    }
+                }
+                off = off + tb
+            } else if etype == 8 {
+                let noff: u64 = gguf_walk_str_array(base, fsz, off, alen, 0)
+                if noff == 0 and alen > 0 { return -11 }
+                off = noff
+            } else {
+                return -12
+            }
+        } else {
+            return -13
+        }
+        ki = ki + 1
+    }
+
+    // First pass over tensor infos to locate `data_offset`
+    let t_start: u64 = off
+    let ti: u64 = 0
+    loop {
+        if ti >= n_tensors { break }
+        if gguf_range_ok(off, 8, fsz) == 0 { return -14 }
+        let nlen: u64 = ptr_read_u64(base + off)
+        off = off + 8 + nlen
+        if gguf_range_ok(off, 4, fsz) == 0 { return -15 }
+        let nd: u64 = u64(ptr_read_u32(base + off))
+        off = off + 4 + nd * 8 + 12
+        ti = ti + 1
+    }
+    let rem_a: u64 = off % align_sz
+    let data_off: u64 = if rem_a == 0 { off } else { off + (align_sz - rem_a) }
+
+    // Second pass: insert every tensor with its exact mmap pointer into unified HT
+    off = t_start
+    ti = 0
+    loop {
+        if ti >= n_tensors { break }
+        let nlen: u64 = ptr_read_u64(base + off)
+        off = off + 8
+        let np: u64 = base + off
+        off = off + nlen
+        let nd: u64 = u64(ptr_read_u32(base + off))
+        off = off + 4
+        let d0: u64 = if nd >= 1 { ptr_read_u64(base + off) } else { 1 }
+        let d1: u64 = if nd >= 2 { ptr_read_u64(base + off + 8) } else { 1 }
+        let d2: u64 = if nd >= 3 { ptr_read_u64(base + off + 16) } else { 1 }
+        off = off + nd * 8
+        let gt: u32 = ptr_read_u32(base + off)
+        let roff: u64 = ptr_read_u64(base + off + 4)
+        off = off + 12
+        let ir: i64 = q4_t_insert(np, nlen, base + data_off + roff, gt, d0, d1, d2)
+        if ir < 0 { return -16 }
+        ti = ti + 1
+    }
+    0
+
+fn q4_open_extra_shard(path_cstr: u64) cap(io) -> i64 =
+    let sidx: u64 = q4_n_shards[0]
+    if sidx >= 8 { return -1 }
+    let fd: i64 = sys_open_file(path_cstr, 0, 0)
+    if fd < 0 { return -2 }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 24 {
+        _ = sys_close(fd)
+        return -3
+    }
+    let fsz: u64 = u64(fsz_i)
+    let mp: i64 = sys_mmap_ro_file(fd, fsz)
+    if mp < 0 {
+        _ = sys_close(fd)
+        return -4
+    }
+    q4_shards[sidx * 4 + 0] = u64(mp)
+    q4_shards[sidx * 4 + 1] = fsz
+    q4_shards[sidx * 4 + 2] = u64(fd)
+    q4_shards[sidx * 4 + 3] = 1
+    q4_n_shards[0] = sidx + 1
+    q4_parse_shard_mem(u64(mp), fsz, 0)
+
+// ---------------------------------------------------------------------------
+// 7. Arena Allocator, RoPE Table Builder, Load & Close
+// ---------------------------------------------------------------------------
+
+fn q4_alloc_arena(handle: u64, bytes: u64) cap(io) -> u64 =
+    let old_p: u64 = ptr_read_u64(handle)
+    let old_s: u64 = ptr_read_u64(handle + 8)
+    if old_p != 0 and old_s > 0 {
+        _ = sys_munmap(old_p, old_s)
+    }
+    let aligned: u64 = ((bytes + 4095) / 4096) * 4096
+    let np: i64 = sys_mmap_anon_rw(aligned)
+    if np < 0 {
+        _ = ptr_write_u64(handle, 0)
+        _ = ptr_write_u64(handle + 8, 0)
+        return 0
+    }
+    _ = ptr_write_u64(handle, u64(np))
+    _ = ptr_write_u64(handle + 8, aligned)
+    u64(np)
+
+fn q4_free_arena(handle: u64) cap(io) -> u64 =
+    let p: u64 = ptr_read_u64(handle)
+    let s: u64 = ptr_read_u64(handle + 8)
+    if p != 0 and s > 0 { _ = sys_munmap(p, s) }
+    _ = ptr_write_u64(handle, 0)
+    _ = ptr_write_u64(handle + 8, 0)
+    0
+
+fn q4_align64(x: u64 in 0..1099511627776) with Inline -> u64 =
+    (x + 63) & 0xFFFFFFFFFFFFFFC0
+
+fn q4_build_rope(max_ctx: u64, rope_dim: u64, theta_bits: u64) cap(io) -> i64 =
+    let half: u64 = rope_dim >> 1
+    let tbl_b: u64 = max_ctx * half * 4
+    let base: u64 = q4_alloc_arena(ptr_of(q4_rope_arena), tbl_b * 2)
+    if base == 0 { return -1 }
+    let cos_p: u64 = base
+    let sin_p: u64 = base + tbl_b
+    q4_buf[27] = cos_p
+    q4_buf[28] = sin_p
+
+    buf inv_freq: [f64; 128]
+    let th_f: f64 = f64(bits_to_f32(u32(theta_bits)))
+    let ln_th: f64 = ln_f64(if th_f > 1.0 { th_f } else { 10000000.0 })
+    let rd_f: f64 = f64_from_i64(i64(rope_dim))
+    let j: u64 = 0
+    loop {
+        if j >= half { break }
+        inv_freq[j] = exp_f64((0.0 - ln_th) * f64_from_i64(i64(j * 2)) / rd_f)
+        j = j + 1
+    }
+    let pos: u64 = 0
+    loop {
+        if pos >= max_ctx { break }
+        let pf: f64 = f64_from_i64(i64(pos))
+        let roff: u64 = pos * half * 4
+        let k: u64 = 0
+        loop {
+            if k >= half { break }
+            let ang: f64 = pf * inv_freq[k]
+            let cf: f32 = f32(sin_cos_f64(ang, 1))
+            let sf: f32 = f32(sin_cos_f64(ang, 0))
+            _ = ptr_write_u32(cos_p + roff + (k << 2), u64(f32_to_bits(cf)))
+            _ = ptr_write_u32(sin_p + roff + (k << 2), u64(f32_to_bits(sf)))
+            k = k + 1
+        }
+        pos = pos + 1
+    }
+    0
+
+fn q4_close() cap(io) -> u64 =
+    _ = q4_free_arena(ptr_of(q4_act_arena))
+    _ = q4_free_arena(ptr_of(q4_ssm_arena))
+    _ = q4_free_arena(ptr_of(q4_kv_arena))
+    _ = q4_free_arena(ptr_of(q4_rope_arena))
+    _ = q4_free_arena(ptr_of(q4_ple_arena))
+    let s: u64 = 0
+    let ns: u64 = q4_n_shards[0]
+    loop {
+        if s >= ns { break }
+        if q4_shards[s * 4 + 3] == 1 {
+            _ = sys_munmap(q4_shards[s * 4 + 0], q4_shards[s * 4 + 1])
+            _ = sys_close(i64(q4_shards[s * 4 + 2]))
+            q4_shards[s * 4 + 3] = 0
+        }
+        s = s + 1
+    }
+    q4_n_shards[0] = 0
+    _ = gguf_close()
+    _ = q4_tp_shutdown()
+    q4_cfg[0] = 0
+    0
+
+// Reset all recurrent GDN states, PLE conv history, and KV sequence position for a fresh prompt.
+fn q4_reset_state() cap(io) -> u64 =
+    q4_seq_pos[0] = 0
+    q4_prev_toks[0] = -1
+    q4_prev_toks[1] = -1
+    q4_ple_conv_pos[0] = 0
+    let sp: u64 = q4_ssm_arena[0]
+    let ss: u64 = q4_ssm_arena[1]
+    if sp != 0 and ss > 0 {
+        let i: u64 = 0
+        loop {
+            if i >= ss { break }
+            _ = ptr_write_u64(sp + i, 0)
+            i = i + 8
+        }
+    }
+    let pp: u64 = q4_ple_arena[0]
+    let ps: u64 = q4_ple_arena[1]
+    if pp != 0 and ps > 0 {
+        let i: u64 = 0
+        loop {
+            if i >= ps { break }
+            _ = ptr_write_u64(pp + i, 0)
+            i = i + 8
+        }
+    }
+    0
+
+// Load Qwen4-35B-A3B from shard 1 (model weights + vocab) and optional shard 2 (engram table).
+fn q4_load(shard1_cstr: u64, shard2_cstr: u64, n_threads: u64, max_ctx_in: u64) cap(io) -> i64 =
+    let t0: u64 = now_ns()
+    _ = kernels_init()
+    _ = quant_ext_init()
+    _ = q4_init_math()
+    let nt_r: i64 = q4_tp_init(if n_threads == 0 { 14 } else { n_threads })
+    if nt_r < 0 { return -100 + nt_r }
+
+    // Reset tables
+    for i in 0..48 { q4_cfg[i] = 0 }
+    for i in 0..64 { q4_is_recr[i] = 0 }
+    for i in 0..4096 { q4_t_ht[i] = 0 }
+    q4_t_cnt[0] = 0
+    q4_n_shards[0] = 0
+
+    // Open shard 1 through gguf.vlv (mmaps shard 1 + builds vocab & merge arrays)
+    let rc: i64 = gguf_open_and_parse(shard1_cstr)
+    if rc < 0 { return -200 + rc }
+    let trc: i64 = tok_init()
+    if trc < 0 { return -300 + trc }
+
+    // Parse shard 1 qwen4exp.* metadata and index all shard 1 tensors
+    let pr1: i64 = q4_parse_shard_mem(gguf_file[0], gguf_file[1], 1)
+    if pr1 < 0 { return -400 + pr1 }
+
+    // Open shard 2 (engram table) if provided
+    if shard2_cstr != 0 and ptr_read_u8(shard2_cstr) != 0 {
+        let pr2: i64 = q4_open_extra_shard(shard2_cstr)
+        if pr2 < 0 { return -500 + pr2 }
+    }
+
+    let n_all: u64 = q4_cfg[2]
+    let n_nextn: u64 = q4_cfg[3]
+    let n_layers: u64 = if n_all > n_nextn { n_all - n_nextn } else { n_all }
+    let dim: u64 = q4_cfg[4]
+    let vocab: u64 = gguf_meta[22]
+    let hc: u64 = q4_cfg[12]
+    let hc_lr: u64 = q4_cfg[13]
+    let max_ctx: u64 = if max_ctx_in == 0 { 2048 } else if max_ctx_in > 2048 { 2048 } else { max_ctx_in }
+
+    if n_layers == 0 or n_layers > 48 or dim == 0 or hc == 0 { return -600 }
+    q4_cfg[1] = n_layers
+    q4_cfg[5] = vocab
+    q4_cfg[14] = hc * dim
+    q4_cfg[28] = (if q4_cfg[26] >= 2 { q4_cfg[26] - 1 } else { 0 }) * q4_cfg[27]
+    q4_cfg[32] = max_ctx
+    q4_cfg[33] = u64(nt_r)
+    q4_cfg[35] = gguf_meta[19]
+
+    // Resolve global tensors
+    let i_emb: i64  = q4_t_find(ptr_of(Q4T_EMBD), Q4T_EMBD.len)
+    let i_hcn: i64  = q4_t_find(ptr_of(Q4T_OUT_HCN), Q4T_OUT_HCN.len)
+    let i_hcd: i64  = q4_t_find(ptr_of(Q4T_OUT_HCD), Q4T_OUT_HCD.len)
+    let i_hcu: i64  = q4_t_find(ptr_of(Q4T_OUT_HCU), Q4T_OUT_HCU.len)
+    let i_out: i64  = q4_t_find(ptr_of(Q4T_OUTPUT), Q4T_OUTPUT.len)
+    if i_emb < 0 or i_hcn < 0 or i_hcd < 0 or i_hcu < 0 { return -601 }
+    q4_gw[0] = q4_t_data_ptr[u64(i_emb)]
+    q4_gw[1] = u64(q4_t_type[u64(i_emb)])
+    q4_gw[2] = q4_t_data_ptr[u64(i_hcn)]
+    q4_gw[3] = q4_t_data_ptr[u64(i_hcd)]
+    q4_gw[4] = u64(q4_t_type[u64(i_hcd)])
+    q4_gw[5] = q4_t_data_ptr[u64(i_hcu)]
+    q4_gw[6] = u64(q4_t_type[u64(i_hcu)])
+    if i_out >= 0 {
+        q4_gw[7] = q4_t_data_ptr[u64(i_out)]
+        q4_gw[8] = u64(q4_t_type[u64(i_out)])
+    } else {
+        q4_gw[7] = q4_gw[0]
+        q4_gw[8] = q4_gw[1]
+    }
+    let i_ple: i64 = q4_t_find(ptr_of(Q4T_PLE_EMBD), Q4T_PLE_EMBD.len)
+    if i_ple >= 0 {
+        q4_gw[9] = q4_t_data_ptr[u64(i_ple)]
+        q4_gw[10] = u64(q4_t_type[u64(i_ple)])
+    } else {
+        q4_cfg[24] = 0
+    }
+
+    // Resolve all 40 trunk layers
+    let r_cnt: u64 = 0
+    let a_cnt: u64 = 0
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let i_an: i64  = q4_find_blk(l, ptr_of(Q4T_HC_AN), Q4T_HC_AN.len)
+        let i_adi: i64 = q4_find_blk(l, ptr_of(Q4T_HC_ADI), Q4T_HC_ADI.len)
+        let i_au: i64  = q4_find_blk(l, ptr_of(Q4T_HC_AU), Q4T_HC_AU.len)
+        let i_fn: i64  = q4_find_blk(l, ptr_of(Q4T_HC_FN), Q4T_HC_FN.len)
+        let i_fdi: i64 = q4_find_blk(l, ptr_of(Q4T_HC_FDI), Q4T_HC_FDI.len)
+        let i_fu: i64  = q4_find_blk(l, ptr_of(Q4T_HC_FU), Q4T_HC_FU.len)
+        if i_an < 0 or i_adi < 0 or i_au < 0 or i_fn < 0 or i_fdi < 0 or i_fu < 0 { return -610 }
+        q4_hc_an_p[l]  = q4_t_data_ptr[u64(i_an)]
+        q4_hc_adi_p[l] = q4_t_data_ptr[u64(i_adi)]; q4_hc_adi_t[l] = q4_t_type[u64(i_adi)]
+        q4_hc_au_p[l]  = q4_t_data_ptr[u64(i_au)];  q4_hc_au_t[l]  = q4_t_type[u64(i_au)]
+        q4_hc_fn_p[l]  = q4_t_data_ptr[u64(i_fn)]
+        q4_hc_fdi_p[l] = q4_t_data_ptr[u64(i_fdi)]; q4_hc_fdi_t[l] = q4_t_type[u64(i_fdi)]
+        q4_hc_fu_p[l]  = q4_t_data_ptr[u64(i_fu)];  q4_hc_fu_t[l]  = q4_t_type[u64(i_fu)]
+
+        if q4_is_recr[l] != 0 {
+            q4_recr_idx[l] = u32(r_cnt)
+            r_cnt = r_cnt + 1
+            let i_qg: i64 = q4_find_blk(l, ptr_of(Q4T_QKVG), Q4T_QKVG.len)
+            let i_ba: i64 = q4_find_blk(l, ptr_of(Q4T_BA), Q4T_BA.len)
+            let i_sc: i64 = q4_find_blk(l, ptr_of(Q4T_SCONV), Q4T_SCONV.len)
+            let i_dt: i64 = q4_find_blk(l, ptr_of(Q4T_SDT), Q4T_SDT.len)
+            let i_sa: i64 = q4_find_blk(l, ptr_of(Q4T_SA), Q4T_SA.len)
+            let i_sn: i64 = q4_find_blk(l, ptr_of(Q4T_SNRM), Q4T_SNRM.len)
+            let i_so: i64 = q4_find_blk(l, ptr_of(Q4T_SOUT), Q4T_SOUT.len)
+            if i_qg < 0 or i_ba < 0 or i_sc < 0 or i_dt < 0 or i_sa < 0 or i_sn < 0 or i_so < 0 { return -620 }
+            q4_qkvg_p[l]  = q4_t_data_ptr[u64(i_qg)]; q4_qkvg_t[l]  = q4_t_type[u64(i_qg)]
+            q4_ba_p[l]    = q4_t_data_ptr[u64(i_ba)]; q4_ba_t[l]    = q4_t_type[u64(i_ba)]
+            q4_sconv_p[l] = q4_t_data_ptr[u64(i_sc)]; q4_sconv_t[l] = q4_t_type[u64(i_sc)]
+            q4_sdt_p[l]   = q4_t_data_ptr[u64(i_dt)]
+            q4_sa_p[l]    = q4_t_data_ptr[u64(i_sa)]
+            q4_snrm_p[l]  = q4_t_data_ptr[u64(i_sn)]
+            q4_sout_p[l]  = q4_t_data_ptr[u64(i_so)]; q4_sout_t[l]  = q4_t_type[u64(i_so)]
+        } else {
+            q4_attn_idx[l] = u32(a_cnt)
+            a_cnt = a_cnt + 1
+            let i_q: i64  = q4_find_blk(l, ptr_of(Q4T_WQ), Q4T_WQ.len)
+            let i_k: i64  = q4_find_blk(l, ptr_of(Q4T_WK), Q4T_WK.len)
+            let i_v: i64  = q4_find_blk(l, ptr_of(Q4T_WV), Q4T_WV.len)
+            let i_o: i64  = q4_find_blk(l, ptr_of(Q4T_WO), Q4T_WO.len)
+            let i_qn: i64 = q4_find_blk(l, ptr_of(Q4T_QNRM), Q4T_QNRM.len)
+            let i_kn: i64 = q4_find_blk(l, ptr_of(Q4T_KNRM), Q4T_KNRM.len)
+            if i_q < 0 or i_k < 0 or i_v < 0 or i_o < 0 or i_qn < 0 or i_kn < 0 { return -630 }
+            q4_wq_p[l]   = q4_t_data_ptr[u64(i_q)]; q4_wq_t[l] = q4_t_type[u64(i_q)]
+            q4_wk_p[l]   = q4_t_data_ptr[u64(i_k)]; q4_wk_t[l] = q4_t_type[u64(i_k)]
+            q4_wv_p[l]   = q4_t_data_ptr[u64(i_v)]; q4_wv_t[l] = q4_t_type[u64(i_v)]
+            q4_wo_p[l]   = q4_t_data_ptr[u64(i_o)]; q4_wo_t[l] = q4_t_type[u64(i_o)]
+            q4_qnrm_p[l] = q4_t_data_ptr[u64(i_qn)]
+            q4_knrm_p[l] = q4_t_data_ptr[u64(i_kn)]
+        }
+
+        // PLE layer tensors (if this is the PLE layer)
+        if q4_cfg[24] == 1 and l == q4_cfg[25] {
+            let ipk: i64  = q4_find_blk(l, ptr_of(Q4T_PLE_K), Q4T_PLE_K.len)
+            let ipv: i64  = q4_find_blk(l, ptr_of(Q4T_PLE_V), Q4T_PLE_V.len)
+            let ipnk: i64 = q4_find_blk(l, ptr_of(Q4T_PLE_NK), Q4T_PLE_NK.len)
+            let ipnq: i64 = q4_find_blk(l, ptr_of(Q4T_PLE_NQ), Q4T_PLE_NQ.len)
+            let ipnc: i64 = q4_find_blk(l, ptr_of(Q4T_PLE_NC), Q4T_PLE_NC.len)
+            let ipc: i64  = q4_find_blk(l, ptr_of(Q4T_PLE_C1D), Q4T_PLE_C1D.len)
+            if ipk < 0 or ipv < 0 or ipnk < 0 or ipnq < 0 or ipnc < 0 or ipc < 0 { return -640 }
+            q4_ple_w[0] = q4_t_data_ptr[u64(ipk)]; q4_ple_w[1] = u64(q4_t_type[u64(ipk)])
+            q4_ple_w[2] = q4_t_data_ptr[u64(ipv)]; q4_ple_w[3] = u64(q4_t_type[u64(ipv)])
+            q4_ple_w[4] = q4_t_data_ptr[u64(ipnk)]
+            q4_ple_w[5] = q4_t_data_ptr[u64(ipnq)]
+            q4_ple_w[6] = q4_t_data_ptr[u64(ipnc)]
+            q4_ple_w[7] = q4_t_data_ptr[u64(ipc)]; q4_ple_w[8] = u64(q4_t_type[u64(ipc)])
+        }
+
+        // Sparse MoE + Shared Expert
+        let irg: i64  = q4_find_blk(l, ptr_of(Q4T_RGATE), Q4T_RGATE.len)
+        let ieg: i64  = q4_find_blk(l, ptr_of(Q4T_EGATE), Q4T_EGATE.len)
+        let ieu: i64  = q4_find_blk(l, ptr_of(Q4T_EUP), Q4T_EUP.len)
+        let ied: i64  = q4_find_blk(l, ptr_of(Q4T_EDOWN), Q4T_EDOWN.len)
+        let ishi: i64 = q4_find_blk(l, ptr_of(Q4T_SHINP), Q4T_SHINP.len)
+        let ishg: i64 = q4_find_blk(l, ptr_of(Q4T_SHGATE), Q4T_SHGATE.len)
+        let ishu: i64 = q4_find_blk(l, ptr_of(Q4T_SHUP), Q4T_SHUP.len)
+        let ishd: i64 = q4_find_blk(l, ptr_of(Q4T_SHDOWN), Q4T_SHDOWN.len)
+        if irg < 0 or ieg < 0 or ieu < 0 or ied < 0 or ishi < 0 or ishg < 0 or ishu < 0 or ishd < 0 { return -650 }
+        q4_rgate_p[l]  = q4_t_data_ptr[u64(irg)];  q4_rgate_t[l]  = q4_t_type[u64(irg)]
+        q4_egate_p[l]  = q4_t_data_ptr[u64(ieg)];  q4_egate_t[l]  = q4_t_type[u64(ieg)]
+        q4_eup_p[l]    = q4_t_data_ptr[u64(ieu)];  q4_eup_t[l]    = q4_t_type[u64(ieu)]
+        q4_edown_p[l]  = q4_t_data_ptr[u64(ied)];  q4_edown_t[l]  = q4_t_type[u64(ied)]
+        q4_shinp_p[l]  = q4_t_data_ptr[u64(ishi)]
+        q4_shgate_p[l] = q4_t_data_ptr[u64(ishg)]; q4_shgate_t[l] = q4_t_type[u64(ishg)]
+        q4_shup_p[l]   = q4_t_data_ptr[u64(ishu)]; q4_shup_t[l]   = q4_t_type[u64(ishu)]
+        q4_shdown_p[l] = q4_t_data_ptr[u64(ishd)]; q4_shdown_t[l] = q4_t_type[u64(ishd)]
+
+        l = l + 1
+    }
+    q4_cfg[36] = r_cnt
+    q4_cfg[37] = a_cnt
+
+    // Build RoPE tables (partial IMRoPE: rope_dim = 64)
+    if q4_build_rope(max_ctx, q4_cfg[9], q4_cfg[10]) < 0 { return -660 }
+
+    // Allocate activation workspace
+    let hc_dim: u64 = q4_cfg[14]
+    let n_ff: u64   = q4_cfg[17]
+    let off: u64 = 0
+    let o0: u64  = off; off = q4_align64(off + hc_dim * 4)        // res_hc
+    let o1: u64  = off; off = q4_align64(off + hc_dim * 4)        // xn
+    let o2: u64  = off; off = q4_align64(off + 512 * 4)           // lo_inj
+    let o3: u64  = off; off = q4_align64(off + hc_dim * 4)        // hc_gate
+    let o4: u64  = off; off = q4_align64(off + dim * 4)           // cur
+    let o5: u64  = off; off = q4_align64(off + dim * 4)           // blk_out
+    let o6: u64  = off; off = q4_align64(off + 12288 * 4)         // qkvz
+    let o7: u64  = off; off = q4_align64(off + 64 * 4)            // ba
+    let o8: u64  = off; off = q4_align64(off + 8192 * 4)          // conv_out
+    let o9: u64  = off; off = q4_align64(off + 4096 * 4)          // gdn_out
+    let o10: u64 = off; off = q4_align64(off + 8192 * 4)          // q_full
+    let o11: u64 = off; off = q4_align64(off + 512 * 4)           // k_cur
+    let o12: u64 = off; off = q4_align64(off + 512 * 4)           // v_cur
+    let o13: u64 = off; off = q4_align64(off + 4096 * 4)          // attn_out
+    let o14: u64 = off; off = q4_align64(off + 256 * 4)           // router
+    let o15: u64 = off; off = q4_align64(off + 9 * n_ff * 4)      // moe_h
+    let o16: u64 = off; off = q4_align64(off + 9 * n_ff)          // moe_h_qs
+    let o17: u64 = off; off = q4_align64(off + 9 * (n_ff >> 5) * 16) // moe_h_ds
+    let o18: u64 = off; off = q4_align64(off + hc_dim)            // x_qs
+    let o19: u64 = off; off = q4_align64(off + (hc_dim >> 5) * 16)// x_ds
+    let o20: u64 = off; off = q4_align64(off + dim * 4)           // ple_emb
+    let o21: u64 = off; off = q4_align64(off + hc_dim * 4)        // ple_k
+    let o22: u64 = off; off = q4_align64(off + dim * 4)           // ple_v
+    let o23: u64 = off; off = q4_align64(off + hc_dim * 4)        // ple_q
+    let o24: u64 = off; off = q4_align64(off + hc_dim * 4)        // ple_g
+    let o25: u64 = off; off = q4_align64(off + hc_dim * 4)        // ple_n
+    let o26: u64 = off; off = q4_align64(off + vocab * 4)         // logits
+
+    let ab: u64 = q4_alloc_arena(ptr_of(q4_act_arena), off)
+    if ab == 0 { return -661 }
+    q4_buf[0]  = ab + o0;  q4_buf[1]  = ab + o1;  q4_buf[2]  = ab + o2;  q4_buf[3]  = ab + o3
+    q4_buf[4]  = ab + o4;  q4_buf[5]  = ab + o5;  q4_buf[6]  = ab + o6;  q4_buf[7]  = ab + o7
+    q4_buf[8]  = ab + o8;  q4_buf[9]  = ab + o9;  q4_buf[10] = ab + o10; q4_buf[11] = ab + o11
+    q4_buf[12] = ab + o12; q4_buf[13] = ab + o13; q4_buf[14] = ab + o14; q4_buf[15] = ab + o15
+    q4_buf[16] = ab + o16; q4_buf[17] = ab + o17; q4_buf[18] = ab + o18; q4_buf[19] = ab + o19
+    q4_buf[20] = ab + o20; q4_buf[21] = ab + o21; q4_buf[22] = ab + o22; q4_buf[23] = ab + o23
+    q4_buf[24] = ab + o24; q4_buf[25] = ab + o25; q4_buf[26] = ab + o26
+
+    // Allocate GDN recurrent state arena:
+    //   conv_states: r_cnt * 3 * 8192 * 4 bytes
+    //   S matrices:  r_cnt * 32 * 128 * 128 * 4 bytes (60 MiB)
+    let conv_all_b: u64 = q4_align64(r_cnt * 3 * 8192 * 4)
+    let ssm_all_b: u64  = r_cnt * 32 * 128 * 128 * 4
+    let sb: u64 = q4_alloc_arena(ptr_of(q4_ssm_arena), conv_all_b + ssm_all_b)
+    if sb == 0 { return -662 }
+    q4_buf[29] = sb
+    q4_buf[30] = sb + conv_all_b
+
+    // Allocate FP16 KV cache for full-attention layers:
+    //   a_cnt * 2 (K+V) * n_kv_heads * max_ctx * head_dim * 2 bytes
+    let kv_b: u64 = a_cnt * 2 * q4_cfg[7] * max_ctx * q4_cfg[8] * 2
+    let kvb: u64 = q4_alloc_arena(ptr_of(q4_kv_arena), kv_b)
+    if kvb == 0 { return -663 }
+    q4_buf[31] = kvb
+
+    // Allocate PLE dilated conv1d history ring: 9 * hc_dim * 4 bytes
+    let ple_hist_b: u64 = 9 * hc_dim * 4
+    if q4_alloc_arena(ptr_of(q4_ple_arena), ple_hist_b) == 0 { return -664 }
+
+    _ = q4_reset_state()
+    q4_cfg[34] = now_ns() - t0
+    q4_cfg[0] = 1
+    0
+
+// ---------------------------------------------------------------------------
+// 8. Architectural Building Blocks (HC Mix/Combine, PLE Engram, GDN, QSA, MoE)
+// ---------------------------------------------------------------------------
+
+// Hyper-Connection pre-mixer (`build_hc_mix`):
+//   Input:  res_hc[hc, dim] at q4_buf[0]
+//   Output: mixed[dim] at q4_buf[4], optional inject[hc] at q4_buf[2] + hc_lr*4
+fn q4_hc_mix(w_norm: u64, w_di_p: u64, w_di_t: u64, w_u_p: u64, w_u_t: u64, has_inj: u64) cap(io) -> u64 =
+    let dim: u64    = q4_cfg[4]
+    let hc: u64     = q4_cfg[12]
+    let hc_lr: u64  = q4_cfg[13]
+    let hc_dim: u64 = q4_cfg[14]
+    let eps: f32    = bits_to_f32(u32(q4_cfg[11]))
+    let res_p: u64  = q4_buf[0]
+    let xn_p: u64   = q4_buf[1]
+    let lo_p: u64   = q4_buf[2]
+    let gt_p: u64   = q4_buf[3]
+    let out_p: u64  = q4_buf[4]
+
+    // 1. Grouped RMSNorm per stream c = 0..hc-1
+    let c: u64 = 0
+    loop {
+        if c >= hc { break }
+        let off: u64 = c * (dim << 2)
+        _ = rmsnorm_f32(xn_p + off, res_p + off, w_norm + off, dim, eps)
+        c = c + 1
+    }
+
+    // 2. [lo | inject] = (1/hc) * W_down_inject @ xn
+    let out_n: u64 = if has_inj == 1 { hc_lr + hc } else { hc_lr }
+    _ = q4_linear(w_di_p, w_di_t, xn_p, lo_p, out_n, hc_dim, 0)
+    let inv_hc: f32 = 1.0 / f32(i64(hc))
+    let i: u64 = 0
+    loop {
+        if i >= hc_lr { break }
+        let v: f32 = bits_to_f32(u32(ptr_read_u32(lo_p + (i << 2)))) * inv_hc
+        _ = ptr_write_u32(lo_p + (i << 2), u64(f32_to_bits(q4_silu_f32(v))))
+        i = i + 1
+    }
+    if has_inj == 1 {
+        loop {
+            if i >= out_n { break }
+            let v: f32 = bits_to_f32(u32(ptr_read_u32(lo_p + (i << 2)))) * inv_hc
+            _ = ptr_write_u32(lo_p + (i << 2), u64(f32_to_bits(v)))
+            i = i + 1
+        }
+    }
+
+    // 3. gate = W_up @ lo
+    _ = q4_linear(w_u_p, w_u_t, lo_p, gt_p, hc_dim, hc_lr, 0)
+
+    // 4. mixed[d] = (1/hc) * sum_c xn[c, d] * sigmoid(gate[c, d])
+    if hc == 4 and (dim & 7) == 0 {
+        return q4_hc_gate_mean4_avx2(xn_p, gt_p, out_p, dim)
+    }
+    let d: u64 = 0
+    loop {
+        if d >= dim { break }
+        let acc: f32 = 0.0
+        let sc: u64 = 0
+        loop {
+            if sc >= hc { break }
+            let off: u64 = (sc * dim + d) << 2
+            let xv: f32 = bits_to_f32(u32(ptr_read_u32(xn_p + off)))
+            let gv: f32 = bits_to_f32(u32(ptr_read_u32(gt_p + off)))
+            acc = acc + xv * q4_sigmoid_f32(gv)
+            sc = sc + 1
+        }
+        _ = ptr_write_u32(out_p + (d << 2), u64(f32_to_bits(acc * inv_hc)))
+        d = d + 1
+    }
+    0
+
+// Hyper-Connection post-combine (`build_hc_combine`):
+//   res_hc[c, d] += (2 * sigmoid(inject[c])) * blk_out[d]
+fn q4_hc_combine() cap(io) -> u64 =
+    let dim: u64   = q4_cfg[4]
+    let hc: u64    = q4_cfg[12]
+    let hc_lr: u64 = q4_cfg[13]
+    let res_p: u64 = q4_buf[0]
+    let inj_p: u64 = q4_buf[2] + (hc_lr << 2)
+    let blk_p: u64 = q4_buf[5]
+    let c: u64 = 0
+    loop {
+        if c >= hc { break }
+        let w: f32 = 2.0 * q4_sigmoid_f32(bits_to_f32(u32(ptr_read_u32(inj_p + (c << 2)))))
+        let dst: u64 = res_p + c * (dim << 2)
+        let v0: f32x8 = 0
+        let v1: f32x8 = 0
+        let vw: f32x8 = 0
+        let vr: f32x8 = 0
+        let vb: f32x8 = 0
+        _ = simd_splat_f32(vw, w)
+        let pd: u64 = dst
+        let pb: u64 = blk_p
+        let rem: u64 = dim
+        loop {
+            if rem < 8 { break }
+            _ = simd_load(vr, pd)
+            _ = simd_load(vb, pb)
+            _ = simd_fma_f32(vr, vb, vw)
+            _ = simd_store(vr, pd)
+            pd = pd + 32; pb = pb + 32; rem = rem - 8
+        }
+        _ = simd_end()
+        c = c + 1
+    }
+    0
+
+// Per-Layer N-Gram Engram Module (`build_ple`, exact match to `qwen4exp.cpp`)
+fn q4_apply_ple(tok_id: u64) cap(io) -> u64 =
+    if q4_cfg[24] == 0 or q4_gw[9] == 0 { return 0 }
+    let dim: u64    = q4_cfg[4]
+    let hc: u64     = q4_cfg[12]
+    let hc_dim: u64 = q4_cfg[14]
+    let eps: f32    = bits_to_f32(u32(q4_cfg[11]))
+    let eos: u64    = q4_cfg[31]
+    let hdim: u64   = q4_cfg[29]   // 128
+    let ple_p: u64  = q4_gw[9]
+    let ple_t: u64  = q4_gw[10]
+    let ple_rb: u64 = q4_row_bytes(hdim, ple_t)
+
+    // 1. Build n-gram context window [ctx0, ctx1, ctx2] with EOS reset
+    let c0: u64 = tok_id
+    let p1: i64 = q4_prev_toks[0]
+    let p2: i64 = q4_prev_toks[1]
+    let cut1: u64 = if p1 < 0 or u64(p1) == eos { 1 } else { 0 }
+    let c1: u64 = if cut1 == 1 { eos } else { u64(p1) }
+    let cut2: u64 = if cut1 == 1 or p2 < 0 or u64(p2) == eos { 1 } else { 0 }
+    let c2: u64 = if cut2 == 1 { eos } else { u64(p2) }
+
+    // 2. 64-bit wrapping XOR hashes for bigrams (h=0..7) & trigrams (h=8..15)
+    let c0w: u64.wrap = c0
+    let c1w: u64.wrap = c1
+    let c2w: u64.wrap = c2
+    let m0: u64.wrap = q4_ple_mult[0]
+    let m1: u64.wrap = q4_ple_mult[1]
+    let m2: u64.wrap = q4_ple_mult[2]
+    let h2w: u64.wrap = (c0w * m0) ^ (c1w * m1)
+    let h3w: u64.wrap = h2w ^ (c2w * m2)
+    let h2: u64 = u64(h2w)
+    let h3: u64 = u64(h3w)
+
+    // 3. Gather & dequantize 16 rows of 128 floats into ple_emb[2048]
+    let emb_p: u64 = q4_buf[20]
+    let h: u64 = 0
+    loop {
+        if h >= 16 { break }
+        let mixed: u64 = if h < 8 { h2 } else { h3 }
+        let row: u64 = (mixed % q4_ple_hvocab[h]) + q4_ple_hoff[h]
+        let dst: u64 = emb_p + h * (hdim << 2)
+        if ple_t == 20 {
+            _ = q4_dequant_iq4_nl_row(ple_p + row * ple_rb, hdim, dst)
+        } else {
+            _ = dequant_row_to_f32(ple_p, ple_t, row, hdim, dst)
+        }
+        h = h + 1
+    }
+
+    // 4. Key [2048->8192] and Value [2048->2048] projections
+    let pk_p: u64 = q4_buf[21]
+    let pv_p: u64 = q4_buf[22]
+    let pq_p: u64 = q4_buf[23]
+    let pg_p: u64 = q4_buf[24]
+    let pn_p: u64 = q4_buf[25]
+    let res_p: u64 = q4_buf[0]
+
+    _ = q4_linear(q4_ple_w[0], q4_ple_w[1], emb_p, pk_p, hc_dim, dim, 0)
+    _ = q4_linear(q4_ple_w[2], q4_ple_w[3], emb_p, pv_p, dim, dim, 0)
+
+    // 5. Per-stream grouped RMSNorm + signed-sqrt sigmoid gate + value broadcast
+    let inv_sd: f32 = 1.0 / f32_sqrt(f32(i64(dim)))
+    let c: u64 = 0
+    loop {
+        if c >= hc { break }
+        let off: u64 = c * (dim << 2)
+        _ = rmsnorm_f32(pk_p + off, pk_p + off, q4_ple_w[4] + off, dim, eps)
+        _ = rmsnorm_f32(pq_p + off, res_p + off, q4_ple_w[5] + off, dim, eps)
+        let s: f32 = simd_dot_f32(pk_p + off, pq_p + off, dim) * inv_sd
+        let abs_s: f32 = if s < 0.0 { 0.0 - s } else { s }
+        let clamped: f32 = if abs_s < 1.0e-6 { 1.0e-6 } else { abs_s }
+        let mag: f32 = f32_sqrt(clamped)
+        let signed_mag: f32 = if s > 0.0 { mag } else if s < 0.0 { 0.0 - mag } else { 0.0 }
+        let g: f32 = q4_sigmoid_f32(signed_mag)
+        let d: u64 = 0
+        loop {
+            if d >= dim { break }
+            let vv: f32 = bits_to_f32(u32(ptr_read_u32(pv_p + (d << 2))))
+            _ = ptr_write_u32(pg_p + off + (d << 2), u64(f32_to_bits(vv * g)))
+            d = d + 1
+        }
+        // Grouped RMSNorm before dilated conv1d
+        _ = rmsnorm_f32(pn_p + off, pg_p + off, q4_ple_w[6] + off, dim, eps)
+        c = c + 1
+    }
+
+    // 6. Dilated causal depthwise conv1d (kernel=4, dilation=3, history=9 slots in ring)
+    let ring: u64 = q4_ple_arena[0]
+    let rpos: u64 = q4_ple_conv_pos[0]   // ring slot of oldest (t-9), which we overwrite after conv!
+    let slot_b: u64 = hc_dim << 2
+    let p_m9: u64 = ring + rpos * slot_b
+    let p_m6: u64 = ring + ((rpos + 3) % 9) * slot_b
+    let p_m3: u64 = ring + ((rpos + 6) % 9) * slot_b
+    let cw_p: u64 = q4_ple_w[7]
+    let cw_t: u64 = q4_ple_w[8]
+
+    let ch: u64 = 0
+    loop {
+        if ch >= hc_dim { break }
+        let co: u64 = ch << 2
+        let x0: f32 = bits_to_f32(u32(ptr_read_u32(p_m9 + co)))
+        let x1: f32 = bits_to_f32(u32(ptr_read_u32(p_m6 + co)))
+        let x2: f32 = bits_to_f32(u32(ptr_read_u32(p_m3 + co)))
+        let x3: f32 = bits_to_f32(u32(ptr_read_u32(pn_p + co)))
+        let w0: f32 = 0.0; let w1: f32 = 0.0; let w2: f32 = 0.0; let w3: f32 = 0.0
+        if cw_t == 1 {
+            let wp: u64 = cw_p + (ch << 3)
+            w0 = k_f16_lut[u64(ptr_read_u16(wp))]
+            w1 = k_f16_lut[u64(ptr_read_u16(wp + 2))]
+            w2 = k_f16_lut[u64(ptr_read_u16(wp + 4))]
+            w3 = k_f16_lut[u64(ptr_read_u16(wp + 6))]
+        } else {
+            let wp: u64 = cw_p + (ch << 4)
+            w0 = bits_to_f32(u32(ptr_read_u32(wp)))
+            w1 = bits_to_f32(u32(ptr_read_u32(wp + 4)))
+            w2 = bits_to_f32(u32(ptr_read_u32(wp + 8)))
+            w3 = bits_to_f32(u32(ptr_read_u32(wp + 12)))
+        }
+        let cv: f32 = q4_silu_f32(w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3)
+        let gv: f32 = bits_to_f32(u32(ptr_read_u32(pg_p + co)))
+        let rv: f32 = bits_to_f32(u32(ptr_read_u32(res_p + co)))
+        _ = ptr_write_u32(res_p + co, u64(f32_to_bits(rv + gv + cv)))
+        // Write current `normed` into the oldest ring slot (becomes t-1 on next step)
+        _ = ptr_write_u32(p_m9 + co, u64(f32_to_bits(x3)))
+        ch = ch + 1
+    }
+    q4_ple_conv_pos[0] = (rpos + 1) % 9
+    0
+
+// Gated DeltaNet Layer (`build_layer_attn_linear`)
+fn q4_layer_gdn(l: u64) cap(io) -> u64 =
+    let dim: u64   = q4_cfg[4]
+    let eps: f32   = bits_to_f32(u32(q4_cfg[11]))
+    let n_kh: u64  = q4_cfg[21]    // 16
+    let n_vh: u64  = q4_cfg[22]    // 32
+    let ridx: u64  = u64(q4_recr_idx[l])
+    let cur_p: u64 = q4_buf[4]
+    let qkvz: u64  = q4_buf[6]
+    let ba_p: u64  = q4_buf[7]
+    let cout: u64  = q4_buf[8]
+    let gout: u64  = q4_buf[9]
+
+    // 1. Quantize cur[2048] once; project [qkv_mixed(8192) | z(4096)] and [beta(32) | alpha(32)]
+    _ = quantize_f32_to_q8_1(cur_p, q4_buf[18], q4_buf[19], dim)
+    _ = q4_linear(q4_qkvg_p[l], u64(q4_qkvg_t[l]), cur_p, qkvz, 12288, dim, 1)
+    _ = q4_linear(q4_ba_p[l],   u64(q4_ba_t[l]),   cur_p, ba_p, 64,    dim, 1)
+
+    // 2. Compute per-head decay = exp(softplus(alpha + dt_bias) * ssm_a) and beta = sigmoid(beta_raw)
+    let dt_p: u64 = q4_sdt_p[l]
+    let sa_p: u64 = q4_sa_p[l]
+    let h: u64 = 0
+    loop {
+        if h >= n_vh { break }
+        let b_raw: f32 = bits_to_f32(u32(ptr_read_u32(ba_p + (h << 2))))
+        let a_raw: f32 = bits_to_f32(u32(ptr_read_u32(ba_p + ((n_vh + h) << 2))))
+        let dt_b: f32  = bits_to_f32(u32(ptr_read_u32(dt_p + (h << 2))))
+        let sa_v: f32  = bits_to_f32(u32(ptr_read_u32(sa_p + (h << 2))))
+        q4_gdn_beta[h]  = q4_sigmoid_f32(b_raw)
+        q4_gdn_decay[h] = exp_f32(q4_softplus_f32(a_raw + dt_b) * sa_v)
+        h = h + 1
+    }
+
+    // 3. Causal depthwise conv1d (k=4, 8192 channels) + shift state + SiLU
+    let cbase: u64 = q4_buf[29] + ridx * (3 * 8192 * 4)
+    let h0_p: u64  = cbase
+    let h1_p: u64  = cbase + 8192 * 4
+    let h2_p: u64  = cbase + 16384 * 4
+    let cw_p: u64  = q4_sconv_p[l]
+    let c: u64 = 0
+    loop {
+        if c >= 8192 { break }
+        let co: u64 = c << 2
+        let x0: f32 = bits_to_f32(u32(ptr_read_u32(h0_p + co)))
+        let x1: f32 = bits_to_f32(u32(ptr_read_u32(h1_p + co)))
+        let x2: f32 = bits_to_f32(u32(ptr_read_u32(h2_p + co)))
+        let x3: f32 = bits_to_f32(u32(ptr_read_u32(qkvz + co)))
+        let wp: u64 = cw_p + (c << 4)
+        let w0: f32 = bits_to_f32(u32(ptr_read_u32(wp)))
+        let w1: f32 = bits_to_f32(u32(ptr_read_u32(wp + 4)))
+        let w2: f32 = bits_to_f32(u32(ptr_read_u32(wp + 8)))
+        let w3: f32 = bits_to_f32(u32(ptr_read_u32(wp + 12)))
+        let y: f32 = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3
+        _ = ptr_write_u32(cout + co, u64(f32_to_bits(y)))
+        _ = ptr_write_u32(h0_p + co, u64(f32_to_bits(x1)))
+        _ = ptr_write_u32(h1_p + co, u64(f32_to_bits(x2)))
+        _ = ptr_write_u32(h2_p + co, u64(f32_to_bits(x3)))
+        c = c + 1
+    }
+    _ = q4_silu_inplace_avx2(cout, 8192)
+
+    // 4. L2-normalize Q (16 heads x 128) and K (16 heads x 128)
+    let pQ: u64 = cout
+    let pK: u64 = cout + 2048 * 4
+    let pV: u64 = cout + 4096 * 4
+    let pZ: u64 = qkvz + 8192 * 4
+    let kh: u64 = 0
+    loop {
+        if kh >= n_kh { break }
+        _ = q4_l2_norm_inplace(pQ + (kh << 9), 128, eps)
+        _ = q4_l2_norm_inplace(pK + (kh << 9), 128, eps)
+        kh = kh + 1
+    }
+
+    // 5. Parallel 14-core 32-head Delta-Rule state update + sigmoid-gated RMSNorm
+    q4_gdn_desc[0] = pQ
+    q4_gdn_desc[1] = pK
+    q4_gdn_desc[2] = pV
+    q4_gdn_desc[3] = pZ
+    q4_gdn_desc[4] = q4_buf[30] + ridx * (32 * 128 * 128 * 4)
+    q4_gdn_desc[5] = gout
+    q4_gdn_desc[6] = q4_snrm_p[l]
+    q4_gdn_desc[7] = n_kh
+    q4_gdn_desc[8] = q4_cfg[11]
+    _ = q4_tp_dispatch(4, n_vh, 1, 0, 0, 0, 0, 0, 0, 0)
+
+    // 6. Output projection: blk_out[2048] = ssm_out @ gdn_out[4096]
+    _ = q4_linear(q4_sout_p[l], u64(q4_sout_t[l]), gout, q4_buf[5], dim, 4096, 0)
+    0
+
+// Apply Partial NeoX Split-Half IMRoPE to `vec[0..rope_dim)` (leaving `[rope_dim..hd)` untouched!)
+fn q4_apply_partial_rope(vec_p: u64, rope_dim: u64, cos_row: u64, sin_row: u64) cap(io) -> u64 =
+    let half: u64 = rope_dim >> 1
+    let j: u64 = 0
+    loop {
+        if j >= half { break }
+        let o0: u64 = j << 2
+        let o1: u64 = (j + half) << 2
+        let x0: f32 = bits_to_f32(u32(ptr_read_u32(vec_p + o0)))
+        let x1: f32 = bits_to_f32(u32(ptr_read_u32(vec_p + o1)))
+        let cf: f32 = bits_to_f32(u32(ptr_read_u32(cos_row + o0)))
+        let sf: f32 = bits_to_f32(u32(ptr_read_u32(sin_row + o0)))
+        _ = ptr_write_u32(vec_p + o0, u64(f32_to_bits(x0 * cf - x1 * sf)))
+        _ = ptr_write_u32(vec_p + o1, u64(f32_to_bits(x0 * sf + x1 * cf)))
+        j = j + 1
+    }
+    0
+
+// Full / Qwen Sparse Attention Layer (`build_layer_attn`, exact dense GQA for seq <= 2048)
+fn q4_layer_attn(l: u64, pos: u64) cap(io) -> u64 =
+    let dim: u64      = q4_cfg[4]
+    let n_heads: u64  = q4_cfg[6]     // 16
+    let n_kv: u64     = q4_cfg[7]     // 2
+    let hd: u64       = q4_cfg[8]     // 256
+    let rdim: u64     = q4_cfg[9]     // 64
+    let eps: f32      = bits_to_f32(u32(q4_cfg[11]))
+    let max_ctx: u64  = q4_cfg[32]
+    let aidx: u64     = u64(q4_attn_idx[l])
+    let cur_p: u64    = q4_buf[4]
+    let qfull_p: u64  = q4_buf[10]
+    let kcur_p: u64   = q4_buf[11]
+    let vcur_p: u64   = q4_buf[12]
+    let aout_p: u64   = q4_buf[13]
+
+    // 1. Quantize cur[2048] once; compute Q+Gate [8192], K [512], V [512]
+    _ = quantize_f32_to_q8_1(cur_p, q4_buf[18], q4_buf[19], dim)
+    _ = q4_linear(q4_wq_p[l], u64(q4_wq_t[l]), cur_p, qfull_p, n_heads * hd * 2, dim, 1)
+    _ = q4_linear(q4_wk_p[l], u64(q4_wk_t[l]), cur_p, kcur_p,  n_kv * hd,        dim, 1)
+    _ = q4_linear(q4_wv_p[l], u64(q4_wv_t[l]), cur_p, vcur_p,  n_kv * hd,        dim, 1)
+
+    // 2. QK-RMSNorm + Partial IMRoPE (64 dims, NeoX split-half)
+    let half_b: u64  = (rdim >> 1) << 2
+    let cos_row: u64 = q4_buf[27] + pos * half_b
+    let sin_row: u64 = q4_buf[28] + pos * half_b
+    let h: u64 = 0
+    loop {
+        if h >= n_heads { break }
+        let qp: u64 = qfull_p + h * (hd << 3)
+        _ = rmsnorm_f32(qp, qp, q4_qnrm_p[l], hd, eps)
+        _ = q4_apply_partial_rope(qp, rdim, cos_row, sin_row)
+        h = h + 1
+    }
+    let kh: u64 = 0
+    loop {
+        if kh >= n_kv { break }
+        let kp: u64 = kcur_p + kh * (hd << 2)
+        _ = rmsnorm_f32(kp, kp, q4_knrm_p[l], hd, eps)
+        _ = q4_apply_partial_rope(kp, rdim, cos_row, sin_row)
+        kh = kh + 1
+    }
+
+    // 3. Store K, V into FP16 KV cache for layer `aidx`, position `pos`
+    let kvh_st: u64   = max_ctx * (hd << 1)
+    let lay_st: u64   = 2 * n_kv * kvh_st
+    let k_cache: u64  = q4_buf[31] + aidx * lay_st
+    let v_cache: u64  = k_cache + n_kv * kvh_st
+    kh = 0
+    loop {
+        if kh >= n_kv { break }
+        let ksrc: u64 = kcur_p + kh * (hd << 2)
+        let vsrc: u64 = vcur_p + kh * (hd << 2)
+        let kdst: u64 = k_cache + kh * kvh_st + pos * (hd << 1)
+        let vdst: u64 = v_cache + kh * kvh_st + pos * (hd << 1)
+        let d: u64 = 0
+        loop {
+            if d >= hd { break }
+            let kf: f32 = bits_to_f32(u32(ptr_read_u32(ksrc + (d << 2))))
+            let vf: f32 = bits_to_f32(u32(ptr_read_u32(vsrc + (d << 2))))
+            _ = ptr_write_u16(kdst + (d << 1), u64(f32_to_f16(kf)))
+            _ = ptr_write_u16(vdst + (d << 1), u64(f32_to_f16(vf)))
+            d = d + 1
+        }
+        kh = kh + 1
+    }
+
+    // 4. Parallel 14-core GQA attention + per-head sigmoid output gate
+    q4_attn_desc[0] = qfull_p
+    q4_attn_desc[1] = aout_p
+    q4_attn_desc[2] = k_cache
+    q4_attn_desc[3] = v_cache
+    q4_attn_desc[4] = n_heads / n_kv
+    q4_attn_desc[5] = hd
+    q4_attn_desc[6] = pos + 1
+    q4_attn_desc[7] = kvh_st
+    _ = q4_tp_dispatch(5, n_heads, 1, 0, 0, 0, 0, 0, 0, 0)
+
+    // 5. Output projection: blk_out[2048] = wo @ attn_out[4096]
+    _ = q4_linear(q4_wo_p[l], u64(q4_wo_t[l]), aout_p, q4_buf[5], dim, n_heads * hd, 0)
+    0
+
+// 256-Expert Sparse MoE (top-8 softmax + renorm) + Gated Shared Expert
+fn q4_layer_moe(l: u64) cap(io) -> u64 =
+    let dim: u64   = q4_cfg[4]
+    let n_exp: u64 = q4_cfg[15]   // 256
+    let top_k: u64 = q4_cfg[16]   // 8
+    let n_ff: u64  = q4_cfg[17]   // 512
+    let cur_p: u64 = q4_buf[4]
+    let rtr_p: u64 = q4_buf[14]
+
+    // 1. Router logits [256] = ffn_gate_inp @ cur (F32)
+    _ = q4_linear(q4_rgate_p[l], u64(q4_rgate_t[l]), cur_p, rtr_p, n_exp, dim, 0)
+
+    // 2. Softmax over all 256 router logits
+    let max_l: f32 = bits_to_f32(u32(ptr_read_u32(rtr_p)))
+    let e: u64 = 1
+    loop {
+        if e >= n_exp { break }
+        let v: f32 = bits_to_f32(u32(ptr_read_u32(rtr_p + (e << 2))))
+        if v > max_l { max_l = v }
+        e = e + 1
+    }
+    let sum_e: f32 = 0.0
+    e = 0
+    loop {
+        if e >= n_exp { break }
+        let ev: f32 = exp_f32(bits_to_f32(u32(ptr_read_u32(rtr_p + (e << 2)))) - max_l)
+        _ = ptr_write_u32(rtr_p + (e << 2), u64(f32_to_bits(ev)))
+        sum_e = sum_e + ev
+        e = e + 1
+    }
+    let inv_s: f32 = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+    e = 0
+    loop {
+        if e >= n_exp { break }
+        let pv: f32 = bits_to_f32(u32(ptr_read_u32(rtr_p + (e << 2)))) * inv_s
+        _ = ptr_write_u32(rtr_p + (e << 2), u64(f32_to_bits(pv)))
+        e = e + 1
+    }
+
+    // 3. Select Top-8 experts & renormalize weights to sum to 1.0
+    let k: u64 = 0
+    let w_sum: f32 = 0.0
+    loop {
+        if k >= top_k { break }
+        let best_e: u64 = 0
+        let best_p: f32 = -1.0
+        e = 0
+        loop {
+            if e >= n_exp { break }
+            let pv: f32 = bits_to_f32(u32(ptr_read_u32(rtr_p + (e << 2))))
+            if pv > best_p {
+                best_p = pv
+                best_e = e
+            }
+            e = e + 1
+        }
+        q4_moe_exp_ids[k] = best_e
+        q4_moe_exp_wts[k] = best_p
+        w_sum = w_sum + best_p
+        _ = ptr_write_u32(rtr_p + (best_e << 2), u64(f32_to_bits(-2.0)))
+        k = k + 1
+    }
+    let inv_w: f32 = if w_sum > 0.0 { 1.0 / w_sum } else { 0.0 }
+    k = 0
+    loop {
+        if k >= top_k { break }
+        q4_moe_exp_wts[k] = q4_moe_exp_wts[k] * inv_w
+        k = k + 1
+    }
+
+    // 4. Shared expert scalar gate = sigmoid(dot(ffn_gate_inp_shexp, cur))
+    q4_moe_sh_scale[0] = q4_sigmoid_f32(simd_dot_f32(q4_shinp_p[l], cur_p, dim))
+
+    // 5. Quantize cur[2048] ONCE for all 9 experts; dispatch fused Gate+Up+SwiGLU (1 barrier!)
+    _ = quantize_f32_to_q8_1(cur_p, q4_buf[18], q4_buf[19], dim)
+    q4_moe_desc[0]  = dim
+    q4_moe_desc[1]  = n_ff
+    q4_moe_desc[2]  = q4_egate_p[l];  q4_moe_desc[3]  = u64(q4_egate_t[l])
+    q4_moe_desc[4]  = q4_eup_p[l];    q4_moe_desc[5]  = u64(q4_eup_t[l])
+    q4_moe_desc[6]  = q4_edown_p[l];  q4_moe_desc[7]  = u64(q4_edown_t[l])
+    q4_moe_desc[8]  = q4_shgate_p[l]; q4_moe_desc[9]  = u64(q4_shgate_t[l])
+    q4_moe_desc[10] = q4_shup_p[l];   q4_moe_desc[11] = u64(q4_shup_t[l])
+    q4_moe_desc[12] = q4_shdown_p[l]; q4_moe_desc[13] = u64(q4_shdown_t[l])
+    q4_moe_desc[14] = q4_buf[18]
+    q4_moe_desc[15] = q4_buf[19]
+    q4_moe_desc[16] = cur_p
+    q4_moe_desc[17] = q4_buf[15]
+    q4_moe_desc[18] = q4_buf[16]
+    q4_moe_desc[19] = q4_buf[17]
+    q4_moe_desc[20] = q4_buf[5]
+
+    _ = q4_tp_dispatch(2, 9 * n_ff, 32, 0, 0, 0, 0, 0, 0, 0)
+
+    // 6. Quantize the 9 hidden vectors (each 512 floats) to Q8_1
+    let pH: u64   = q4_buf[15]
+    let pHqs: u64 = q4_buf[16]
+    let pHds: u64 = q4_buf[17]
+    let h_f_st: u64 = n_ff << 2
+    let h_d_st: u64 = (n_ff >> 5) << 4
+    let s: u64 = 0
+    loop {
+        if s >= 9 { break }
+        _ = quantize_f32_to_q8_1(pH + s * h_f_st, pHqs + s * n_ff, pHds + s * h_d_st, n_ff)
+        s = s + 1
+    }
+
+    // 7. Parallel 14-core fused 9-expert Down-Proj + Weighted Accumulation (1 barrier!)
+    _ = q4_tp_dispatch(3, dim, 32, 0, 0, 0, 0, 0, 0, 0)
+    0
+
+// ---------------------------------------------------------------------------
+// 9. Complete Single-Token Forward Pass (`q4_forward_token`)
+// ---------------------------------------------------------------------------
+
+// Run full 40-layer Qwen4-35B-A3B forward pass for `tok_id` at current sequence
+// position. If `compute_logits == 1`, computes full 248,320-vocab logits into
+// `q4_buf[26]` and returns pointer to logits (else skips LM head during prefill!).
+fn q4_forward_token(tok_id: u64, compute_logits: u64) cap(io) -> u64 =
+    let dim: u64      = q4_cfg[4]
+    let hc: u64       = q4_cfg[12]
+    let n_layers: u64 = q4_cfg[1]
+    let vocab: u64    = q4_cfg[5]
+    let pos: u64      = q4_seq_pos[0]
+    let res_p: u64    = q4_buf[0]
+
+    // 1. Token embedding lookup -> replicate across `hc=4` identical residual streams
+    _ = dequant_row_to_f32(q4_gw[0], q4_gw[1], tok_id, dim, res_p)
+    let c: u64 = 1
+    loop {
+        if c >= hc { break }
+        let dst: u64 = res_p + c * (dim << 2)
+        let i: u64 = 0
+        loop {
+            if i >= (dim << 2) { break }
+            _ = ptr_write_u64(dst + i, ptr_read_u64(res_p + i))
+            i = i + 8
+        }
+        c = c + 1
+    }
+
+    // 2. 40 Hybrid Trunk Layers
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        // Optional Per-Layer N-Gram Engram injection (layer 1)
+        if q4_cfg[24] == 1 and l == q4_cfg[25] {
+            _ = q4_apply_ple(tok_id)
+        }
+        // Attention Hyper-Connection mix -> Token Mixer (GDN or QSA) -> HC combine
+        _ = q4_hc_mix(q4_hc_an_p[l], q4_hc_adi_p[l], u64(q4_hc_adi_t[l]),
+                      q4_hc_au_p[l], u64(q4_hc_au_t[l]), 1)
+        if q4_is_recr[l] != 0 {
+            _ = q4_layer_gdn(l)
+        } else {
+            _ = q4_layer_attn(l, pos)
+        }
+        _ = q4_hc_combine()
+
+        // FFN Hyper-Connection mix -> 256-Expert Sparse MoE + Shared Expert -> HC combine
+        _ = q4_hc_mix(q4_hc_fn_p[l], q4_hc_fdi_p[l], u64(q4_hc_fdi_t[l]),
+                      q4_hc_fu_p[l], u64(q4_hc_fu_t[l]), 1)
+        _ = q4_layer_moe(l)
+        _ = q4_hc_combine()
+
+        l = l + 1
+    }
+
+    // Advance sequence state & PLE predecessor history
+    q4_prev_toks[1] = q4_prev_toks[0]
+    q4_prev_toks[0] = i64(tok_id)
+    q4_seq_pos[0] = pos + 1
+
+    if compute_logits == 0 { return 0 }
+
+    // 3. Final output HC mixer (replaces output_norm) -> LM Head [2048 -> 248320]
+    _ = q4_hc_mix(q4_gw[2], q4_gw[3], q4_gw[4], q4_gw[5], q4_gw[6], 0)
+    let logits_p: u64 = q4_buf[26]
+    _ = q4_linear(q4_gw[7], q4_gw[8], q4_buf[4], logits_p, vocab, dim, 0)
+    logits_p

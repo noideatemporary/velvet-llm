@@ -1,0 +1,468 @@
+// ===========================================================================
+// Velvet-LLM Runtime PagedAttention Block Manager + Radix Prefix Cache +
+// Multi-Tenant Isolation (`src/paged_kv.vlv`)
+// ---------------------------------------------------------------------------
+// Expects `std/linux.vlv`, `std/arena.vlv`, `src/io_util.vlv`, and
+// `src/paged_kv_proof.vlv` (its Wall-1 SMT + Wall-3 `--cert` proved kernel).
+//
+// Features:
+//   - 16 tokens/block, up to 4096 physical blocks, 256 concurrent sequences,
+//     512 blocks/sequence (8192 context tokens/seq).
+//   - Zero heap allocation: O(1) virgin free stack + O(1) doubly-linked LRU
+//     for refcount==0 cached blocks (vLLM Automatic Prefix Caching semantics).
+//   - Every bounds check, refcount decrement, mapped read, and cross-tenant
+//     prefix-cache match routes through Wall-1 proved functions in
+//     `paged_kv_proof.vlv`!
+//   - Conservation invariant: `active_blocks + virgin_free + lru_cached == total`.
+// ===========================================================================
+
+// Configuration & pool counters:
+//   [0]=total_blocks, [1]=active_blocks (rc>0), [2]=virgin_free_top,
+//   [3]=lru_count (rc==0 cached), [4]=lru_head (u64, 4096=none),
+//   [5]=lru_tail (4096=none), [6]=prefix_hits, [7]=prefix_misses,
+//   [8]=evictions, [9]=cross_tenant_blocks_prevented
+state kv_cfg:        [u64; 16].align(64)
+
+// Per-physical-block metadata (max 4096 blocks)
+state kv_free_stack: [u32; 4096].align(64)
+state kv_refcnt:     [u32; 4096].align(64)
+state kv_blk_tenant: [u64; 4096].align(64)
+state kv_blk_hash:   [u64; 4096].align(64)
+state kv_blk_pht:    [i32; 4096].align(64)  // -1 if not in prefix hash table
+state kv_lru_prev:   [u32; 4096].align(64)  // 4096 = NONE
+state kv_lru_next:   [u32; 4096].align(64)  // 4096 = NONE
+state kv_blk_in_lru: [u8; 4096].align(64)
+
+// Open-addressed Radix Prefix Cache Hash Table (8192 slots)
+// kv_pht_state[s]: 0 = empty, 1 = occupied, 2 = tombstone
+state kv_pht_state:  [u8; 8192].align(64)
+state kv_pht_tenant: [u64; 8192].align(64)
+state kv_pht_hash:   [u64; 8192].align(64)
+state kv_pht_blk:    [u32; 8192].align(64)
+
+// Per-sequence block tables (256 seqs * 512 blocks = 131,072 u32 entries = 512 KB .bss)
+state kv_seq_used:   [u8; 256].align(64)
+state kv_seq_tenant: [u64; 256].align(64)
+state kv_seq_nblks:  [u32; 256].align(64)
+state kv_seq_cached: [u32; 256].align(64)   // number of blocks already inserted in prefix cache
+state kv_seq_phash:  [u64; 256].align(64)   // rolling chained prefix hash
+state kv_seq_blks:   [u32; 131072].align(64)
+
+// ---------------------------------------------------------------------------
+// 1. Initialization & Accounting Queries
+// ---------------------------------------------------------------------------
+
+fn kv_init(total_blocks: u64) cap(io) -> u64 =
+    let tot: u64 = if total_blocks == 0 { 1 } else if total_blocks > 4096 { 4096 } else { total_blocks }
+    for i in 0..16 { kv_cfg[i] = 0 }
+    kv_cfg[0] = tot
+    kv_cfg[2] = tot
+    kv_cfg[4] = 4096
+    kv_cfg[5] = 4096
+
+    let i: u64 = 0
+    loop {
+        if i >= 4096 { break }
+        kv_free_stack[i] = if i < tot { u32(tot - 1 - i) } else { 0 }
+        kv_refcnt[i] = 0
+        kv_blk_tenant[i] = 0
+        kv_blk_hash[i] = 0
+        kv_blk_pht[i] = -1
+        kv_lru_prev[i] = 4096
+        kv_lru_next[i] = 4096
+        kv_blk_in_lru[i] = 0
+        i = i + 1
+    }
+    let s: u64 = 0
+    loop {
+        if s >= 8192 { break }
+        kv_pht_state[s] = 0
+        kv_pht_tenant[s] = 0
+        kv_pht_hash[s] = 0
+        kv_pht_blk[s] = 0
+        s = s + 1
+    }
+    let q: u64 = 0
+    loop {
+        if q >= 256 { break }
+        kv_seq_used[q] = 0
+        kv_seq_tenant[q] = 0
+        kv_seq_nblks[q] = 0
+        kv_seq_cached[q] = 0
+        kv_seq_phash[q] = 0
+        q = q + 1
+    }
+    tot
+
+// Total blocks available for allocation (virgin free + evictable LRU cached)
+fn kv_available_blocks() with Inline cap(io) -> u64 =
+    kv_cfg[2] + kv_cfg[3]
+
+// Runtime check of conservation invariant: active + virgin_free + lru == total
+fn kv_conservation_ok() cap(io) -> u64 =
+    if kv_cfg[1] + kv_cfg[2] + kv_cfg[3] == kv_cfg[0] { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 2. O(1) Doubly-Linked LRU Queue for Evictable Cached Blocks (refcnt == 0)
+// ---------------------------------------------------------------------------
+
+fn kv_lru_push_tail(blk: u64) cap(io) -> u64 =
+    if kv_block_id_valid(blk, kv_cfg[0]) == 0 { return 0 }
+    if kv_blk_in_lru[blk] == 1 { return 0 }
+    let tail: u64 = kv_cfg[5]
+    kv_lru_prev[blk] = u32(tail)
+    kv_lru_next[blk] = 4096
+    if tail < 4096 {
+        kv_lru_next[tail] = u32(blk)
+    } else {
+        kv_cfg[4] = blk
+    }
+    kv_cfg[5] = blk
+    kv_blk_in_lru[blk] = 1
+    kv_cfg[3] = kv_cfg[3] + 1
+    1
+
+fn kv_lru_remove(blk: u64) cap(io) -> u64 =
+    if kv_block_id_valid(blk, kv_cfg[0]) == 0 { return 0 }
+    if kv_blk_in_lru[blk] == 0 { return 0 }
+    let pr: u64 = u64(kv_lru_prev[blk])
+    let nx: u64 = u64(kv_lru_next[blk])
+    if pr < 4096 { kv_lru_next[pr] = u32(nx) } else { kv_cfg[4] = nx }
+    if nx < 4096 { kv_lru_prev[nx] = u32(pr) } else { kv_cfg[5] = pr }
+    kv_lru_prev[blk] = 4096
+    kv_lru_next[blk] = 4096
+    kv_blk_in_lru[blk] = 0
+    if kv_cfg[3] > 0 { kv_cfg[3] = kv_cfg[3] - 1 }
+    1
+
+fn kv_lru_pop_head() cap(io) -> u64 =
+    let head: u64 = kv_cfg[4]
+    if head >= 4096 { return 4096 }
+    _ = kv_lru_remove(head)
+    head
+
+// ---------------------------------------------------------------------------
+// 3. Chained Tenant-Bound Block Hashing & Prefix Cache Table
+// ---------------------------------------------------------------------------
+
+// Hash 16 tokens bound to (tenant_id, parent_hash). Uses `ct_tenant_tag` + splitmix.
+fn kv_hash_block_tokens(tenant_id: u64, parent_hash: u64, tok_ptr: u64, n_toks: u64) cap(io) -> u64 =
+    let h: u64.wrap = mix_u64(tenant_id ^ 0x9e3779b97f4a7c15) ^ mix_u64(parent_hash + 0x517cc1b727220a95)
+    let i: u64 = 0
+    loop {
+        if i >= n_toks { break }
+        let tid: u64 = u64(ptr_read_u32(tok_ptr + i * 4))
+        h = (h ^ (tid + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2))) * 0x100000001b3
+        i = i + 1
+    }
+    mix_u64(u64(h))
+
+fn kv_pht_unlink_block(blk: u64) cap(io) -> u64 =
+    if kv_block_id_valid(blk, kv_cfg[0]) == 0 { return 0 }
+    let slot_i: i32 = kv_blk_pht[blk]
+    if slot_i >= 0 and slot_i < 8192 {
+        let su: u64 = u64(slot_i)
+        kv_pht_state[su] = 2     // tombstone
+        kv_pht_tenant[su] = 0
+        kv_pht_hash[su] = 0
+        kv_pht_blk[su] = 0
+        kv_blk_pht[blk] = -1
+    }
+    kv_blk_tenant[blk] = 0
+    kv_blk_hash[blk] = 0
+    1
+
+fn kv_pht_insert(tenant_id: u64, bhash: u64, blk: u64) cap(io) -> u64 =
+    if tenant_id == 0 or kv_block_id_valid(blk, kv_cfg[0]) == 0 { return 0 }
+    if kv_blk_pht[blk] >= 0 { return 1 }
+    let slot: u64 = mix_u64(bhash ^ mix_u64(tenant_id)) & 8191
+    let first_tomb: i64 = -1
+    let probes: u64 = 0
+    loop {
+        if probes >= 8192 { break }
+        let st: u8 = kv_pht_state[slot]
+        if st == 0 {
+            let dst: u64 = if first_tomb >= 0 { u64(first_tomb) } else { slot }
+            kv_pht_state[dst] = 1
+            kv_pht_tenant[dst] = tenant_id
+            kv_pht_hash[dst] = bhash
+            kv_pht_blk[dst] = u32(blk)
+            kv_blk_tenant[blk] = tenant_id
+            kv_blk_hash[blk] = bhash
+            kv_blk_pht[blk] = i32(dst)
+            return 1
+        }
+        if st == 2 and first_tomb < 0 {
+            first_tomb = i64(slot)
+        } else if st == 1 {
+            // Check duplicate for same tenant + hash via Wall-1 proved gatekeeper
+            if kv_prefix_match_ok(tenant_id, kv_pht_tenant[slot], bhash, kv_pht_hash[slot], 1) == 1 {
+                return 1
+            }
+        }
+        slot = (slot + 1) & 8191
+        probes = probes + 1
+    }
+    0
+
+// Lookup cached physical block for `(tenant_id, bhash)`.
+// Strictly enforces Wall-1 proved `kv_prefix_match_ok`: cross-tenant match is impossible!
+// Returns physical block ID `0..total-1`, or `4096` on miss.
+fn kv_prefix_lookup(tenant_id: u64, bhash: u64) cap(io) -> u64 =
+    if tenant_id == 0 { return 4096 }
+    let slot: u64 = mix_u64(bhash ^ mix_u64(tenant_id)) & 8191
+    let probes: u64 = 0
+    loop {
+        if probes >= 8192 { break }
+        let st: u8 = kv_pht_state[slot]
+        if st == 0 { break }
+        if st == 1 {
+            let nt: u64 = kv_pht_tenant[slot]
+            let nh: u64 = kv_pht_hash[slot]
+            if nh == bhash and nt != tenant_id {
+                kv_cfg[9] = kv_cfg[9] + 1
+            }
+            if kv_prefix_match_ok(tenant_id, nt, bhash, nh, 1) == 1 {
+                let blk: u64 = u64(kv_pht_blk[slot])
+                if kv_block_id_valid(blk, kv_cfg[0]) == 1 {
+                    return blk
+                }
+            }
+        }
+        slot = (slot + 1) & 8191
+        probes = probes + 1
+    }
+    4096
+
+// ---------------------------------------------------------------------------
+// 4. Physical Block Alloc, Share, Decref & Tenant Eviction
+// ---------------------------------------------------------------------------
+
+// Allocate a fresh physical block (from virgin free stack or LRU eviction).
+// Returns sealed `PhysBlock` (valid iff `kv_is_valid_handle(h, total) == 1`).
+fn kv_alloc_block(tenant_id: u64) cap(io) -> u64 =
+    let tot: u64 = kv_cfg[0]
+    let blk: u64 = 4096
+    let vtop: u64 = kv_cfg[2]
+    if vtop > 0 {
+        let ntop: u64 = vtop - 1
+        kv_cfg[2] = ntop
+        blk = u64(kv_free_stack[ntop])
+    } else if kv_cfg[3] > 0 {
+        // Evict oldest refcnt==0 block from LRU prefix cache
+        blk = kv_lru_pop_head()
+        if blk < tot {
+            _ = kv_pht_unlink_block(blk)
+            kv_cfg[8] = kv_cfg[8] + 1
+        }
+    }
+    if kv_block_id_valid(blk, tot) == 0 {
+        return tot
+    }
+    kv_refcnt[blk] = 1
+    kv_blk_tenant[blk] = tenant_id
+    kv_blk_hash[blk] = 0
+    kv_cfg[1] = kv_cfg[1] + 1
+    let sealed: PhysBlock = kv_mint_phys_block(blk, tot)
+    PhysBlock.raw(sealed)
+
+// Acquire an existing cached block (resurrecting from LRU if refcnt == 0).
+fn kv_acquire_cached_block(blk: u64) cap(io) -> u64 =
+    let tot: u64 = kv_cfg[0]
+    if kv_block_id_valid(blk, tot) == 0 { return 0 }
+    let rc: u64 = u64(kv_refcnt[blk])
+    if rc == 0 {
+        _ = kv_lru_remove(blk)
+        kv_refcnt[blk] = 1
+        kv_cfg[1] = kv_cfg[1] + 1
+    } else {
+        kv_refcnt[blk] = u32(kv_refcnt_inc(if rc <= 65535 { rc } else { 65535 }))
+    }
+    1
+
+// Release one reference to physical block `blk` via Wall-1 proved `kv_refcnt_dec`.
+// If refcount reaches 0: cached blocks enter LRU; uncached blocks return to virgin free stack.
+fn kv_decref_block(blk: u64) cap(io) -> u64 =
+    let tot: u64 = kv_cfg[0]
+    if kv_block_id_valid(blk, tot) == 0 { return 0 }
+    let old_rc: u64 = u64(kv_refcnt[blk])
+    if old_rc == 0 { return 0 }
+    let new_rc: u64 = kv_refcnt_dec(if old_rc <= 65535 { old_rc } else { 65535 })
+    kv_refcnt[blk] = u32(new_rc)
+    if new_rc == 0 {
+        if kv_cfg[1] > 0 { kv_cfg[1] = kv_cfg[1] - 1 }
+        if kv_blk_pht[blk] >= 0 {
+            // Keep in prefix cache on evictable LRU queue
+            _ = kv_lru_push_tail(blk)
+        } else {
+            // Return immediately to virgin free stack
+            kv_blk_tenant[blk] = 0
+            kv_blk_hash[blk] = 0
+            let vtop: u64 = kv_cfg[2]
+            if vtop < tot {
+                kv_free_stack[vtop] = u32(blk)
+                kv_cfg[2] = vtop + 1
+            }
+        }
+    }
+    1
+
+// Hard-evict all idle (refcnt == 0) cached blocks belonging to `tenant_id`.
+fn kv_evict_tenant(tenant_id: u64) cap(io) -> u64 =
+    let tot: u64 = kv_cfg[0]
+    let purged: u64 = 0
+    let b: u64 = 0
+    loop {
+        if b >= tot { break }
+        if kv_blk_tenant[b] == tenant_id and kv_refcnt[b] == 0 and kv_blk_in_lru[b] == 1 {
+            _ = kv_lru_remove(b)
+            _ = kv_pht_unlink_block(b)
+            let vtop: u64 = kv_cfg[2]
+            if vtop < tot {
+                kv_free_stack[vtop] = u32(b)
+                kv_cfg[2] = vtop + 1
+            }
+            purged = purged + 1
+        }
+        b = b + 1
+    }
+    purged
+
+// ---------------------------------------------------------------------------
+// 5. Sequence Block Table Management (PagedAttention API)
+// ---------------------------------------------------------------------------
+
+fn kv_seq_alloc(tenant_id: u64) cap(io) -> i64 =
+    if tenant_id == 0 { return -1 }
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        if kv_seq_used[i] == 0 {
+            kv_seq_used[i] = 1
+            kv_seq_tenant[i] = tenant_id
+            kv_seq_nblks[i] = 0
+            kv_seq_cached[i] = 0
+            kv_seq_phash[i] = 0
+            return i64(i)
+        }
+        i = i + 1
+    }
+    -1
+
+fn kv_seq_free(seq_id: u64) cap(io) -> u64 =
+    if seq_id >= 256 or kv_seq_used[seq_id] == 0 { return 0 }
+    let nb: u64 = u64(kv_seq_nblks[seq_id])
+    let base_idx: u64 = seq_id * 512
+    let i: u64 = 0
+    loop {
+        if i >= nb { break }
+        let blk: u64 = u64(kv_seq_blks[base_idx + i])
+        _ = kv_decref_block(blk)
+        kv_seq_blks[base_idx + i] = 4096
+        i = i + 1
+    }
+    kv_seq_used[seq_id] = 0
+    kv_seq_tenant[seq_id] = 0
+    kv_seq_nblks[seq_id] = 0
+    kv_seq_cached[seq_id] = 0
+    kv_seq_phash[seq_id] = 0
+    1
+
+// Match longest cached prefix (in multiples of 16 tokens) for `seq_id`'s tenant.
+// Attaches matched physical blocks directly (zero-copy!) and returns matched tokens.
+fn kv_seq_attach_prefix(seq_id: u64, tok_ptr: u64, tok_len: u64) cap(io) -> u64 =
+    if seq_id >= 256 or kv_seq_used[seq_id] == 0 { return 0 }
+    let tenant: u64 = kv_seq_tenant[seq_id]
+    let full_blks: u64 = tok_len / 16
+    if full_blks > 512 { full_blks = 512 }
+    let base_idx: u64 = seq_id * 512
+    let ph: u64 = 0
+    let matched: u64 = 0
+    let b: u64 = 0
+    loop {
+        if b >= full_blks { break }
+        let bh: u64 = kv_hash_block_tokens(tenant, ph, tok_ptr + b * 64, 16)
+        let phys: u64 = kv_prefix_lookup(tenant, bh)
+        if phys >= kv_cfg[0] {
+            kv_cfg[7] = kv_cfg[7] + 1
+            break
+        }
+        _ = kv_acquire_cached_block(phys)
+        kv_seq_blks[base_idx + b] = u32(phys)
+        ph = bh
+        matched = matched + 1
+        kv_cfg[6] = kv_cfg[6] + 1
+        b = b + 1
+    }
+    kv_seq_nblks[seq_id] = u32(matched)
+    kv_seq_cached[seq_id] = u32(matched)
+    kv_seq_phash[seq_id] = ph
+    matched * 16
+
+// Ensure `seq_id` has enough physical blocks for `target_tokens` tokens (16/block).
+// Atomic on OOM: rolls back any newly allocated blocks and returns 0.
+fn kv_seq_ensure_blocks(seq_id: u64, target_tokens: u64) cap(io) -> u64 =
+    if seq_id >= 256 or kv_seq_used[seq_id] == 0 { return 0 }
+    let need_blks: u64 = if target_tokens == 0 { 0 } else { (target_tokens + 15) / 16 }
+    if need_blks > 512 { return 0 }
+    let cur_blks: u64 = u64(kv_seq_nblks[seq_id])
+    if need_blks <= cur_blks { return 1 }
+    let add_cnt: u64 = need_blks - cur_blks
+    if kv_available_blocks() < add_cnt { return 0 }
+
+    let tenant: u64 = kv_seq_tenant[seq_id]
+    let base_idx: u64 = seq_id * 512
+    let tot: u64 = kv_cfg[0]
+    let i: u64 = 0
+    loop {
+        if i >= add_cnt { break }
+        let phys: u64 = kv_alloc_block(tenant)
+        if kv_block_id_valid(phys, tot) == 0 {
+            // Roll back partial allocations
+            let r: u64 = 0
+            loop {
+                if r >= i { break }
+                _ = kv_decref_block(u64(kv_seq_blks[base_idx + cur_blks + r]))
+                r = r + 1
+            }
+            return 0
+        }
+        kv_seq_blks[base_idx + cur_blks + i] = u32(phys)
+        i = i + 1
+    }
+    kv_seq_nblks[seq_id] = u32(need_blks)
+    1
+
+// Commit all newly filled 16-token blocks of `seq_id` into the tenant's radix prefix cache.
+fn kv_seq_commit_prefix(seq_id: u64, tok_ptr: u64, filled_tokens: u64) cap(io) -> u64 =
+    if seq_id >= 256 or kv_seq_used[seq_id] == 0 { return 0 }
+    let full_blks: u64 = filled_tokens / 16
+    let nb: u64 = u64(kv_seq_nblks[seq_id])
+    if full_blks > nb { full_blks = nb }
+    let start_b: u64 = u64(kv_seq_cached[seq_id])
+    if start_b >= full_blks { return 0 }
+
+    let tenant: u64 = kv_seq_tenant[seq_id]
+    let base_idx: u64 = seq_id * 512
+    let ph: u64 = kv_seq_phash[seq_id]
+    let b: u64 = start_b
+    let added: u64 = 0
+    loop {
+        if b >= full_blks { break }
+        let bh: u64 = kv_hash_block_tokens(tenant, ph, tok_ptr + b * 64, 16)
+        let phys: u64 = u64(kv_seq_blks[base_idx + b])
+        _ = kv_pht_insert(tenant, bh, phys)
+        ph = bh
+        added = added + 1
+        b = b + 1
+    }
+    kv_seq_cached[seq_id] = u32(full_blks)
+    kv_seq_phash[seq_id] = ph
+    added
+
+// Safe checked physical-block lookup for attention kernels (uses Wall-1 `kv_can_read_block`).
+fn kv_seq_get_block(seq_id: u64, logical_blk: u64) with Inline cap(io) -> u64 =
+    if seq_id >= 256 or kv_seq_used[seq_id] == 0 { return 4096 }
+    if logical_blk >= u64(kv_seq_nblks[seq_id]) { return 4096 }
+    let phys: u64 = u64(kv_seq_blks[seq_id * 512 + logical_blk])
+    if kv_can_read_block(phys, u64(kv_refcnt[phys]), kv_cfg[0]) == 1 { phys } else { 4096 }

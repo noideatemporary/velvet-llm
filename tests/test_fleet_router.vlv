@@ -1,0 +1,589 @@
+// ===========================================================================
+// Velvet-LLM Tier 3 Fleet Router & P/D Disaggregation Verification Suite
+// (`tests/test_fleet_router.vlv`)
+// ---------------------------------------------------------------------------
+// Proves:
+//   1. P/D Disaggregated KV-Page Streaming over `MAP_SHARED` lock-free ring:
+//      - Real SmolLM2-135M geometry (30L x 3 KV heads x 64 dim x 16 tok FP16
+//        = 368,640 B/page), 256 pages (~94.4 MB) across forked processes
+//      - Measures exact SHM throughput (GB/s), verifies 0-bit corruption
+//      - Proves CRC32C 1-bit tamper rejection (-74) with 0 KV block leak
+//      - Proves cross-tenant tenant_id mismatch rejection (-13, Wall-1 law)
+//   2. P/D Disaggregated KV-Page Streaming over Loopback TCP (`127.0.0.1:0`):
+//      - 256 pages (~94.4 MB) across forked Prefill -> Decode TCP nodes
+//      - Measures exact TCP throughput (GB/s), verifies 0-bit corruption
+//      - Proves CRC32C 1-bit wire tamper rejection (-74) with 0 KV block leak
+//      - Proves cross-tenant tenant_id mismatch rejection (-13)
+//      - Also verifies Q8_0 (`kv_dtype = 2`) KV-page frame transfer
+//   3. 256-VNode Consistent-Hash Prefix-Affinity Fleet Ring:
+//      - 100% prefix affinity for identical `(tenant, prefix_128B)`
+//      - Distinct routing & distribution across 32 tenants with identical prompt
+//      - 1.5x bounded-load overflow spillover when primary is overloaded
+//      - Automatic backend failover & recovery + P/D dual-ring role isolation
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "src/io_util.vlv"
+include "src/paged_kv_proof.vlv"
+include "src/paged_kv.vlv"
+include "src/pd_disagg.vlv"
+
+const S_HDR:    [u8] = "=== Velvet-LLM Tier 3 P/D Disaggregation & Fleet Router Test ===\n"
+const S_PASS:   [u8] = "FLEET_ROUTER_ALL_TESTS_PASS\n"
+const S_FAIL:   [u8] = "FLEET_ROUTER_TEST_FAIL code="
+
+// Shared 128+ byte system prompt prefix for affinity tests
+const SHARED_PFX: [u8] = "You are a concise, accurate systems engineering assistant specializing in Linux kernels, Velvet verification, and distributed LLM serving. Always answer directly."
+
+state t_prompt_buf: [u8; 256].align(64)
+state t_meta:       [u64; 16].align(64)
+state t_be_hits:    [u64; 8].align(64)
+state t_tamper_hdr: [u64; 8].align(64)
+
+fn fail(code: i64) cap(io) -> i64 =
+    _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len)
+    _ = io_put_i64(code)
+    _ = io_nl()
+    _ = io_flush()
+    code
+
+fn put_u64_2(x100: u64) cap(io) -> u64 =
+    _ = io_put_u64(x100 / 100)
+    _ = io_putc(46)
+    let r: u64 = x100 % 100
+    if r < 10 { _ = io_putc(48) }
+    _ = io_put_u64(r)
+    0
+
+fn test_getsockname_port(fd: i64) cap(io) -> i64 =
+    buf sa: [u64; 2]
+    buf slen: [u32; 2]
+    let sap: u64 = ptr_of(sa)
+    let lp: u64 = ptr_of(slen)
+    _ = ptr_write_u64(sap, 0)
+    _ = ptr_write_u64(sap + 8, 0)
+    _ = ptr_write_u32(lp, 16)
+    let r: i64 = sys_syscall(51, fd, sap, lp)
+    if r < 0 { return r }
+    let p_be: u64 = u64(ptr_read_u16(sap + 2))
+    i64(((p_be & 255) << 8) | (p_be >> 8))
+
+// Deterministic pattern for page `page_idx` (64-bit word at a time)
+fn fill_kv_page_pattern(dst: u64, page_stride: u64, seed: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i + 8 > page_stride { break }
+        let w: u64.wrap = (seed + 1) * 0x9e3779b97f4a7c15 ^ (i * 0x517cc1b727220a95)
+        _ = ptr_write_u64(dst + i, u64(w))
+        i = i + 8
+    }
+    page_stride
+
+// Bit-exact verification of received page against deterministic pattern.
+fn verify_kv_page_pattern(src: u64, page_stride: u64, seed: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i + 8 > page_stride { break }
+        let w: u64.wrap = (seed + 1) * 0x9e3779b97f4a7c15 ^ (i * 0x517cc1b727220a95)
+        if ptr_read_u64(src + i) != u64(w) { return 0 }
+        i = i + 8
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// Test 1: MAP_SHARED Lock-Free Ring P/D KV-Page Transfer (Throughput + Safety)
+// ---------------------------------------------------------------------------
+fn test_pd_shm() cap(io) -> i64 =
+    // SmolLM2-135M geometry: 30 layers, 3 KV heads, 64 head_dim, 16 tokens/page, FP16
+    let n_layers: u64 = 30
+    let n_kv_heads: u64 = 3
+    let head_dim: u64 = 64
+    let page_tokens: u64 = 16
+    let page_stride: u64 = pd_calc_page_stride(30, 3, 64, 16, 1) // 368,640 B
+    if page_stride != 368640 { return -101 }
+
+    let n_pages: u64 = 64
+    let n_bursts: u64 = 4
+    let pool_bytes: u64 = 128 * page_stride // ~47.2 MB
+
+    // 64 MB MAP_SHARED lock-free ring (holds 2+ full 64-page bursts for pipelined P/D!)
+    if pd_shm_ring_create(67108864) < 0 {
+        return -103
+    }
+
+    // Pre-warm MAP_SHARED ring pages (shared between Prefill & Decode — no CoW!)
+    let wi: u64 = 0
+    loop {
+        if wi >= 67108864 { break }
+        _ = ptr_write_u64(pd_shm_m[0] + 4096 + wi, 0)
+        wi = wi + 4096
+    }
+
+    // 1A. Cross-process (fork) SHM throughput + 0-bit corruption + cross-tenant test
+    let pid: i64 = sys_fork()
+    if pid < 0 {
+        _ = pd_shm_ring_destroy()
+        return -104
+    }
+
+    // Allocate & pre-warm private KV pool AFTER fork (no CoW page faults!)
+    let pool_a: i64 = sys_mmap_anon_rw(pool_bytes)
+    if pool_a < 0 {
+        if pid == 0 { _ = sys_exit(10) }
+        _ = pd_shm_ring_destroy()
+        return -102
+    }
+    let kv_base: u64 = u64(pool_a)
+    wi = 0
+    loop {
+        if wi >= pool_bytes { break }
+        _ = ptr_write_u64(kv_base + wi, 0)
+        wi = wi + 4096
+    }
+
+    if pid == 0 {
+        // Child = Prefill Node
+        _ = kv_init(128)
+        let sid_i: i64 = kv_seq_alloc(101)
+        if sid_i < 0 { _ = sys_exit(11) }
+        let sid: u64 = u64(sid_i)
+        if kv_seq_ensure_blocks(sid, n_pages * page_tokens) == 0 { _ = sys_exit(12) }
+        // Populate 64 physical KV pages with deterministic pattern
+        let p: u64 = 0
+        loop {
+            if p >= n_pages { break }
+            let phys: u64 = kv_seq_get_block(sid, p)
+            _ = fill_kv_page_pattern(kv_base + phys * page_stride, page_stride, 1000 + p)
+            p = p + 1
+        }
+        // 1-page warmup/sync frame so pattern generation is outside timed transfer window
+        let sw_i: i64 = kv_seq_alloc(101)
+        let sw: u64 = u64(sw_i)
+        _ = kv_seq_ensure_blocks(sw, page_tokens)
+        _ = fill_kv_page_pattern(kv_base + kv_seq_get_block(sw, 0) * page_stride, page_stride, 555)
+        if pd_shm_send_kv(sw, kv_base, page_stride, 499, 0xCAFE0000, n_layers, n_kv_heads, head_dim, page_tokens, PD_DTYPE_FP16) != 1 {
+            _ = sys_exit(15)
+        }
+        _ = kv_seq_free(sw)
+
+        // Send 4 bursts (256 pages = ~90 MiB) for Tenant 101
+        let k: u64 = 0
+        loop {
+            if k >= n_bursts { break }
+            let sent: i64 = pd_shm_send_kv(sid, kv_base, page_stride, 500 + k, 0xCAFEBABE0001 + k, n_layers, n_kv_heads, head_dim, page_tokens, PD_DTYPE_FP16)
+            if sent != i64(n_pages) { _ = sys_exit(13) }
+            k = k + 1
+        }
+        _ = kv_seq_free(sid)
+
+        // Send 1 small 4-page frame for Tenant 101 that Decode will intentionally try to read as Tenant 202!
+        let sx_i: i64 = kv_seq_alloc(101)
+        let sx: u64 = u64(sx_i)
+        _ = kv_seq_ensure_blocks(sx, 4 * page_tokens)
+        let sent_x: i64 = pd_shm_send_kv(sx, kv_base, page_stride, 999, 0xDEAD0101, n_layers, n_kv_heads, head_dim, page_tokens, PD_DTYPE_FP16)
+        _ = kv_seq_free(sx)
+        if sent_x != 4 { _ = sys_exit(14) }
+        _ = sys_exit(0)
+        return 0
+    }
+
+    // Parent = Decode Node
+    _ = kv_init(128)
+    // Consume 1-page warmup/sync frame before starting bandwidth timer
+    buf warm_seq: [u64; 1]
+    if pd_shm_recv_kv(101, kv_base, page_stride, ptr_of(warm_seq), ptr_of(t_meta)) != 1 { return -114 }
+    _ = kv_seq_free(warm_seq[0])
+
+    let total_bytes: u64 = 0
+    let xfer_ns: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= n_bursts { break }
+        buf out_seq: [u64; 1]
+        let tb0: u64 = now_ns()
+        let recvd: i64 = pd_shm_recv_kv(101, kv_base, page_stride, ptr_of(out_seq), ptr_of(t_meta))
+        let tb1: u64 = now_ns()
+        if recvd != i64(n_pages) { return -105 }
+        xfer_ns = xfer_ns + (if tb1 > tb0 { tb1 - tb0 } else { 1 })
+        let dseq: u64 = out_seq[0]
+        // Verify 0-bit corruption on every single page of every burst
+        let p: u64 = 0
+        loop {
+            if p >= n_pages { break }
+            let phys: u64 = kv_seq_get_block(dseq, p)
+            if verify_kv_page_pattern(kv_base + phys * page_stride, page_stride, 1000 + p) != 1 {
+                _ = kv_seq_free(dseq)
+                return -106
+            }
+            p = p + 1
+        }
+        if t_meta[0] != 101 or t_meta[1] != 500 + k or t_meta[7] != n_pages {
+            _ = kv_seq_free(dseq)
+            return -107
+        }
+        _ = kv_seq_free(dseq)
+        total_bytes = total_bytes + PD_HDR_BYTES + n_pages * page_stride
+        k = k + 1
+    }
+    let dt_ns: u64 = if xfer_ns > 0 { xfer_ns } else { 1 }
+    // Throughput in GB/s * 100 (using 1e9 bytes = 1 GB: bytes * 100 / dt_ns)
+    let gbps_x100: u64 = (total_bytes * 100) / dt_ns
+
+    // 1B. Cross-tenant mismatch test: frame belongs to Tenant 101, Decode expects Tenant 202!
+    buf out_x: [u64; 1]
+    let xrc: i64 = pd_shm_recv_kv(202, kv_base, page_stride, ptr_of(out_x), ptr_of(t_meta))
+    if xrc != PD_ERR_TENANT { return -108 }
+    if kv_cfg[1] != 0 or kv_conservation_ok() != 1 { return -109 }
+
+    // Reap Prefill child
+    buf wst: [u32; 2]
+    _ = sys_wait4(pid, ptr_of(wst), 0, 0)
+    if ((u64(wst[0]) >> 8) & 255) != 0 { return -110 }
+
+    // 1C. CRC32C 1-bit tamper rejection over SHM ring!
+    let ts_i: i64 = kv_seq_alloc(101)
+    let ts: u64 = u64(ts_i)
+    _ = kv_seq_ensure_blocks(ts, 4 * page_tokens)
+    let tp: u64 = 0
+    loop {
+        if tp >= 4 { break }
+        let phys: u64 = kv_seq_get_block(ts, tp)
+        _ = fill_kv_page_pattern(kv_base + phys * page_stride, page_stride, 777 + tp)
+        tp = tp + 1
+    }
+    let rpos_before: u64 = ptr_read_u64(pd_shm_m[0])
+    if pd_shm_send_kv(ts, kv_base, page_stride, 777, 0x12345678, n_layers, n_kv_heads, head_dim, page_tokens, PD_DTYPE_FP16) != 4 {
+        return -111
+    }
+    _ = kv_seq_free(ts)
+    // Flip 1 single bit inside page 2 payload inside the SHM ring!
+    _ = pd_shm_tamper_byte(rpos_before + PD_HDR_BYTES + page_stride + 12345)
+    let crc_rc: i64 = pd_shm_recv_kv(101, kv_base, page_stride, ptr_of(out_x), ptr_of(t_meta))
+    if crc_rc != PD_ERR_CRC { return -112 }
+    if kv_cfg[1] != 0 or kv_conservation_ok() != 1 { return -113 }
+
+    _ = pd_shm_ring_destroy()
+    _ = sys_munmap(kv_base, pool_bytes)
+
+    _ = io_put_cstr("  [1/3] P/D SHM MAP_SHARED ring: ")
+    _ = io_put_u64(n_bursts * n_pages)
+    _ = io_put_cstr(" pages (")
+    _ = io_put_u64(total_bytes / 1048576)
+    _ = io_put_cstr(" MiB) throughput=")
+    _ = put_u64_2(gbps_x100)
+    _ = io_put_cstr(" GB/s 0bit_err=OK crc_tamper_rc=")
+    _ = io_put_i64(crc_rc)
+    _ = io_put_cstr(" xtenant_rc=")
+    _ = io_put_i64(xrc)
+    _ = io_nl()
+    0
+
+// ---------------------------------------------------------------------------
+// Test 2: Loopback TCP P/D KV-Page Transfer (Throughput + Safety + Q8_0)
+// ---------------------------------------------------------------------------
+fn test_pd_tcp() cap(io) -> i64 =
+    let n_layers: u64 = 30
+    let n_kv_heads: u64 = 3
+    let head_dim: u64 = 64
+    let page_tokens: u64 = 16
+    let page_stride: u64 = pd_calc_page_stride(30, 3, 64, 16, 1) // 368,640 B
+    let q8_stride: u64   = pd_calc_page_stride(30, 3, 64, 16, 2) // 195,840 B (Q8_0)
+    if q8_stride != 195840 { return -201 }
+
+    let n_pages: u64 = 64
+    let n_bursts: u64 = 4
+    let pool_bytes: u64 = 128 * page_stride
+
+    // Bind ephemeral 127.0.0.1:0 listener on Decode side
+    let lfd: i64 = sys_socket(2, 1, 0)
+    if lfd < 0 { return -203 }
+    _ = sys_setsockopt_reuseaddr(lfd)
+    _ = sys_setsockopt_nodelay(lfd)
+    if sys_bind_ipv4(lfd, 0x7F000001, 0) < 0 { _ = sys_close(lfd); return -204 }
+    if sys_listen(lfd, 16) < 0 { _ = sys_close(lfd); return -205 }
+    let port_i: i64 = test_getsockname_port(lfd)
+    if port_i <= 0 { _ = sys_close(lfd); return -206 }
+    let port: u64 = u64(port_i)
+
+    let pid: i64 = sys_fork()
+    if pid < 0 { _ = sys_close(lfd); return -207 }
+
+    // Allocate & pre-warm private KV pool AFTER fork (zero CoW page faults!)
+    let pool_a: i64 = sys_mmap_anon_rw(pool_bytes)
+    if pool_a < 0 {
+        if pid == 0 { _ = sys_exit(20) }
+        _ = sys_close(lfd)
+        return -202
+    }
+    let kv_base: u64 = u64(pool_a)
+    let wi_t: u64 = 0
+    loop {
+        if wi_t >= pool_bytes { break }
+        _ = ptr_write_u64(kv_base + wi_t, 0)
+        wi_t = wi_t + 4096
+    }
+
+    if pid == 0 {
+        // Child = Prefill TCP Sender
+        _ = sys_close(lfd)
+        _ = kv_init(128)
+        let fd: i64 = sys_socket(2, 1, 0)
+        if fd < 0 { _ = sys_exit(21) }
+        _ = sys_setsockopt_nodelay(fd)
+        if sys_connect_ipv4(fd, 0x7F000001, port) < 0 { _ = sys_exit(22) }
+
+        let sid_i: i64 = kv_seq_alloc(303)
+        let sid: u64 = u64(sid_i)
+        _ = kv_seq_ensure_blocks(sid, n_pages * page_tokens)
+        let p: u64 = 0
+        loop {
+            if p >= n_pages { break }
+            let phys: u64 = kv_seq_get_block(sid, p)
+            _ = fill_kv_page_pattern(kv_base + phys * page_stride, page_stride, 2000 + p)
+            p = p + 1
+        }
+        // 1) Stream 4 bursts (256 pages = ~94.4 MB) FP16 KV pages
+        let k: u64 = 0
+        loop {
+            if k >= n_bursts { break }
+            if pd_send_kv_pages_tcp(fd, sid, kv_base, page_stride, 800 + k, 0xABCDEF00 + k, n_layers, n_kv_heads, head_dim, page_tokens, PD_DTYPE_FP16) != i64(n_pages) {
+                _ = sys_exit(23)
+            }
+            k = k + 1
+        }
+        _ = kv_seq_free(sid)
+
+        // 2) Send 2-page Q8_0 frame (`kv_dtype = 2`) for Tenant 303
+        let sq_i: i64 = kv_seq_alloc(303)
+        let sq: u64 = u64(sq_i)
+        _ = kv_seq_ensure_blocks(sq, 2 * page_tokens)
+        _ = fill_kv_page_pattern(kv_base + kv_seq_get_block(sq, 0) * q8_stride, q8_stride, 9001)
+        _ = fill_kv_page_pattern(kv_base + kv_seq_get_block(sq, 1) * q8_stride, q8_stride, 9002)
+        if pd_send_kv_pages_tcp(fd, sq, kv_base, q8_stride, 901, 0x8888, n_layers, n_kv_heads, head_dim, page_tokens, PD_DTYPE_Q8_0) != 2 {
+            _ = sys_exit(24)
+        }
+        _ = kv_seq_free(sq)
+
+        // 3) Send 2-page frame for Tenant 303 that Decode will reject as Tenant 404!
+        let sx_i: i64 = kv_seq_alloc(303)
+        let sx: u64 = u64(sx_i)
+        _ = kv_seq_ensure_blocks(sx, 2 * page_tokens)
+        if pd_send_kv_pages_tcp(fd, sx, kv_base, page_stride, 902, 0x9999, n_layers, n_kv_heads, head_dim, page_tokens, PD_DTYPE_FP16) != 2 {
+            _ = sys_exit(25)
+        }
+        _ = kv_seq_free(sx)
+
+        // 4) Send 1-page frame with 1 tampered byte on the wire (invalid CRC32C)!
+        let hp: u64 = ptr_of(t_tamper_hdr)
+        _ = fill_kv_page_pattern(kv_base, page_stride, 4242)
+        _ = pd_encode_hdr(hp, 303, 903, 0x7777, n_layers, n_kv_heads, head_dim, page_tokens, 1, PD_DTYPE_FP16, page_stride, 0)
+        let crc: u64 = pd_crc32c_hdr(hp)
+        crc = pd_crc32c_update(crc, kv_base, page_stride)
+        _ = ptr_write_u32(hp + 52, pd_crc32c_finish(crc))
+        // Corrupt 1 byte AFTER computing CRC32C!
+        let orig_b: u8 = u8(ptr_read_u8(kv_base + 50000))
+        _ = ptr_write_u8(kv_base + 50000, u64(orig_b ^ 1))
+        _ = pd_tcp_write_all(fd, hp, PD_HDR_BYTES)
+        _ = pd_tcp_write_all(fd, kv_base, page_stride)
+
+        _ = sys_close(fd)
+        _ = sys_exit(0)
+        return 0
+    }
+
+    // Parent = Decode TCP Receiver
+    let cfd: i64 = sys_accept(lfd)
+    if cfd < 0 { _ = sys_close(lfd); return -208 }
+    _ = sys_setsockopt_nodelay(cfd)
+    _ = kv_init(128)
+    let wi: u64 = 0
+    loop {
+        if wi >= pool_bytes { break }
+        _ = ptr_write_u64(kv_base + wi, 0)
+        wi = wi + 4096
+    }
+
+    let total_bytes: u64 = 0
+    let xfer_ns: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= n_bursts { break }
+        buf out_seq: [u64; 1]
+        let tb0: u64 = now_ns()
+        let recvd: i64 = pd_recv_kv_pages_tcp(cfd, 303, kv_base, page_stride, ptr_of(out_seq), ptr_of(t_meta))
+        let tb1: u64 = now_ns()
+        if recvd != i64(n_pages) { return -209 }
+        xfer_ns = xfer_ns + (if tb1 > tb0 { tb1 - tb0 } else { 1 })
+        let dseq: u64 = out_seq[0]
+        let p: u64 = 0
+        loop {
+            if p >= n_pages { break }
+            let phys: u64 = kv_seq_get_block(dseq, p)
+            if verify_kv_page_pattern(kv_base + phys * page_stride, page_stride, 2000 + p) != 1 {
+                _ = kv_seq_free(dseq)
+                return -210
+            }
+            p = p + 1
+        }
+        _ = kv_seq_free(dseq)
+        total_bytes = total_bytes + PD_HDR_BYTES + n_pages * page_stride
+        k = k + 1
+    }
+    let dt_ns: u64 = if xfer_ns > 0 { xfer_ns } else { 1 }
+    let gbps_x100: u64 = (total_bytes * 100) / dt_ns
+
+    // Receive Q8_0 frame & verify 0-bit corruption
+    buf qseq: [u64; 1]
+    if pd_recv_kv_pages_tcp(cfd, 303, kv_base, q8_stride, ptr_of(qseq), ptr_of(t_meta)) != 2 { return -211 }
+    if t_meta[8] != PD_DTYPE_Q8_0 { return -212 }
+    if verify_kv_page_pattern(kv_base + kv_seq_get_block(qseq[0], 0) * q8_stride, q8_stride, 9001) != 1 { return -213 }
+    if verify_kv_page_pattern(kv_base + kv_seq_get_block(qseq[0], 1) * q8_stride, q8_stride, 9002) != 1 { return -214 }
+    _ = kv_seq_free(qseq[0])
+
+    // Cross-tenant rejection over TCP (Tenant 303 frame, Decode expects Tenant 404)
+    let xrc: i64 = pd_recv_kv_pages_tcp(cfd, 404, kv_base, page_stride, ptr_of(qseq), ptr_of(t_meta))
+    if xrc != PD_ERR_TENANT { return -215 }
+    if kv_cfg[1] != 0 or kv_conservation_ok() != 1 { return -216 }
+
+    // Wire CRC32C tamper rejection over TCP (1 bit flipped in payload)
+    let crc_rc: i64 = pd_recv_kv_pages_tcp(cfd, 303, kv_base, page_stride, ptr_of(qseq), ptr_of(t_meta))
+    if crc_rc != PD_ERR_CRC { return -217 }
+    if kv_cfg[1] != 0 or kv_conservation_ok() != 1 { return -218 }
+
+    _ = sys_close(cfd)
+    _ = sys_close(lfd)
+    buf wst: [u32; 2]
+    _ = sys_wait4(pid, ptr_of(wst), 0, 0)
+    if ((u64(wst[0]) >> 8) & 255) != 0 { return -219 }
+    _ = sys_munmap(kv_base, pool_bytes)
+
+    _ = io_put_cstr("  [2/3] P/D Loopback TCP stream: ")
+    _ = io_put_u64(n_bursts * n_pages)
+    _ = io_put_cstr(" pages (")
+    _ = io_put_u64(total_bytes / 1048576)
+    _ = io_put_cstr(" MiB) throughput=")
+    _ = put_u64_2(gbps_x100)
+    _ = io_put_cstr(" GB/s Q8_0=OK 0bit_err=OK crc_tamper_rc=")
+    _ = io_put_i64(crc_rc)
+    _ = io_put_cstr(" xtenant_rc=")
+    _ = io_put_i64(xrc)
+    _ = io_nl()
+    0
+
+// ---------------------------------------------------------------------------
+// Test 3: 256-VNode Consistent-Hash Prefix-Affinity, Bounded-Load & Failover
+// ---------------------------------------------------------------------------
+fn test_consistent_hash_ring() cap(io) -> i64 =
+    _ = fleet_ring_init()
+    if fleet_ring_add_backend(0x7F000001, 19001, 0) != 0 { return -301 }
+    if fleet_ring_add_backend(0x7F000001, 19002, 0) != 1 { return -302 }
+    if fleet_ring_add_backend(0x7F000001, 19003, 0) != 2 { return -303 }
+    if fleet_ring_add_backend(0x7F000001, 19004, 0) != 3 { return -304 }
+    let nv: u64 = fleet_ring_build()
+    if nv != 1024 { return -305 }
+
+    // Verify ring vnodes are strictly monotonically non-decreasing
+    let v: u64 = 1
+    loop {
+        if v >= nv { break }
+        if fleet_vnode_key[v] < fleet_vnode_key[v - 1] { return -306 }
+        v = v + 1
+    }
+
+    // 3A. 100% prefix affinity for identical (tenant=42, shared_128B_prefix + varying suffix)
+    let plen: u64 = SHARED_PFX.len
+    let ci: u64 = 0
+    loop {
+        if ci >= plen { break }
+        t_prompt_buf[ci] = u8(ptr_read_u8(ptr_of(SHARED_PFX) + ci))
+        ci = ci + 1
+    }
+    let primary: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 0)
+    if primary < 0 or primary >= 4 { return -307 }
+
+    let r: u64 = 0
+    let aff_ok: u64 = 0
+    loop {
+        if r >= 100 { break }
+        // Mutate bytes AFTER the first 128B prefix (different user question suffix!)
+        t_prompt_buf[140] = u8(65 + (r % 26))
+        t_prompt_buf[141] = u8(48 + (r % 10))
+        let chosen: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 0)
+        if chosen != primary { return -308 }
+        aff_ok = aff_ok + 1
+        r = r + 1
+    }
+    if fleet_metrics[1] != 100 or fleet_metrics[6] != 100 { return -309 }
+
+    // 3B. Multi-tenant distinct routing: same exact prompt across 32 tenants hits all 4 replicas!
+    for i in 0..8 { t_be_hits[i] = 0 }
+    let t: u64 = 100
+    loop {
+        if t >= 132 { break }
+        let be: i64 = fleet_ring_select(t, ptr_of(t_prompt_buf), plen, 0)
+        if be < 0 or be >= 4 { return -310 }
+        t_be_hits[u64(be)] = t_be_hits[u64(be)] + 1
+        t = t + 1
+    }
+    if t_be_hits[0] == 0 or t_be_hits[1] == 0 or t_be_hits[2] == 0 or t_be_hits[3] == 0 {
+        return -311
+    }
+
+    // 3C. Bounded-load overflow (1.5x avg): overload primary (inflight=6 vs 0,0,0 -> avg=1.5, 1.5x=2.25)
+    fleet_be_inflight[u64(primary)] = 6
+    let spilled: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 0)
+    if spilled < 0 or spilled == primary { return -312 }
+    if fleet_metrics[3] == 0 { return -313 }
+    fleet_be_inflight[u64(primary)] = 0
+
+    // 3D. Automatic failover when primary replica dies, and recovery when healthy again
+    _ = fleet_mark_backend_health(u64(primary), 0)
+    let fo_be: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 0)
+    if fo_be < 0 or fo_be == primary { return -314 }
+    if fleet_metrics[2] == 0 { return -315 }
+    _ = fleet_mark_backend_health(u64(primary), 1)
+    let rec_be: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 0)
+    if rec_be != primary { return -316 }
+
+    // 3E. P/D Dual-Ring isolation: prefill (role=1) vs decode (role=2)
+    let pf0: i64 = fleet_ring_add_backend(0x7F000001, 20001, 1)
+    let pf1: i64 = fleet_ring_add_backend(0x7F000001, 20002, 1)
+    let dc0: i64 = fleet_ring_add_backend(0x7F000001, 20003, 2)
+    let dc1: i64 = fleet_ring_add_backend(0x7F000001, 20004, 2)
+    _ = fleet_ring_build()
+    let p_sel: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 1)
+    let d_sel: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 2)
+    if (p_sel != pf0 and p_sel != pf1) or (d_sel != dc0 and d_sel != dc1) { return -317 }
+
+    _ = io_put_cstr("  [3/3] Consistent-hash ring (256 vnodes/be): affinity=")
+    _ = io_put_u64(aff_ok)
+    _ = io_put_cstr("/100 (100%) tenants_dist=[")
+    _ = io_put_u64(t_be_hits[0]); _ = io_putc(44)
+    _ = io_put_u64(t_be_hits[1]); _ = io_putc(44)
+    _ = io_put_u64(t_be_hits[2]); _ = io_putc(44)
+    _ = io_put_u64(t_be_hits[3])
+    _ = io_put_cstr("] spill=OK failover=OK pd_roles=OK route_ns=")
+    _ = io_put_u64(fleet_metrics[4])
+    _ = io_nl()
+    0
+
+fn main() cap(io) -> i64 =
+    _ = io_put_bytes(ptr_of(S_HDR), S_HDR.len)
+    _ = io_flush()
+
+    let r1: i64 = test_pd_shm()
+    if r1 != 0 { return fail(r1) }
+    _ = io_flush()
+
+    let r2: i64 = test_pd_tcp()
+    if r2 != 0 { return fail(r2) }
+    _ = io_flush()
+
+    let r3: i64 = test_consistent_hash_ring()
+    if r3 != 0 { return fail(r3) }
+
+    _ = io_put_bytes(ptr_of(S_PASS), S_PASS.len)
+    _ = io_flush()
+    0

@@ -1,0 +1,52 @@
+// ===========================================================================
+// Velvet-LLM Wall-1 + Wall-2 + Wall-3 (`--cert`) Driver for PagedKV Proof Core
+// (`tests/cert_paged_kv.vlv`) — 100% Pure, ZERO `--allow-cap`!
+// ===========================================================================
+// Build & Certify:
+//   velvetc --check tests/cert_paged_kv.vlv
+//   velvetc --cert --allow-syscalls 231 tests/cert_paged_kv.vlv -o /tmp/cert_paged_kv
+// ===========================================================================
+
+include "../src/paged_kv_proof.vlv"
+
+fn check_bounds_and_handles() with Summary -> u64
+    ensures result == 1
+=
+    let ok1: u64 = kv_block_id_valid(42, 4096)
+    let bad1: u64 = kv_block_id_valid(4096, 4096)
+    let h_ok: PhysBlock = kv_mint_phys_block(7, 4096)
+    let h_bad: PhysBlock = kv_mint_phys_block(9999, 4096)
+    let off: u64 = kv_block_byte_offset(3, 5)
+    if ok1 == 1 and bad1 == 0
+       and kv_is_valid_handle(h_ok, 4096) == 1
+       and kv_is_valid_handle(h_bad, 4096) == 0
+       and off == 54272 { 1 } else { 0 }
+
+fn check_refcnt_and_pool() with Summary -> u64
+    ensures result == 1
+=
+    let rc1: u64 = kv_refcnt_inc(1)
+    let rc0: u64 = kv_refcnt_dec(1)
+    let rd_ok: u64 = kv_can_read_block(7, rc1, 4096)
+    let rd_no: u64 = kv_can_read_block(7, rc0, 4096)
+    let tot_a: u64 = kv_alloc_total_after(10, 4086, 4096)
+    let tot_f: u64 = kv_free_total_after(11, 4085, 4096, 1)
+    if rc1 == 2 and rc0 == 0 and rd_ok == 1 and rd_no == 0
+       and tot_a == 4096 and tot_f == 4096 { 1 } else { 0 }
+
+fn check_tenant_isolation() with Summary -> u64
+    ensures result == 1
+=
+    let m_hit: u64 = kv_prefix_match_ok(101, 101, 0x12345678, 0x12345678, 1)
+    let m_iso: u64 = kv_prefix_match_ok(101, 202, 0x12345678, 0x12345678, 1)
+    let m_zero: u64 = kv_prefix_match_ok(0, 0, 0x12345678, 0x12345678, 1)
+    let t: u64.secret = ct_tenant_tag(0xABCDEF, 0x12345678)
+    let d: u64.secret = ct_secret_diff(t, t)
+    let _s: u64.secret = ct_secret_select(0, t, d)
+    if m_hit == 1 and m_iso == 0 and m_zero == 0 { 1 } else { 0 }
+
+fn main() -> i64 =
+    let a: u64 = check_bounds_and_handles()
+    let b: u64 = check_refcnt_and_pool()
+    let c: u64 = check_tenant_isolation()
+    if a == 1 and b == 1 and c == 1 { 0 } else { 1 }

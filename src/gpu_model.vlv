@@ -1,0 +1,952 @@
+// ===========================================================================
+// Velvet-LLM 100% Resident End-to-End Vulkan 1.3 GPU Transformer Engine
+// (`src/gpu_model.vlv`) — Zero C, Zero GLSL, Zero Per-Layer CPU Round-Trips!
+// ---------------------------------------------------------------------------
+// Expects caller to include:
+//   `std/linux.vlv`, `std/arena.vlv`, `std/simd.vlv`,
+//   `src/io_util.vlv`, `src/gguf.vlv`, `src/tokenizer.vlv`,
+//   `src/kernels_cpu.vlv`, `platform/hw_gpu.vlv`,
+//   `velvetc/vlv_spirv_backend.vlv`, `gpu/vk_compute.vlv`,
+//   `gpu/spirv_llm_kernels.vlv`.
+//
+// Architecture:
+//   - Uploads ALL GGUF model weights ONCE into resident Vulkan SSBO(s)
+//     (sharded `<= 2 GiB` via `vkc_shard_ok`; SmolLM2-135M = 136.4 MB in
+//     1 zero-copy UMA SSBO on Intel UHD 770!).
+//   - Allocates resident GPU activation SSBOs (`x, xb, xb2, q, k, v, gate,
+//     up, logits`), GPU Paged KV cache SSBOs (`k_cache, v_cache, blktbl`),
+//     and GPU precomputed double-precision RoPE cos/sin table SSBO (`rope`).
+//   - Pre-binds 16 static Vulkan DescriptorSets ONCE at load time.
+//   - Records ALL 30 transformer layers + final RMSNorm + LM Head into
+//     ONE SINGLE batched Vulkan command buffer per token (zero CPU round-
+//     trips per layer; only reads back final logits after layer 30!).
+//   - Prefill of an entire prompt executes in ONE SINGLE Vulkan submit
+//     (skipping LM Head on prompt tokens `0..P-2`, computing logits ONLY
+//     for the final prompt token `P-1`).
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Offset-Aware Pure-Velvet SPIR-V 1.3 Compute Shaders
+//    (All pass `spv_validate() == 0`!)
+// ---------------------------------------------------------------------------
+
+// A. `gm_emit_embed_q8_0`: Q8_0 (34B/block) token embedding gather on GPU
+//    b0=out(f32), b1=weights(u32), b2=tok_ids(u32)
+//    pc[0]=dim, pc[1]=nb(dim/32), pc[2]=w_byte_off, pc[3]=tok_idx
+fn gm_emit_embed_q8_0() cap(io) -> u32 =
+    // u32_mask = 0b110 = 6 (b0=f32, b1=u32, b2=u32)
+    _ = kc_begin_compute(0x00010300, 64, 1, 1, 3, 6, 0, 0, 0)
+    let gid: u32 = kc_gid_comp(0)
+    let dim: u32 = kc_pc(0)
+    let nb: u32 = kc_pc(1)
+    let w_off: u32 = kc_pc(2)
+    let tidx: u32 = kc_pc(3)
+    let inb: u32 = spv_binop(176, kc[KC_T_BOOL], gid, dim)
+    let l_ok: u32 = spv_id(); let l_end: u32 = spv_id()
+    _ = spv_sel_merge(l_end, 0)
+    _ = spv_br_cond(inb, l_ok, l_end)
+    _ = spv_label_id(l_ok)
+
+    let tok: u32 = kc_sb_ld_u32(2, tidx)
+    let blk: u32 = spv_binop(194, kc[KC_T_U32], gid, kc_pc_idx[5])     // gid >> 5
+    let lane: u32 = spv_binop(137, kc[KC_T_U32], gid, kc[KC_C_U32])    // gid % 32
+    let blk_idx: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], tok, nb), blk)
+    let boff: u32 = spv_binop(128, kc[KC_T_U32], w_off, spv_binop(132, kc[KC_T_U32], blk_idx, kc[KC_C_U34]))
+    let d_sc: u32 = kc_gguf_f16_scale(1, boff)
+
+    let bpos: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(128, kc[KC_T_U32], boff, kc_pc_idx[2]), lane)
+    let widx: u32 = spv_binop(194, kc[KC_T_U32], bpos, kc_pc_idx[2])   // bpos >> 2
+    let byte_in_w: u32 = spv_binop(199, kc[KC_T_U32], bpos, kc_pc_idx[3])
+    let bit_sh: u32 = spv_binop(196, kc[KC_T_U32], byte_in_w, kc_pc_idx[3]) // (bpos & 3) << 3
+    let raw_w: u32 = kc_sb_ld_u32(1, widx)
+    let qi: u32 = spv_sbfx(kc[KC_T_I32], spv_unop(124, kc[KC_T_I32], raw_w), bit_sh, kc_pc_idx[8])
+    let qf: u32 = spv_unop(111, kc[KC_T_F32], qi)
+    let val: u32 = spv_binop(133, kc[KC_T_F32], qf, d_sc)
+    _ = kc_sb_st_f32(0, gid, val)
+
+    _ = spv_br(l_end)
+    _ = spv_label_id(l_end)
+    kc_end_compute()
+
+// B. `gm_emit_rmsnorm_off`: Offset-aware RMSNorm reading weights from shared SSBO
+//    b0=y(f32), b1=x(f32), b2=weights(f32)
+//    pc[0]=dim, pc[1]=eps_f32, pc[2]=x_off, pc[3]=y_off, pc[4]=w_f32_off
+fn gm_emit_rmsnorm_off() cap(io) -> u32 =
+    _ = kc_begin_compute(0x00010300, 64, 1, 1, 3, 0, 1, 0, 16)
+    let v_j: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+    let v_ss: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_rsum: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_rk: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+
+    let row: u32 = kc_wg_comp(0)
+    let lid: u32 = kc_lidx()
+    let dim: u32 = kc_pc(0)
+    let eps: u32 = kc_pc_f32(1)
+    let w_off: u32 = kc_pc(4)
+    let row_off: u32 = spv_binop(132, kc[KC_T_U32], row, dim)
+    let x_base: u32 = spv_binop(128, kc[KC_T_U32], kc_pc(2), row_off)
+    let y_base: u32 = spv_binop(128, kc[KC_T_U32], kc_pc(3), row_off)
+
+    _ = spv_store(v_ss, kc[KC_C_F0])
+    _ = spv_store(v_j, lid)
+    let l1_h: u32 = spv_id(); let l1_b: u32 = spv_id(); let l1_c: u32 = spv_id(); let l1_e: u32 = spv_id()
+    _ = spv_br(l1_h)
+    _ = spv_label_id(l1_h)
+    let j1: u32 = spv_load(kc[KC_T_U32], v_j)
+    let c1: u32 = spv_binop(176, kc[KC_T_BOOL], j1, dim)
+    _ = spv_loop_merge(l1_e, l1_c, 0)
+    _ = spv_br_cond(c1, l1_b, l1_e)
+    _ = spv_label_id(l1_b)
+    let xv: u32 = kc_sb_ld_f32(1, spv_binop(128, kc[KC_T_U32], x_base, j1))
+    let ss_nxt: u32 = spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, xv, xv, spv_load(kc[KC_T_F32], v_ss))
+    _ = spv_store(v_ss, ss_nxt)
+    _ = spv_br(l1_c)
+    _ = spv_label_id(l1_c)
+    _ = spv_store(v_j, spv_binop(128, kc[KC_T_U32], j1, kc[KC_C_U64]))
+    _ = spv_br(l1_h)
+    _ = spv_label_id(l1_e)
+
+    let total_ss: u32 = kc_wg_reduce_sum(spv_load(kc[KC_T_F32], v_ss), kc_pc_idx[0], v_rsum, v_rk)
+    let fdim: u32 = spv_unop(112, kc[KC_T_F32], dim)
+    let mean_ss: u32 = spv_binop(136, kc[KC_T_F32], total_ss, fdim)
+    let var_eps: u32 = spv_binop(129, kc[KC_T_F32], mean_ss, eps)
+    let inv_rms: u32 = spv_ext1(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_INVERSE_SQRT, var_eps)
+
+    _ = spv_store(v_j, lid)
+    let l2_h: u32 = spv_id(); let l2_b: u32 = spv_id(); let l2_c: u32 = spv_id(); let l2_e: u32 = spv_id()
+    _ = spv_br(l2_h)
+    _ = spv_label_id(l2_h)
+    let j2: u32 = spv_load(kc[KC_T_U32], v_j)
+    let c2: u32 = spv_binop(176, kc[KC_T_BOOL], j2, dim)
+    _ = spv_loop_merge(l2_e, l2_c, 0)
+    _ = spv_br_cond(c2, l2_b, l2_e)
+    _ = spv_label_id(l2_b)
+    let xv2: u32 = kc_sb_ld_f32(1, spv_binop(128, kc[KC_T_U32], x_base, j2))
+    let wv: u32 = kc_sb_ld_f32(2, spv_binop(128, kc[KC_T_U32], w_off, j2))
+    let n1: u32 = spv_binop(133, kc[KC_T_F32], xv2, inv_rms)
+    let n2: u32 = spv_binop(133, kc[KC_T_F32], n1, wv)
+    _ = kc_sb_st_f32(0, spv_binop(128, kc[KC_T_U32], y_base, j2), n2)
+    _ = spv_br(l2_c)
+    _ = spv_label_id(l2_c)
+    _ = spv_store(v_j, spv_binop(128, kc[KC_T_U32], j2, kc[KC_C_U64]))
+    _ = spv_br(l2_h)
+    _ = spv_label_id(l2_e)
+    kc_end_compute()
+
+// C. `gm_emit_qgemv_q8_0_off`: Offset-aware GGUF Q8_0 GEMV from shared weight SSBO
+//    b0=y(f32), b1=weights(u32), b2=x(f32)
+//    pc[0]=M, pc[1]=K, pc[2]=nb(K/32), pc[3]=w_byte_off
+fn gm_emit_qgemv_q8_0_off() cap(io) -> u32 =
+    _ = kc_begin_compute(0x00010300, 64, 1, 1, 3, 2, 1, 0, 16)
+    let v_b: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+    let v_acc: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_tmp: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+    let v_rsum: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_rk: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+
+    let row: u32 = kc_wg_comp(0)
+    let lid: u32 = kc_lidx()
+    let g: u32 = spv_binop(199, kc[KC_T_U32], lid, kc_pc_idx[7])
+    let g4: u32 = spv_binop(196, kc[KC_T_U32], g, kc_pc_idx[2])
+    let b0: u32 = spv_binop(194, kc[KC_T_U32], lid, kc_pc_idx[3])
+    let nb: u32 = kc_pc(2)
+    let w_off: u32 = kc_pc(3)
+    let row_blk_base: u32 = spv_binop(132, kc[KC_T_U32], row, nb)
+
+    _ = spv_store(v_acc, kc[KC_C_F0])
+    _ = spv_store(v_b, b0)
+    let lb_h: u32 = spv_id(); let lb_b: u32 = spv_id(); let lb_c: u32 = spv_id(); let lb_e: u32 = spv_id()
+    _ = spv_br(lb_h)
+    _ = spv_label_id(lb_h)
+    let b: u32 = spv_load(kc[KC_T_U32], v_b)
+    let cb: u32 = spv_binop(176, kc[KC_T_BOOL], b, nb)
+    _ = spv_loop_merge(lb_e, lb_c, 0)
+    _ = spv_br_cond(cb, lb_b, lb_e)
+    _ = spv_label_id(lb_b)
+
+    let blk_idx: u32 = spv_binop(128, kc[KC_T_U32], row_blk_base, b)
+    let boff: u32 = spv_binop(128, kc[KC_T_U32], w_off, spv_binop(132, kc[KC_T_U32], blk_idx, kc[KC_C_U34]))
+    let d_sc: u32 = kc_gguf_f16_scale(1, boff)
+    let q_off: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(128, kc[KC_T_U32], boff, kc_pc_idx[2]), g4)
+    let pk_i: u32 = spv_unop(124, kc[KC_T_I32], kc_gguf_u32_2b(1, q_off, v_tmp))
+    let xb: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(196, kc[KC_T_U32], b, kc_pc_idx[5]), g4)
+
+    let q0: u32 = spv_unop(111, kc[KC_T_F32], spv_sbfx(kc[KC_T_I32], pk_i, kc_pc_idx[0], kc_pc_idx[8]))
+    let q1: u32 = spv_unop(111, kc[KC_T_F32], spv_sbfx(kc[KC_T_I32], pk_i, kc_pc_idx[8], kc_pc_idx[8]))
+    let q2: u32 = spv_unop(111, kc[KC_T_F32], spv_sbfx(kc[KC_T_I32], pk_i, kc[KC_C_U16], kc_pc_idx[8]))
+    let q3: u32 = spv_unop(111, kc[KC_T_F32], spv_sbfx(kc[KC_T_I32], pk_i, kc[KC_C_U24], kc_pc_idx[8]))
+
+    let bs1: u32 = spv_binop(133, kc[KC_T_F32], q0, kc_sb_ld_f32(2, xb))
+    let bs2: u32 = spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, q1, kc_sb_ld_f32(2, spv_binop(128, kc[KC_T_U32], xb, kc_pc_idx[1])), bs1)
+    let bs3: u32 = spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, q2, kc_sb_ld_f32(2, spv_binop(128, kc[KC_T_U32], xb, kc_pc_idx[2])), bs2)
+    let bs4: u32 = spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, q3, kc_sb_ld_f32(2, spv_binop(128, kc[KC_T_U32], xb, kc_pc_idx[3])), bs3)
+
+    let a_cur: u32 = spv_load(kc[KC_T_F32], v_acc)
+    _ = spv_store(v_acc, spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, d_sc, bs4, a_cur))
+    _ = spv_br(lb_c)
+    _ = spv_label_id(lb_c)
+    _ = spv_store(v_b, spv_binop(128, kc[KC_T_U32], b, kc_pc_idx[8]))
+    _ = spv_br(lb_h)
+    _ = spv_label_id(lb_e)
+
+    let total: u32 = kc_wg_reduce_sum(spv_load(kc[KC_T_F32], v_acc), kc_pc_idx[0], v_rsum, v_rk)
+    let is_t0: u32 = spv_binop(170, kc[KC_T_BOOL], lid, kc_pc_idx[0])
+    let lw: u32 = spv_id(); let le: u32 = spv_id()
+    _ = spv_sel_merge(le, 0)
+    _ = spv_br_cond(is_t0, lw, le)
+    _ = spv_label_id(lw)
+    _ = kc_sb_st_f32(0, row, total)
+    _ = spv_br(le)
+    _ = spv_label_id(le)
+    kc_end_compute()
+
+// D. `gm_emit_rope_tbl`: In-place RoPE using resident precomputed GPU cos/sin table SSBO
+//    b0=x(f32), b1=rope_tbl(f32: [0..sin_base)=cos, [sin_base..)=sin)
+//    pc[0]=n_heads, pc[1]=head_dim, pc[2]=pos, pc[3]=sin_base_elems, pc[4]=mode(0=NeoX,1=interleaved)
+fn gm_emit_rope_tbl() cap(io) -> u32 =
+    _ = kc_begin_compute(0x00010300, 64, 1, 1, 2, 0, 0, 0, 0)
+    let gid: u32 = kc_gid_comp(0)
+    let n_heads: u32 = kc_pc(0)
+    let hd: u32 = kc_pc(1)
+    let pos: u32 = kc_pc(2)
+    let sin_base: u32 = kc_pc(3)
+    let mode: u32 = kc_pc(4)
+    let half: u32 = spv_binop(194, kc[KC_T_U32], hd, kc_pc_idx[1])
+    let total: u32 = spv_binop(132, kc[KC_T_U32], n_heads, half)
+    let inb: u32 = spv_binop(176, kc[KC_T_BOOL], gid, total)
+    let l_ok: u32 = spv_id(); let l_end: u32 = spv_id()
+    _ = spv_sel_merge(l_end, 0)
+    _ = spv_br_cond(inb, l_ok, l_end)
+    _ = spv_label_id(l_ok)
+
+    let h: u32 = spv_binop(134, kc[KC_T_U32], gid, half)
+    let d: u32 = spv_binop(137, kc[KC_T_U32], gid, half)
+    let tbl_idx: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], pos, half), d)
+    let cs: u32 = kc_sb_ld_f32(1, tbl_idx)
+    let sn: u32 = kc_sb_ld_f32(1, spv_binop(128, kc[KC_T_U32], sin_base, tbl_idx))
+
+    let hbase: u32 = spv_binop(132, kc[KC_T_U32], h, hd)
+    let d2: u32 = spv_binop(196, kc[KC_T_U32], d, kc_pc_idx[1])
+    let is_il: u32 = spv_binop(171, kc[KC_T_BOOL], mode, kc_pc_idx[0])
+    let i0_nx: u32 = spv_binop(128, kc[KC_T_U32], hbase, d)
+    let i1_nx: u32 = spv_binop(128, kc[KC_T_U32], i0_nx, half)
+    let i0_il: u32 = spv_binop(128, kc[KC_T_U32], hbase, d2)
+    let i1_il: u32 = spv_binop(128, kc[KC_T_U32], i0_il, kc_pc_idx[1])
+    let i0: u32 = spv_select(kc[KC_T_U32], is_il, i0_il, i0_nx)
+    let i1: u32 = spv_select(kc[KC_T_U32], is_il, i1_il, i1_nx)
+
+    let x0: u32 = kc_sb_ld_f32(0, i0)
+    let x1: u32 = kc_sb_ld_f32(0, i1)
+    let r0: u32 = spv_binop(131, kc[KC_T_F32], spv_binop(133, kc[KC_T_F32], x0, cs), spv_binop(133, kc[KC_T_F32], x1, sn))
+    let r1: u32 = spv_binop(129, kc[KC_T_F32], spv_binop(133, kc[KC_T_F32], x0, sn), spv_binop(133, kc[KC_T_F32], x1, cs))
+    _ = kc_sb_st_f32(0, i0, r0)
+    _ = kc_sb_st_f32(0, i1, r1)
+
+    _ = spv_br(l_end)
+    _ = spv_label_id(l_end)
+    kc_end_compute()
+
+// E. `gm_emit_kv_scatter_off`: Layer-offset-aware Paged KV Cache Scatter
+//    b0=k_cache(f32), b1=v_cache(f32), b2=k_in(f32), b3=v_in(f32), b4=block_table(u32)
+//    pc[0]=n_kv_heads, pc[1]=head_dim, pc[2]=block_size, pc[3]=pos, pc[4]=layer_elem_off
+fn gm_emit_kv_scatter_off() cap(io) -> u32 =
+    _ = kc_begin_compute(0x00010300, 64, 1, 1, 5, 16, 0, 0, 0)
+    let gid: u32 = kc_gid_comp(0)
+    let n_kv: u32 = kc_pc(0)
+    let hd: u32 = kc_pc(1)
+    let bsz: u32 = kc_pc(2)
+    let pos: u32 = kc_pc(3)
+    let lay_off: u32 = kc_pc(4)
+    let total: u32 = spv_binop(132, kc[KC_T_U32], n_kv, hd)
+    let inb: u32 = spv_binop(176, kc[KC_T_BOOL], gid, total)
+    let l_ok: u32 = spv_id(); let l_end: u32 = spv_id()
+    _ = spv_sel_merge(l_end, 0)
+    _ = spv_br_cond(inb, l_ok, l_end)
+    _ = spv_label_id(l_ok)
+
+    let kvh: u32 = spv_binop(134, kc[KC_T_U32], gid, hd)
+    let d: u32 = spv_binop(137, kc[KC_T_U32], gid, hd)
+    let lblk: u32 = spv_binop(134, kc[KC_T_U32], pos, bsz)
+    let slot: u32 = spv_binop(137, kc[KC_T_U32], pos, bsz)
+    let pblk: u32 = kc_sb_ld_u32(4, lblk)
+    let s1: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], pblk, n_kv), kvh)
+    let s2: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], s1, bsz), slot)
+    let dst: u32 = spv_binop(128, kc[KC_T_U32], lay_off, spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], s2, hd), d))
+    _ = kc_sb_st_f32(0, dst, kc_sb_ld_f32(2, gid))
+    _ = kc_sb_st_f32(1, dst, kc_sb_ld_f32(3, gid))
+
+    _ = spv_br(l_end)
+    _ = spv_label_id(l_end)
+    kc_end_compute()
+
+// F. `gm_emit_paged_attention_off`: Layer-offset-aware GQA Flash PagedAttention
+//    b0=O(f32), b1=Q(f32), b2=K_cache(f32), b3=V_cache(f32), b4=block_table(u32)
+//    pc[0]=n_heads, pc[1]=n_kv_heads, pc[2]=head_dim, pc[3]=block_size,
+//    pc[4]=seq_len, pc[5]=inv_sqrt_d_f32, pc[6]=layer_elem_off
+fn gm_emit_paged_attention_off() cap(io) -> u32 =
+    _ = kc_begin_compute(0x00010300, 64, 1, 1, 5, 16, 1, 0, 528)
+    let v_d: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+    let v_t: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+    let v_dot: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_m: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_l: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_rsum: u32 = spv_var(kc[KC_T_PTR_FN_F32], 7)
+    let v_rk: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
+
+    let h: u32 = kc_wg_comp(0)
+    let lid: u32 = kc_lidx()
+    let n_heads: u32 = kc_pc(0)
+    let n_kv: u32 = kc_pc(1)
+    let hd: u32 = kc_pc(2)
+    let bsz: u32 = kc_pc(3)
+    let seq_len: u32 = kc_pc(4)
+    let inv_sd: u32 = kc_pc_f32(5)
+    let lay_off: u32 = kc_pc(6)
+    let gqa_grp: u32 = spv_binop(134, kc[KC_T_U32], n_heads, n_kv)
+    let kv_h: u32 = spv_binop(134, kc[KC_T_U32], h, gqa_grp)
+    let q_base: u32 = spv_binop(132, kc[KC_T_U32], h, hd)
+
+    // Load Q[h, 0..hd) -> q_smem[0..hd), zero o_smem[256..256+hd)
+    _ = spv_store(v_d, lid)
+    let lq_h: u32 = spv_id(); let lq_b: u32 = spv_id(); let lq_c: u32 = spv_id(); let lq_e: u32 = spv_id()
+    _ = spv_br(lq_h)
+    _ = spv_label_id(lq_h)
+    let d0: u32 = spv_load(kc[KC_T_U32], v_d)
+    let c_lq: u32 = spv_binop(176, kc[KC_T_BOOL], d0, hd)
+    _ = spv_loop_merge(lq_e, lq_c, 0)
+    _ = spv_br_cond(c_lq, lq_b, lq_e)
+    _ = spv_label_id(lq_b)
+    _ = kc_smem_st(d0, kc_sb_ld_f32(1, spv_binop(128, kc[KC_T_U32], q_base, d0)))
+    _ = kc_smem_st(spv_binop(128, kc[KC_T_U32], kc[KC_C_U256], d0), kc[KC_C_F0])
+    _ = spv_br(lq_c)
+    _ = spv_label_id(lq_c)
+    _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], d0, kc[KC_C_U64]))
+    _ = spv_br(lq_h)
+    _ = spv_label_id(lq_e)
+    _ = kc_barrier()
+
+    // Online FlashAttention softmax loop over t = 0..seq_len-1
+    _ = spv_store(v_m, kc[KC_C_FNEG_INF])
+    _ = spv_store(v_l, kc[KC_C_F0])
+    _ = spv_store(v_t, kc_pc_idx[0])
+    let lt_h: u32 = spv_id(); let lt_b: u32 = spv_id(); let lt_c: u32 = spv_id(); let lt_e: u32 = spv_id()
+    _ = spv_br(lt_h)
+    _ = spv_label_id(lt_h)
+    let t: u32 = spv_load(kc[KC_T_U32], v_t)
+    let c_lt: u32 = spv_binop(176, kc[KC_T_BOOL], t, seq_len)
+    _ = spv_loop_merge(lt_e, lt_c, 0)
+    _ = spv_br_cond(c_lt, lt_b, lt_e)
+    _ = spv_label_id(lt_b)
+
+    let lblk: u32 = spv_binop(134, kc[KC_T_U32], t, bsz)
+    let slot: u32 = spv_binop(137, kc[KC_T_U32], t, bsz)
+    let pblk: u32 = kc_sb_ld_u32(4, lblk)
+    let s1: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], pblk, n_kv), kv_h)
+    let s2: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], s1, bsz), slot)
+    let kv_base: u32 = spv_binop(128, kc[KC_T_U32], lay_off, spv_binop(132, kc[KC_T_U32], s2, hd))
+
+    _ = spv_store(v_dot, kc[KC_C_F0])
+    _ = spv_store(v_d, lid)
+    let lk_h: u32 = spv_id(); let lk_b: u32 = spv_id(); let lk_c: u32 = spv_id(); let lk_e: u32 = spv_id()
+    _ = spv_br(lk_h)
+    _ = spv_label_id(lk_h)
+    let dk: u32 = spv_load(kc[KC_T_U32], v_d)
+    let c_lk: u32 = spv_binop(176, kc[KC_T_BOOL], dk, hd)
+    _ = spv_loop_merge(lk_e, lk_c, 0)
+    _ = spv_br_cond(c_lk, lk_b, lk_e)
+    _ = spv_label_id(lk_b)
+    let qv: u32 = kc_smem_ld(dk)
+    let kv: u32 = kc_sb_ld_f32(2, spv_binop(128, kc[KC_T_U32], kv_base, dk))
+    _ = spv_store(v_dot, spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, qv, kv, spv_load(kc[KC_T_F32], v_dot)))
+    _ = spv_br(lk_c)
+    _ = spv_label_id(lk_c)
+    _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], dk, kc[KC_C_U64]))
+    _ = spv_br(lk_h)
+    _ = spv_label_id(lk_e)
+
+    let qk: u32 = kc_wg_reduce_sum(spv_load(kc[KC_T_F32], v_dot), kc[KC_C_U512], v_rsum, v_rk)
+    let score: u32 = spv_binop(133, kc[KC_T_F32], qk, inv_sd)
+    let m_old: u32 = spv_load(kc[KC_T_F32], v_m)
+    let m_new: u32 = spv_ext2(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMAX, m_old, score)
+    let alpha: u32 = spv_ext1(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_EXP, spv_binop(131, kc[KC_T_F32], m_old, m_new))
+    let beta: u32 = spv_ext1(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_EXP, spv_binop(131, kc[KC_T_F32], score, m_new))
+    let l_new: u32 = spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, spv_load(kc[KC_T_F32], v_l), alpha, beta)
+    _ = spv_store(v_m, m_new)
+    _ = spv_store(v_l, l_new)
+
+    _ = spv_store(v_d, lid)
+    let lv_h: u32 = spv_id(); let lv_b: u32 = spv_id(); let lv_c: u32 = spv_id(); let lv_e: u32 = spv_id()
+    _ = spv_br(lv_h)
+    _ = spv_label_id(lv_h)
+    let dv: u32 = spv_load(kc[KC_T_U32], v_d)
+    let c_lv: u32 = spv_binop(176, kc[KC_T_BOOL], dv, hd)
+    _ = spv_loop_merge(lv_e, lv_c, 0)
+    _ = spv_br_cond(c_lv, lv_b, lv_e)
+    _ = spv_label_id(lv_b)
+    let oidx: u32 = spv_binop(128, kc[KC_T_U32], kc[KC_C_U256], dv)
+    let ov: u32 = spv_binop(133, kc[KC_T_F32], kc_smem_ld(oidx), alpha)
+    let vv: u32 = kc_sb_ld_f32(3, spv_binop(128, kc[KC_T_U32], kv_base, dv))
+    _ = kc_smem_st(oidx, spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, beta, vv, ov))
+    _ = spv_br(lv_c)
+    _ = spv_label_id(lv_c)
+    _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], dv, kc[KC_C_U64]))
+    _ = spv_br(lv_h)
+    _ = spv_label_id(lv_e)
+
+    _ = spv_br(lt_c)
+    _ = spv_label_id(lt_c)
+    _ = spv_store(v_t, spv_binop(128, kc[KC_T_U32], t, kc_pc_idx[1]))
+    _ = spv_br(lt_h)
+    _ = spv_label_id(lt_e)
+
+    let inv_l: u32 = spv_binop(136, kc[KC_T_F32], kc[KC_C_F1], spv_load(kc[KC_T_F32], v_l))
+    _ = spv_store(v_d, lid)
+    let lo_h: u32 = spv_id(); let lo_b: u32 = spv_id(); let lo_c: u32 = spv_id(); let lo_e: u32 = spv_id()
+    _ = spv_br(lo_h)
+    _ = spv_label_id(lo_h)
+    let do0: u32 = spv_load(kc[KC_T_U32], v_d)
+    let c_lo: u32 = spv_binop(176, kc[KC_T_BOOL], do0, hd)
+    _ = spv_loop_merge(lo_e, lo_c, 0)
+    _ = spv_br_cond(c_lo, lo_b, lo_e)
+    _ = spv_label_id(lo_b)
+    let o_fin: u32 = spv_binop(133, kc[KC_T_F32], kc_smem_ld(spv_binop(128, kc[KC_T_U32], kc[KC_C_U256], do0)), inv_l)
+    _ = kc_sb_st_f32(0, spv_binop(128, kc[KC_T_U32], q_base, do0), o_fin)
+    _ = spv_br(lo_c)
+    _ = spv_label_id(lo_c)
+    _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], do0, kc[KC_C_U64]))
+    _ = spv_br(lo_h)
+    _ = spv_label_id(lo_e)
+    kc_end_compute()
+
+// ---------------------------------------------------------------------------
+// 2. Resident GPU Model State, SSBO Handles & Pre-Bound Descriptor Sets
+// ---------------------------------------------------------------------------
+
+// gm_cfg:
+//   [0]=loaded, [1]=arch_id, [2]=dim, [3]=hidden_dim, [4]=n_layers,
+//   [5]=n_heads, [6]=n_kv_heads, [7]=head_dim, [8]=kv_dim, [9]=vocab_size,
+//   [10]=max_ctx, [11]=rope_mode(0=NeoX,1=interleaved), [12]=eps_bits,
+//   [13]=inv_sqrt_d_bits, [14]=embd_byte_off, [15]=out_norm_f32_off,
+//   [16]=lm_head_byte_off, [17]=max_kv_blks, [18]=layer_kv_elems,
+//   [19]=weight_bytes, [20]=upload_ns, [21]=vk_inited, [22]=bos_id, [23]=eos_id
+state gm_cfg:         [u64; 24].align(64)
+
+// Per-layer offsets into the resident weight SSBO (up to 64 layers)
+state gm_anorm_off:   [u32; 64].align(64) // f32 element offsets
+state gm_fnorm_off:   [u32; 64].align(64) // f32 element offsets
+state gm_wq_off:      [u32; 64].align(64) // byte offsets
+state gm_wk_off:      [u32; 64].align(64)
+state gm_wv_off:      [u32; 64].align(64)
+state gm_wo_off:      [u32; 64].align(64)
+state gm_wgate_off:   [u32; 64].align(64)
+state gm_wup_off:     [u32; 64].align(64)
+state gm_wdown_off:   [u32; 64].align(64)
+
+// Vulkan Pipelines (8 total):
+//   [0]=embed_q8, [1]=rmsnorm_off, [2]=qgemv_q8_off, [3]=rope_tbl,
+//   [4]=kv_scatter_off, [5]=paged_attn_off, [6]=swiglu, [7]=residual_add
+state gm_pipes:       [u64; 8].align(64)
+
+// Resident SSBO Slot IDs (15 total out of VKC_MAX_BUFS=64):
+//   [0]=weights, [1]=x, [2]=xb, [3]=xb2, [4]=q, [5]=k, [6]=v, [7]=gate,
+//   [8]=up, [9]=logits, [10]=kcache, [11]=vcache, [12]=blktbl, [13]=rope, [14]=tok
+state gm_bufs:        [u32; 16].align(64)
+
+// Pre-bound Static Descriptor Sets (16 total out of 64 pool sets):
+//   [0]=embed, [1]=rmsnorm, [2]=wq, [3]=wk, [4]=wv, [5]=rope_q, [6]=rope_k,
+//   [7]=kv_scat, [8]=attn, [9]=wo, [10]=res, [11]=wgate, [12]=wup,
+//   [13]=swiglu, [14]=wdown, [15]=lmhead
+state gm_dsets:       [u64; 16].align(64)
+
+state gm_pc:          [u32; 16].align(64)
+state gm_tname:       [u8; 64].align(64)
+state gm_logits_cpu:  [u64; 2].align(64) // fallback CPU readback arena if discrete GPU
+
+const GM_TN_EMBD:     [u8] = "token_embd.weight"
+const GM_TN_OUT_NORM: [u8] = "output_norm.weight"
+const GM_TN_OUTPUT:   [u8] = "output.weight"
+const GM_TN_ATTN_NRM: [u8] = ".attn_norm.weight"
+const GM_TN_WQ:       [u8] = ".attn_q.weight"
+const GM_TN_WK:       [u8] = ".attn_k.weight"
+const GM_TN_WV:       [u8] = ".attn_v.weight"
+const GM_TN_WO:       [u8] = ".attn_output.weight"
+const GM_TN_FFN_NRM:  [u8] = ".ffn_norm.weight"
+const GM_TN_WGATE:    [u8] = ".ffn_gate.weight"
+const GM_TN_WUP:      [u8] = ".ffn_up.weight"
+const GM_TN_WDOWN:    [u8] = ".ffn_down.weight"
+
+fn gm_fmt_blk(layer: u64, sfx_p: u64, sfx_n: u64) cap(io) -> u64 =
+    gm_tname[0] = 98; gm_tname[1] = 108; gm_tname[2] = 107; gm_tname[3] = 46
+    let p: u64 = 4
+    if layer >= 10 {
+        gm_tname[p] = u8(48 + (layer / 10))
+        p = p + 1
+    }
+    gm_tname[p] = u8(48 + (layer % 10))
+    p = p + 1
+    let i: u64 = 0
+    loop {
+        if i >= sfx_n { break }
+        gm_tname[p] = u8(ptr_read_u8(sfx_p + i))
+        p = p + 1
+        i = i + 1
+    }
+    p
+
+fn gm_find_blk(layer: u64, sfx_p: u64, sfx_n: u64) cap(io) -> i64 =
+    let n: u64 = gm_fmt_blk(layer, sfx_p, sfx_n)
+    gguf_find_tensor(ptr_of(gm_tname), n)
+
+fn gm_build_pipe(spv_bytes: u32) cap(io) -> u64 =
+    if spv_bytes == 0 or spv_validate() != 0 { return 0 }
+    vkc_create_pipeline(ptr_of(spv_words), u64(spv_bytes))
+
+fn gm_build_and_upload_rope(b_rope: u32, max_ctx: u64, head_dim: u64, theta_bits: u64) cap(io) -> i64 =
+    let half: u64 = head_dim >> 1
+    let tbl_elems: u64 = max_ctx * half
+    let total_bytes: u64 = tbl_elems * 2 * 4
+    let aligned: u64 = ((total_bytes + 4095) / 4096) * 4096
+    let tmp_i: i64 = sys_mmap_anon_rw(aligned)
+    if tmp_i < 0 { return -1 }
+    let base: u64 = u64(tmp_i)
+    let sin_base: u64 = base + tbl_elems * 4
+
+    buf inv_freq: [f64; 128]
+    let theta_f32: f32 = bits_to_f32(u32(theta_bits))
+    let theta_f64: f64 = f64_from_i64(i64(theta_f32))
+    let ln_th: f64 = ln_f64(if theta_f64 > 1.0 { theta_f64 } else { 10000.0 })
+    let hd_f64: f64 = f64_from_i64(i64(head_dim))
+    let j: u64 = 0
+    loop {
+        if j >= half { break }
+        let exp_arg: f64 = (0.0 - ln_th) * f64_from_i64(i64(j * 2)) / hd_f64
+        inv_freq[j] = exp_f64(exp_arg)
+        j = j + 1
+    }
+
+    let pos: u64 = 0
+    loop {
+        if pos >= max_ctx { break }
+        let pf: f64 = f64_from_i64(i64(pos))
+        let row_off: u64 = pos * half * 4
+        let k: u64 = 0
+        loop {
+            if k >= half { break }
+            let ang: f64 = pf * inv_freq[k]
+            let cf: f32 = f32(sin_cos_f64(ang, 1))
+            let sf: f32 = f32(sin_cos_f64(ang, 0))
+            _ = ptr_write_u32(base + row_off + (k << 2),     u64(f32_to_bits(cf)))
+            _ = ptr_write_u32(sin_base + row_off + (k << 2), u64(f32_to_bits(sf)))
+            k = k + 1
+        }
+        pos = pos + 1
+    }
+    let urc: u32 = vkc_buf_upload(b_rope, base, total_bytes)
+    _ = sys_munmap(base, aligned)
+    if urc == 0 { 0 } else { -2 }
+
+// ---------------------------------------------------------------------------
+// 3. Load Model 100% Resident onto Vulkan 1.3 GPU & Teardown
+// ---------------------------------------------------------------------------
+
+fn gpu_model_close() cap(io) -> u64 =
+    if gm_logits_cpu[0] != 0 and gm_logits_cpu[1] > 0 {
+        _ = sys_munmap(gm_logits_cpu[0], gm_logits_cpu[1])
+        gm_logits_cpu[0] = 0
+        gm_logits_cpu[1] = 0
+    }
+    if gm_cfg[21] == 1 {
+        let p: u64 = 0
+        loop {
+            if p >= 8 { break }
+            if gm_pipes[p] != 0 {
+                _ = vkc_destroy_pipeline(gm_pipes[p])
+                gm_pipes[p] = 0
+            }
+            p = p + 1
+        }
+        let b: u64 = 0
+        loop {
+            if b >= 15 { break }
+            if gm_bufs[b] != VKC_BUF_NONE {
+                _ = vkc_buf_free(gm_bufs[b])
+                gm_bufs[b] = VKC_BUF_NONE
+            }
+            b = b + 1
+        }
+        _ = vkc_destroy()
+        gm_cfg[21] = 0
+    }
+    _ = gguf_close()
+    gm_cfg[0] = 0
+    0
+
+// Load a Q8_0 GGUF model (e.g. SmolLM2-135M-Instruct-Q8_0.gguf) 100% onto the
+// Vulkan 1.3 GPU: compiles all 8 SPIR-V 1.3 pipelines, uploads ALL weights
+// ONCE into a resident SSBO (<= 2 GiB shard), allocates resident activations,
+// GPU paged KV cache, GPU RoPE table, and pre-binds all 16 DescriptorSets.
+fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
+    for i in 0..24 { gm_cfg[i] = 0 }
+    for i in 0..8  { gm_pipes[i] = 0 }
+    for i in 0..16 { gm_bufs[i] = VKC_BUF_NONE; gm_dsets[i] = 0 }
+    _ = kernels_init()
+
+    let rc: i64 = gguf_open_and_parse(path_cstr)
+    if rc < 0 { return -100 + rc }
+    let trc: i64 = tok_init()
+    if trc < 0 { return -200 + trc }
+
+    let arch: u64 = gguf_meta[5]
+    let dim: u64 = gguf_meta[6]
+    let hdim: u64 = gguf_meta[7]
+    let n_layers: u64 = gguf_meta[8]
+    let n_heads: u64 = gguf_meta[9]
+    let n_kv_heads: u64 = gguf_meta[10]
+    let vocab: u64 = gguf_meta[11]
+    let head_dim: u64 = if gguf_meta[13] > 0 { gguf_meta[13] } else { dim / n_heads }
+    if n_layers == 0 or n_layers > 64 or dim == 0 or vocab == 0 { return -300 }
+
+    let max_ctx: u64 = if max_ctx_req == 0 { 1024 } else if max_ctx_req > 2048 { 2048 } else { max_ctx_req }
+    let max_kv_blks: u64 = (max_ctx + 15) / 16
+    let kv_dim: u64 = n_kv_heads * head_dim
+
+    // Verify tensor data fits inside <= 2 GiB SSBO shard (Wall-1 `vkc_shard_ok`)
+    let data_off: u64 = gguf_meta[4]
+    let file_sz: u64 = gguf_file[1]
+    if file_sz <= data_off { return -301 }
+    let w_bytes: u64 = file_sz - data_off
+    if vkc_shard_ok(w_bytes + 64) == 0 { return -302 }
+
+    // Resolve global & per-layer tensor relative offsets inside `b_weights`
+    let i_emb: i64 = gguf_find_tensor(ptr_of(GM_TN_EMBD), GM_TN_EMBD.len)
+    let i_onrm: i64 = gguf_find_tensor(ptr_of(GM_TN_OUT_NORM), GM_TN_OUT_NORM.len)
+    if i_emb < 0 or i_onrm < 0 { return -303 }
+    if gguf_tensor_type(u64(i_emb)) != 8 { return -304 } // expects Q8_0 embedding
+    let emb_off: u64 = gguf_t_rel_off[u64(i_emb)]
+    let onrm_off: u64 = gguf_t_rel_off[u64(i_onrm)]
+    let i_out: i64 = gguf_find_tensor(ptr_of(GM_TN_OUTPUT), GM_TN_OUTPUT.len)
+    let lm_off: u64 = if i_out >= 0 { gguf_t_rel_off[u64(i_out)] } else { emb_off }
+
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let ian: i64 = gm_find_blk(l, ptr_of(GM_TN_ATTN_NRM), GM_TN_ATTN_NRM.len)
+        let iq:  i64 = gm_find_blk(l, ptr_of(GM_TN_WQ), GM_TN_WQ.len)
+        let ik:  i64 = gm_find_blk(l, ptr_of(GM_TN_WK), GM_TN_WK.len)
+        let iv:  i64 = gm_find_blk(l, ptr_of(GM_TN_WV), GM_TN_WV.len)
+        let io:  i64 = gm_find_blk(l, ptr_of(GM_TN_WO), GM_TN_WO.len)
+        let ifn: i64 = gm_find_blk(l, ptr_of(GM_TN_FFN_NRM), GM_TN_FFN_NRM.len)
+        let ig:  i64 = gm_find_blk(l, ptr_of(GM_TN_WGATE), GM_TN_WGATE.len)
+        let iu:  i64 = gm_find_blk(l, ptr_of(GM_TN_WUP), GM_TN_WUP.len)
+        let id:  i64 = gm_find_blk(l, ptr_of(GM_TN_WDOWN), GM_TN_WDOWN.len)
+        if ian < 0 or iq < 0 or ik < 0 or iv < 0 or io < 0 or ifn < 0 or ig < 0 or iu < 0 or id < 0 {
+            return -310
+        }
+        gm_anorm_off[l] = u32(gguf_t_rel_off[u64(ian)] >> 2)
+        gm_fnorm_off[l] = u32(gguf_t_rel_off[u64(ifn)] >> 2)
+        gm_wq_off[l]    = u32(gguf_t_rel_off[u64(iq)])
+        gm_wk_off[l]    = u32(gguf_t_rel_off[u64(ik)])
+        gm_wv_off[l]    = u32(gguf_t_rel_off[u64(iv)])
+        gm_wo_off[l]    = u32(gguf_t_rel_off[u64(io)])
+        gm_wgate_off[l] = u32(gguf_t_rel_off[u64(ig)])
+        gm_wup_off[l]   = u32(gguf_t_rel_off[u64(iu)])
+        gm_wdown_off[l] = u32(gguf_t_rel_off[u64(id)])
+        l = l + 1
+    }
+
+    // Initialize Vulkan 1.3 compute runtime
+    let vrc: u32 = vkc_init()
+    if vrc != 0 { return -400 - i64(vrc) }
+    gm_cfg[21] = 1
+
+    // Compile all 8 SPIR-V 1.3 compute pipelines (all validated via spv_validate() == 0!)
+    gm_pipes[0] = gm_build_pipe(gm_emit_embed_q8_0())
+    gm_pipes[1] = gm_build_pipe(gm_emit_rmsnorm_off())
+    gm_pipes[2] = gm_build_pipe(gm_emit_qgemv_q8_0_off())
+    gm_pipes[3] = gm_build_pipe(gm_emit_rope_tbl())
+    gm_pipes[4] = gm_build_pipe(gm_emit_kv_scatter_off())
+    gm_pipes[5] = gm_build_pipe(gm_emit_paged_attention_off())
+    gm_pipes[6] = gm_build_pipe(spv_emit_swiglu())
+    gm_pipes[7] = gm_build_pipe(spv_emit_residual_add())
+    let pi: u64 = 0
+    loop {
+        if pi >= 8 { break }
+        if gm_pipes[pi] == 0 {
+            _ = gpu_model_close()
+            return -420 - i64(pi)
+        }
+        pi = pi + 1
+    }
+
+    // Allocate ALL 15 resident GPU SSBOs
+    let layer_kv_elems: u64 = max_kv_blks * n_kv_heads * 16 * head_dim
+    let total_kv_bytes: u64 = n_layers * layer_kv_elems * 4
+    let rope_bytes: u64 = max_ctx * (head_dim >> 1) * 2 * 4
+
+    gm_bufs[0]  = vkc_buf_alloc(w_bytes + 64, 0)         // ALL model weights (resident!)
+    gm_bufs[1]  = vkc_buf_alloc(dim * 4, 0)              // x
+    gm_bufs[2]  = vkc_buf_alloc(dim * 4, 0)              // xb
+    gm_bufs[3]  = vkc_buf_alloc(dim * 4, 0)              // xb2
+    gm_bufs[4]  = vkc_buf_alloc(dim * 4, 0)              // q
+    gm_bufs[5]  = vkc_buf_alloc(kv_dim * 4, 0)           // k
+    gm_bufs[6]  = vkc_buf_alloc(kv_dim * 4, 0)           // v
+    gm_bufs[7]  = vkc_buf_alloc(hdim * 4, 0)             // gate
+    gm_bufs[8]  = vkc_buf_alloc(hdim * 4, 0)             // up
+    gm_bufs[9]  = vkc_buf_alloc(vocab * 4, 1)            // logits (host-visible for zero-copy readback)
+    gm_bufs[10] = vkc_buf_alloc(total_kv_bytes, 0)       // k_cache (all layers)
+    gm_bufs[11] = vkc_buf_alloc(total_kv_bytes, 0)       // v_cache (all layers)
+    gm_bufs[12] = vkc_buf_alloc(max_kv_blks * 4 + 64, 1) // block_table (identity 0..max_kv_blks-1)
+    gm_bufs[13] = vkc_buf_alloc(rope_bytes, 0)           // precomputed RoPE cos/sin table
+    gm_bufs[14] = vkc_buf_alloc(256, 1)                  // token IDs (up to 64 u32s, host-visible)
+
+    let bi: u64 = 0
+    loop {
+        if bi >= 15 { break }
+        if gm_bufs[bi] == VKC_BUF_NONE {
+            _ = gpu_model_close()
+            return -440 - i64(bi)
+        }
+        bi = bi + 1
+    }
+
+    // Upload ALL weights ONCE + upload RoPE cos/sin table + initialize page table
+    let tu0: u64 = now_ns()
+    if vkc_buf_upload(gm_bufs[0], gguf_file[0] + data_off, w_bytes) != 0 {
+        _ = gpu_model_close()
+        return -460
+    }
+    if gm_build_and_upload_rope(gm_bufs[13], max_ctx, head_dim, gguf_meta[14]) < 0 {
+        _ = gpu_model_close()
+        return -461
+    }
+    // Initialize GPU Paged KV block table (physical pages 0..max_kv_blks-1)
+    let bt_ptr: u64 = vkc_buf_ptr(gm_bufs[12])
+    let kb: u64 = 0
+    loop {
+        if kb >= max_kv_blks { break }
+        _ = ptr_write_u32(bt_ptr + (kb << 2), kb)
+        kb = kb + 1
+    }
+    let tu1: u64 = now_ns()
+
+    // Allocate & pre-bind ALL 16 static DescriptorSets ONCE!
+    let di: u64 = 0
+    loop {
+        if di >= 16 { break }
+        gm_dsets[di] = vkc_alloc_dset()
+        if gm_dsets[di] == 0 {
+            _ = gpu_model_close()
+            return -470 - i64(di)
+        }
+        di = di + 1
+    }
+    let N: u32 = VKC_BUF_NONE
+    _ = vkc_bind_dset6(gm_dsets[0],  gm_bufs[1],  gm_bufs[0], gm_bufs[14], N, N, N) // embed: (x, W, tok)
+    _ = vkc_bind_dset6(gm_dsets[1],  gm_bufs[2],  gm_bufs[1], gm_bufs[0],  N, N, N) // rmsnorm: (xb, x, W)
+    _ = vkc_bind_dset6(gm_dsets[2],  gm_bufs[4],  gm_bufs[0], gm_bufs[2],  N, N, N) // wq: (q, W, xb)
+    _ = vkc_bind_dset6(gm_dsets[3],  gm_bufs[5],  gm_bufs[0], gm_bufs[2],  N, N, N) // wk: (k, W, xb)
+    _ = vkc_bind_dset6(gm_dsets[4],  gm_bufs[6],  gm_bufs[0], gm_bufs[2],  N, N, N) // wv: (v, W, xb)
+    _ = vkc_bind_dset6(gm_dsets[5],  gm_bufs[4],  gm_bufs[13], N, N, N, N)          // rope_q: (q, rope)
+    _ = vkc_bind_dset6(gm_dsets[6],  gm_bufs[5],  gm_bufs[13], N, N, N, N)          // rope_k: (k, rope)
+    _ = vkc_bind_dset6(gm_dsets[7],  gm_bufs[10], gm_bufs[11], gm_bufs[5], gm_bufs[6], gm_bufs[12], N) // kv_scat
+    _ = vkc_bind_dset6(gm_dsets[8],  gm_bufs[2],  gm_bufs[4], gm_bufs[10], gm_bufs[11], gm_bufs[12], N) // attn
+    _ = vkc_bind_dset6(gm_dsets[9],  gm_bufs[3],  gm_bufs[0], gm_bufs[2],  N, N, N) // wo: (xb2, W, xb)
+    _ = vkc_bind_dset6(gm_dsets[10], gm_bufs[1],  gm_bufs[3], N, N, N, N)           // res: (x, xb2)
+    _ = vkc_bind_dset6(gm_dsets[11], gm_bufs[7],  gm_bufs[0], gm_bufs[2],  N, N, N) // wgate: (gate, W, xb)
+    _ = vkc_bind_dset6(gm_dsets[12], gm_bufs[8],  gm_bufs[0], gm_bufs[2],  N, N, N) // wup: (up, W, xb)
+    _ = vkc_bind_dset6(gm_dsets[13], gm_bufs[7],  gm_bufs[7], gm_bufs[8],  N, N, N) // swiglu: (gate, gate, up)
+    _ = vkc_bind_dset6(gm_dsets[14], gm_bufs[3],  gm_bufs[0], gm_bufs[7],  N, N, N) // wdown: (xb2, W, gate)
+    _ = vkc_bind_dset6(gm_dsets[15], gm_bufs[9],  gm_bufs[0], gm_bufs[2],  N, N, N) // lmhead: (logits, W, xb)
+
+    let inv_sd: f32 = 1.0 / f32_sqrt(f32(i64(head_dim)))
+    gm_cfg[1]  = arch
+    gm_cfg[2]  = dim
+    gm_cfg[3]  = hdim
+    gm_cfg[4]  = n_layers
+    gm_cfg[5]  = n_heads
+    gm_cfg[6]  = n_kv_heads
+    gm_cfg[7]  = head_dim
+    gm_cfg[8]  = kv_dim
+    gm_cfg[9]  = vocab
+    gm_cfg[10] = max_ctx
+    gm_cfg[11] = if arch == 2 { 0 } else { 1 } // 0=NeoX (Qwen2), 1=interleaved (Llama/SmolLM2)
+    gm_cfg[12] = gguf_meta[15]
+    gm_cfg[13] = u64(f32_to_bits(inv_sd))
+    gm_cfg[14] = emb_off
+    gm_cfg[15] = onrm_off >> 2
+    gm_cfg[16] = lm_off
+    gm_cfg[17] = max_kv_blks
+    gm_cfg[18] = layer_kv_elems
+    gm_cfg[19] = w_bytes
+    gm_cfg[20] = if tu1 >= tu0 { tu1 - tu0 } else { 0 }
+    gm_cfg[22] = gguf_meta[18]
+    gm_cfg[23] = gguf_meta[19]
+    gm_cfg[0]  = 1
+    0
+
+// ---------------------------------------------------------------------------
+// 4. Single-Command-Buffer Full 30-Layer GPU Forward Pass (Zero Round-Trips!)
+// ---------------------------------------------------------------------------
+
+// Record ALL 30 transformer layers (+ optional final RMSNorm & LM Head) for
+// token `b_tok[tok_idx]` at sequence position `pos` into the currently open
+// Vulkan command buffer.
+fn gm_record_token_layers(tok_idx: u32, pos: u32, compute_logits: u64) cap(io) -> u32 =
+    let dim: u32 = u32(gm_cfg[2])
+    let hdim: u32 = u32(gm_cfg[3])
+    let n_layers: u64 = gm_cfg[4]
+    let n_heads: u32 = u32(gm_cfg[5])
+    let n_kv: u32 = u32(gm_cfg[6])
+    let hd: u32 = u32(gm_cfg[7])
+    let kv_dim: u32 = u32(gm_cfg[8])
+    let vocab: u32 = u32(gm_cfg[9])
+    let sin_base: u32 = u32(gm_cfg[10] * (gm_cfg[7] >> 1))
+    let rope_mode: u32 = u32(gm_cfg[11])
+    let eps_bits: u32 = u32(gm_cfg[12])
+    let inv_sd_bits: u32 = u32(gm_cfg[13])
+    let lay_kv_st: u32 = u32(gm_cfg[18])
+    let nb_dim: u32 = dim >> 5
+    let nb_hdim: u32 = hdim >> 5
+    let half: u32 = hd >> 1
+    let wg_dim: u32 = (dim + 63) / 64
+    let wg_kv: u32 = (kv_dim + 63) / 64
+    let wg_hdim: u32 = (hdim + 63) / 64
+    let wg_rq: u32 = (n_heads * half + 63) / 64
+    let wg_rk: u32 = (n_kv * half + 63) / 64
+    let p_pc: u64 = ptr_of(gm_pc)
+
+    // 0. Embedding gather (Q8_0): b_weights[embd_off + tok] -> b_x
+    gm_pc[0] = dim; gm_pc[1] = nb_dim; gm_pc[2] = u32(gm_cfg[14]); gm_pc[3] = tok_idx
+    _ = vkc_cmd_dispatch(gm_pipes[0], gm_dsets[0], p_pc, 16, wg_dim, 1, 1)
+    _ = vkc_cmd_barrier()
+
+    // 1. ALL Transformer Layers (zero CPU round-trips!)
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let lay_off: u32 = u32(l) * lay_kv_st
+
+        // 1a. Attention RMSNorm: b_x -> b_xb
+        gm_pc[0] = dim; gm_pc[1] = eps_bits; gm_pc[2] = 0; gm_pc[3] = 0; gm_pc[4] = gm_anorm_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[1], gm_dsets[1], p_pc, 20, 1, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1b. Q, K, V projections (disjoint outputs -> run concurrently before 1 barrier!)
+        gm_pc[0] = dim; gm_pc[1] = dim; gm_pc[2] = nb_dim; gm_pc[3] = gm_wq_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[2], p_pc, 16, dim, 1, 1)
+        gm_pc[0] = kv_dim; gm_pc[1] = dim; gm_pc[2] = nb_dim; gm_pc[3] = gm_wk_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[3], p_pc, 16, kv_dim, 1, 1)
+        gm_pc[0] = kv_dim; gm_pc[1] = dim; gm_pc[2] = nb_dim; gm_pc[3] = gm_wv_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[4], p_pc, 16, kv_dim, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1c. RoPE on Q & K using resident GPU cos/sin table (disjoint -> 1 barrier!)
+        gm_pc[0] = n_heads; gm_pc[1] = hd; gm_pc[2] = pos; gm_pc[3] = sin_base; gm_pc[4] = rope_mode
+        _ = vkc_cmd_dispatch(gm_pipes[3], gm_dsets[5], p_pc, 20, wg_rq, 1, 1)
+        gm_pc[0] = n_kv; gm_pc[1] = hd; gm_pc[2] = pos; gm_pc[3] = sin_base; gm_pc[4] = rope_mode
+        _ = vkc_cmd_dispatch(gm_pipes[3], gm_dsets[6], p_pc, 20, wg_rk, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1d. Scatter K, V into layer `l` of GPU Paged KV Cache
+        gm_pc[0] = n_kv; gm_pc[1] = hd; gm_pc[2] = 16; gm_pc[3] = pos; gm_pc[4] = lay_off
+        _ = vkc_cmd_dispatch(gm_pipes[4], gm_dsets[7], p_pc, 20, wg_kv, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1e. GQA Online-Softmax Flash PagedAttention -> b_xb
+        gm_pc[0] = n_heads; gm_pc[1] = n_kv; gm_pc[2] = hd; gm_pc[3] = 16
+        gm_pc[4] = pos + 1; gm_pc[5] = inv_sd_bits; gm_pc[6] = lay_off
+        _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[8], p_pc, 28, n_heads, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1f. Output projection Wo: b_xb -> b_xb2
+        gm_pc[0] = dim; gm_pc[1] = dim; gm_pc[2] = nb_dim; gm_pc[3] = gm_wo_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[9], p_pc, 16, dim, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1g. Residual add: b_x += b_xb2
+        gm_pc[0] = dim; gm_pc[1] = 0; gm_pc[2] = 0
+        _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[10], p_pc, 12, wg_dim, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1h. FFN RMSNorm: b_x -> b_xb
+        gm_pc[0] = dim; gm_pc[1] = eps_bits; gm_pc[2] = 0; gm_pc[3] = 0; gm_pc[4] = gm_fnorm_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[1], gm_dsets[1], p_pc, 20, 1, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1i. Gate & Up projections (disjoint -> 1 barrier!)
+        gm_pc[0] = hdim; gm_pc[1] = dim; gm_pc[2] = nb_dim; gm_pc[3] = gm_wgate_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[11], p_pc, 16, hdim, 1, 1)
+        gm_pc[0] = hdim; gm_pc[1] = dim; gm_pc[2] = nb_dim; gm_pc[3] = gm_wup_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[12], p_pc, 16, hdim, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1j. SwiGLU: b_gate = silu(b_gate) * b_up
+        gm_pc[0] = hdim
+        _ = vkc_cmd_dispatch(gm_pipes[6], gm_dsets[13], p_pc, 4, wg_hdim, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1k. Down projection: b_gate -> b_xb2
+        gm_pc[0] = dim; gm_pc[1] = hdim; gm_pc[2] = nb_hdim; gm_pc[3] = gm_wdown_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[14], p_pc, 16, dim, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        // 1l. Residual add: b_x += b_xb2
+        gm_pc[0] = dim; gm_pc[1] = 0; gm_pc[2] = 0
+        _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[10], p_pc, 12, wg_dim, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        l = l + 1
+    }
+
+    // 2. Final RMSNorm + LM Head (vocab x dim Q8_0 GEMV)
+    if compute_logits == 1 {
+        gm_pc[0] = dim; gm_pc[1] = eps_bits; gm_pc[2] = 0; gm_pc[3] = 0; gm_pc[4] = u32(gm_cfg[15])
+        _ = vkc_cmd_dispatch(gm_pipes[1], gm_dsets[1], p_pc, 20, 1, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        gm_pc[0] = vocab; gm_pc[1] = dim; gm_pc[2] = nb_dim; gm_pc[3] = u32(gm_cfg[16])
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[15], p_pc, 16, vocab, 1, 1)
+    }
+    0
+
+// Execute ONE token forward pass (all 30 layers + final RMSNorm + LM Head)
+// inside ONE single Vulkan command buffer on the GPU!
+// Returns direct host-accessible pointer to `logits[0..vocab)` (zero-copy on UMA!).
+fn gpu_model_forward_one(tok_id: u64, pos: u64) cap(io) -> u64 =
+    if gm_cfg[0] == 0 or pos >= gm_cfg[10] { return 0 }
+    let tok_p: u64 = vkc_buf_ptr(gm_bufs[14])
+    _ = ptr_write_u32(tok_p, tok_id)
+    if vkc_cmd_begin() != 0 { return 0 }
+    _ = gm_record_token_layers(0, u32(pos), 1)
+    if vkc_cmd_end_and_wait() != 0 { return 0 }
+    vkc_buf_ptr(gm_bufs[9])
+
+// Prefill an entire prompt (`tok_ptr[0..n_toks)`) on the GPU inside ONE SINGLE
+// batched Vulkan submit (up to 64 tokens per submit), computing LM Head ONLY
+// on the final prompt token! Returns pointer to `logits[0..vocab)`.
+fn gpu_model_prefill(tok_ptr: u64, n_toks: u64) cap(io) -> u64 =
+    if gm_cfg[0] == 0 or n_toks == 0 or n_toks > gm_cfg[10] { return 0 }
+    let tok_p: u64 = vkc_buf_ptr(gm_bufs[14])
+    let cur: u64 = 0
+    loop {
+        if cur >= n_toks { break }
+        let rem: u64 = n_toks - cur
+        let cnt: u64 = if rem > 64 { 64 } else { rem }
+        let i: u64 = 0
+        loop {
+            if i >= cnt { break }
+            _ = ptr_write_u32(tok_p + (i << 2), u64(ptr_read_u32(tok_ptr + ((cur + i) << 2))))
+            i = i + 1
+        }
+        if vkc_cmd_begin() != 0 { return 0 }
+        let t: u64 = 0
+        loop {
+            if t >= cnt { break }
+            let is_last: u64 = if cur + t + 1 == n_toks { 1 } else { 0 }
+            _ = gm_record_token_layers(u32(t), u32(cur + t), is_last)
+            t = t + 1
+        }
+        if vkc_cmd_end_and_wait() != 0 { return 0 }
+        cur = cur + cnt
+    }
+    vkc_buf_ptr(gm_bufs[9])

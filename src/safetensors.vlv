@@ -1,0 +1,726 @@
+// ===========================================================================
+// Velvet-LLM Zero-Copy `mmap` Hugging Face Safetensors & `config.json` Loader
+// (`src/safetensors.vlv`)
+// ---------------------------------------------------------------------------
+// Expects `std/linux.vlv`, `std/arena.vlv`, and `src/io_util.vlv`.
+//
+// Features:
+//   - Wall-1 proved pure bounds & offset-span arithmetic (`st_range_ok`,
+//     `st_span_ok`, plus `law` proofs rejecting overflow & inverted spans).
+//   - Exact Hugging Face Safetensors binary format:
+//       [u64 header_len][UTF-8 JSON header][raw tensor payload]
+//     Supports F32, F16, BF16, F8_E4M3, F8_E5M2, I32, U8, I8, I64, F64.
+//   - O(1) open-addressed hash table (8192 slots, up to 4096 tensors).
+//   - Stateless `st_find_tensor_in_mem` for zero-copy Multi-LoRA `.safetensors`
+//     adapters without clobbering the main model's tensor table.
+//   - Full Hugging Face `config.json` parser extracting `model_type`,
+//     `hidden_size`, `intermediate_size`, `num_hidden_layers`,
+//     `num_attention_heads`, `num_key_value_heads`, `vocab_size`, `rope_theta`,
+//     `rms_norm_eps`, `num_local_experts`, `num_experts_per_tok`,
+//     `sliding_window`, `attn_logit_softcapping`, `final_logit_softcapping`,
+//     `kv_lora_rank`, `q_lora_rank`, plus MLA/MoE dims.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Pure Wall-1 Proved Bounds & Span Arithmetic
+// ---------------------------------------------------------------------------
+
+fn st_range_ok(off: u64, len: u64, fsz: u64) -> u64
+    ensures result <= 1
+=
+    if off <= fsz and len <= fsz - off { 1 } else { 0 }
+
+fn st_span_ok(data_base: u64, start: u64, end_off: u64, fsz: u64) -> u64
+    ensures result <= 1
+=
+    if start <= end_off and data_base <= fsz and end_off <= fsz - data_base { 1 } else { 0 }
+
+law st_range_rejects_oob(off: u64, len: u64, fsz: u64)
+    requires off > fsz
+    : st_range_ok(off, len, fsz) == 0
+
+law st_span_rejects_inverted(data_base: u64, start: u64, end_off: u64, fsz: u64)
+    requires start > end_off
+    : st_span_ok(data_base, start, end_off, fsz) == 0
+
+law st_span_rejects_past_eof(data_base: u64, start: u64, end_off: u64, fsz: u64)
+    requires data_base <= fsz and end_off > fsz - data_base
+    : st_span_ok(data_base, start, end_off, fsz) == 0
+
+// ---------------------------------------------------------------------------
+// 2. Constants & Static State
+// ---------------------------------------------------------------------------
+
+// Safetensors dtype IDs:
+//   0=UNKNOWN, 1=F32, 2=F16, 3=BF16, 4=F8_E4M3, 5=I32, 6=U8, 7=I8, 8=I64, 9=F64, 10=F8_E5M2
+
+// Model type IDs (hf_cfg[0]):
+//   1=llama, 2=qwen2, 3=qwen3_moe, 4=mistral, 5=mixtral, 6=deepseek_v3,
+//   7=gemma2, 8=gemma3, 9=phi3, 10=phi4, 11=llava, 12=qwen2_vl, 99=other
+
+// hf_cfg[0..31] field indices:
+//   [0]  model_type
+//   [1]  hidden_size
+//   [2]  intermediate_size
+//   [3]  num_hidden_layers
+//   [4]  num_attention_heads
+//   [5]  num_key_value_heads
+//   [6]  vocab_size
+//   [7]  rope_theta (f32 bits, default 10000.0 = 0x461C4000)
+//   [8]  rms_norm_eps (f32 bits, default 1e-5 = 0x3727C5AC)
+//   [9]  num_local_experts
+//   [10] num_experts_per_tok
+//   [11] sliding_window
+//   [12] attn_logit_softcapping (f32 bits, 0 = disabled)
+//   [13] final_logit_softcapping (f32 bits, 0 = disabled)
+//   [14] kv_lora_rank
+//   [15] q_lora_rank
+//   [16] max_position_embeddings
+//   [17] head_dim
+//   [18] qk_rope_head_dim
+//   [19] qk_nope_head_dim
+//   [20] v_head_dim
+//   [21] n_shared_experts
+//   [22] moe_intermediate_size
+
+state st_file:      [u64; 6].align(64)   // [0]=base, [1]=fsz, [2]=fd, [3]=loaded, [4]=header_len, [5]=n_tensors
+state st_t_noff:    [u64; 4096].align(64)
+state st_t_nlen:    [u64; 4096].align(64)
+state st_t_dtype:   [u32; 4096].align(64)
+state st_t_ndims:   [u32; 4096].align(64)
+state st_t_d0:      [u64; 4096].align(64)
+state st_t_d1:      [u64; 4096].align(64)
+state st_t_d2:      [u64; 4096].align(64)
+state st_t_d3:      [u64; 4096].align(64)
+state st_t_start:   [u64; 4096].align(64)
+state st_t_end:     [u64; 4096].align(64)
+state st_t_hash:    [u64; 4096].align(64)
+state st_t_ht:      [u32; 8192].align(64)
+
+state hf_cfg:       [u64; 32].align(64)
+
+// Safetensors JSON key & dtype literals
+const ST_K_META:    [u8] = "__metadata__"
+const ST_K_DTYPE:   [u8] = "dtype"
+const ST_K_SHAPE:   [u8] = "shape"
+const ST_K_OFFS:    [u8] = "data_offsets"
+
+const ST_D_F32:     [u8] = "F32"
+const ST_D_F16:     [u8] = "F16"
+const ST_D_BF16:    [u8] = "BF16"
+const ST_D_F8E4M3:  [u8] = "F8_E4M3"
+const ST_D_F8E5M2:  [u8] = "F8_E5M2"
+const ST_D_I32:     [u8] = "I32"
+const ST_D_U8:      [u8] = "U8"
+const ST_D_I8:      [u8] = "I8"
+const ST_D_I64:     [u8] = "I64"
+const ST_D_F64:     [u8] = "F64"
+
+// Hugging Face config.json key literals
+const HF_K_MTYPE:   [u8] = "model_type"
+const HF_K_HIDDEN:  [u8] = "hidden_size"
+const HF_K_INTER:   [u8] = "intermediate_size"
+const HF_K_LAYERS:  [u8] = "num_hidden_layers"
+const HF_K_HEADS:   [u8] = "num_attention_heads"
+const HF_K_KVHEADS: [u8] = "num_key_value_heads"
+const HF_K_VOCAB:   [u8] = "vocab_size"
+const HF_K_ROPE:    [u8] = "rope_theta"
+const HF_K_EPS:     [u8] = "rms_norm_eps"
+const HF_K_EXP:     [u8] = "num_local_experts"
+const HF_K_REXP:    [u8] = "n_routed_experts"
+const HF_K_TOPK:    [u8] = "num_experts_per_tok"
+const HF_K_SWIN:    [u8] = "sliding_window"
+const HF_K_ASCAP:   [u8] = "attn_logit_softcapping"
+const HF_K_FSCAP:   [u8] = "final_logit_softcapping"
+const HF_K_KVLR:    [u8] = "kv_lora_rank"
+const HF_K_QLR:     [u8] = "q_lora_rank"
+const HF_K_MAXPOS:  [u8] = "max_position_embeddings"
+const HF_K_HDIM:    [u8] = "head_dim"
+const HF_K_QKROPE:  [u8] = "qk_rope_head_dim"
+const HF_K_QKNOPE:  [u8] = "qk_nope_head_dim"
+const HF_K_VHDIM:   [u8] = "v_head_dim"
+const HF_K_SHEXP:   [u8] = "n_shared_experts"
+const HF_K_MOEINT:  [u8] = "moe_intermediate_size"
+
+const HF_M_LLAMA:   [u8] = "llama"
+const HF_M_QWEN2:   [u8] = "qwen2"
+const HF_M_QWEN3M:  [u8] = "qwen3_moe"
+const HF_M_MISTRAL: [u8] = "mistral"
+const HF_M_MIXTRAL: [u8] = "mixtral"
+const HF_M_DSV3:    [u8] = "deepseek_v3"
+const HF_M_GEMMA2:  [u8] = "gemma2"
+const HF_M_GEMMA3:  [u8] = "gemma3"
+const HF_M_PHI3:    [u8] = "phi3"
+const HF_M_PHI4:    [u8] = "phi4"
+const HF_M_LLAVA:   [u8] = "llava"
+const HF_M_Q2VL:    [u8] = "qwen2_vl"
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Alloc JSON Tokenizer & Number Parsers
+// ---------------------------------------------------------------------------
+
+fn st_str_eq(p: u64, n: u64, lit: u64, lit_n: u64) with Inline cap(io) -> u64 =
+    if n != lit_n { 0 } else { mem_eq(p, lit, n) }
+
+fn st_skip_ws(buf: u64, pos: u64, end_p: u64) with Inline cap(io) -> u64 =
+    let p: u64 = pos
+    loop {
+        if p >= end_p { break }
+        let c: u64 = u64(ptr_read_u8(buf + p))
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    p
+
+// Parse a JSON string starting at `pos` (pointing to opening '"').
+// Writes `(content_off, content_len)` into `out_pair` (2x u64) and returns index after closing '"', or 0 on error.
+fn st_parse_str(buf: u64, pos: u64, end_p: u64, out_pair: u64) cap(io) -> u64 =
+    let p: u64 = st_skip_ws(buf, pos, end_p)
+    if p >= end_p or ptr_read_u8(buf + p) != 34 { return 0 }
+    p = p + 1
+    let start: u64 = p
+    loop {
+        if p >= end_p { return 0 }
+        let c: u64 = u64(ptr_read_u8(buf + p))
+        if c == 92 {
+            // Skip escaped char
+            p = p + 2
+        } else if c == 34 {
+            _ = ptr_write_u64(out_pair, start)
+            _ = ptr_write_u64(out_pair + 8, p - start)
+            return p + 1
+        } else {
+            p = p + 1
+        }
+    }
+    0
+
+// Parse unsigned integer starting at `pos`. Writes value to `out_u64`, returns next pos (or 0 on error).
+fn st_parse_u64(buf: u64, pos: u64, end_p: u64, out_val: u64) cap(io) -> u64 =
+    let p: u64 = st_skip_ws(buf, pos, end_p)
+    if p >= end_p { return 0 }
+    let c0: u64 = u64(ptr_read_u8(buf + p))
+    if c0 < 48 or c0 > 57 { return 0 }
+    let v: u64 = 0
+    loop {
+        if p >= end_p { break }
+        let c: u64 = u64(ptr_read_u8(buf + p))
+        if c < 48 or c > 57 { break }
+        v = v * 10 + (c - 48)
+        p = p + 1
+    }
+    _ = ptr_write_u64(out_val, v)
+    p
+
+// Parse JSON floating-point number (supports sign, decimal fraction, and `e`/`E` exponent).
+// Writes f32 bits to `out_f32_bits` (as u64) and returns next pos (or 0 on error).
+fn st_parse_f32_bits(buf: u64, pos: u64, end_p: u64, out_bits: u64) cap(io) -> u64 =
+    let p: u64 = st_skip_ws(buf, pos, end_p)
+    if p >= end_p { return 0 }
+    let neg: u64 = 0
+    if ptr_read_u8(buf + p) == 45 {
+        neg = 1
+        p = p + 1
+    }
+    if p >= end_p { return 0 }
+    let c0: u64 = u64(ptr_read_u8(buf + p))
+    if c0 < 48 or c0 > 57 { return 0 }
+
+    let val: f64 = 0.0
+    loop {
+        if p >= end_p { break }
+        let c: u64 = u64(ptr_read_u8(buf + p))
+        if c < 48 or c > 57 { break }
+        val = val * 10.0 + f64_from_i64(i64(c - 48))
+        p = p + 1
+    }
+    if p < end_p and ptr_read_u8(buf + p) == 46 {
+        p = p + 1
+        let frac: f64 = 0.1
+        loop {
+            if p >= end_p { break }
+            let c: u64 = u64(ptr_read_u8(buf + p))
+            if c < 48 or c > 57 { break }
+            val = val + f64_from_i64(i64(c - 48)) * frac
+            frac = frac * 0.1
+            p = p + 1
+        }
+    }
+    if p < end_p {
+        let ce: u64 = u64(ptr_read_u8(buf + p))
+        if ce == 101 or ce == 69 {
+            p = p + 1
+            let eneg: u64 = 0
+            if p < end_p {
+                let cs: u64 = u64(ptr_read_u8(buf + p))
+                if cs == 45 { eneg = 1; p = p + 1 }
+                else if cs == 43 { p = p + 1 }
+            }
+            let exp_v: u64 = 0
+            loop {
+                if p >= end_p { break }
+                let c: u64 = u64(ptr_read_u8(buf + p))
+                if c < 48 or c > 57 { break }
+                exp_v = exp_v * 10 + (c - 48)
+                p = p + 1
+            }
+            let k: u64 = 0
+            loop {
+                if k >= exp_v or k >= 38 { break }
+                if eneg == 1 { val = val * 0.1 } else { val = val * 10.0 }
+                k = k + 1
+            }
+        }
+    }
+    if neg == 1 { val = 0.0 - val }
+    let f: f32 = f32(val)
+    _ = ptr_write_u64(out_bits, u64(f32_to_bits(f)))
+    p
+
+// Skip any JSON value (object, array, string, number, bool, null). Returns next pos or 0 on error.
+fn st_skip_val(buf: u64, pos: u64, end_p: u64) cap(io) -> u64 =
+    buf sp: [u64; 2]
+    let p: u64 = st_skip_ws(buf, pos, end_p)
+    if p >= end_p { return 0 }
+    let c: u64 = u64(ptr_read_u8(buf + p))
+    if c == 34 {
+        return st_parse_str(buf, p, end_p, ptr_of(sp))
+    }
+    if c == 123 or c == 91 {
+        let depth: u64 = 1
+        p = p + 1
+        loop {
+            if p >= end_p { return 0 }
+            let ch: u64 = u64(ptr_read_u8(buf + p))
+            if ch == 34 {
+                let np: u64 = st_parse_str(buf, p, end_p, ptr_of(sp))
+                if np == 0 { return 0 }
+                p = np
+            } else if ch == 123 or ch == 91 {
+                depth = depth + 1
+                p = p + 1
+            } else if ch == 125 or ch == 93 {
+                depth = depth - 1
+                p = p + 1
+                if depth == 0 { return p }
+            } else {
+                p = p + 1
+            }
+        }
+        return 0
+    }
+    // Primitive: number, true, false, null
+    loop {
+        if p >= end_p { break }
+        let ch: u64 = u64(ptr_read_u8(buf + p))
+        if ch == 44 or ch == 125 or ch == 93 or ch == 32 or ch == 9 or ch == 10 or ch == 13 { break }
+        p = p + 1
+    }
+    p
+
+fn st_dtype_from_str(p: u64, n: u64) with Inline cap(io) -> u32 =
+    if st_str_eq(p, n, ptr_of(ST_D_F32), ST_D_F32.len) == 1 { 1 }
+    else if st_str_eq(p, n, ptr_of(ST_D_F16), ST_D_F16.len) == 1 { 2 }
+    else if st_str_eq(p, n, ptr_of(ST_D_BF16), ST_D_BF16.len) == 1 { 3 }
+    else if st_str_eq(p, n, ptr_of(ST_D_F8E4M3), ST_D_F8E4M3.len) == 1 { 4 }
+    else if st_str_eq(p, n, ptr_of(ST_D_I32), ST_D_I32.len) == 1 { 5 }
+    else if st_str_eq(p, n, ptr_of(ST_D_U8), ST_D_U8.len) == 1 { 6 }
+    else if st_str_eq(p, n, ptr_of(ST_D_I8), ST_D_I8.len) == 1 { 7 }
+    else if st_str_eq(p, n, ptr_of(ST_D_I64), ST_D_I64.len) == 1 { 8 }
+    else if st_str_eq(p, n, ptr_of(ST_D_F64), ST_D_F64.len) == 1 { 9 }
+    else if st_str_eq(p, n, ptr_of(ST_D_F8E5M2), ST_D_F8E5M2.len) == 1 { 10 }
+    else { 0 }
+
+// Parse one tensor descriptor JSON object `{ "dtype": ..., "shape": [...], "data_offsets": [s, e] }`.
+// Writes `[dtype, ndims, d0, d1, d2, d3, start, end]` (8x u64) to `out_desc`, returns next pos or 0 on error.
+fn st_parse_tensor_obj(buf: u64, pos: u64, end_p: u64, out_desc: u64) cap(io) -> u64 =
+    buf pair: [u64; 2]
+    buf vtmp: [u64; 1]
+    let p: u64 = st_skip_ws(buf, pos, end_p)
+    if p >= end_p or ptr_read_u8(buf + p) != 123 { return 0 }
+    p = p + 1
+
+    let dtype: u64 = 0
+    let ndims: u64 = 0
+    let d0: u64 = 1
+    let d1: u64 = 1
+    let d2: u64 = 1
+    let d3: u64 = 1
+    let off_s: u64 = 0
+    let off_e: u64 = 0
+    let has_offs: u64 = 0
+
+    loop {
+        p = st_skip_ws(buf, p, end_p)
+        if p >= end_p { return 0 }
+        if ptr_read_u8(buf + p) == 125 {
+            p = p + 1
+            break
+        }
+        p = st_parse_str(buf, p, end_p, ptr_of(pair))
+        if p == 0 { return 0 }
+        let k_off: u64 = pair[0]
+        let k_len: u64 = pair[1]
+        p = st_skip_ws(buf, p, end_p)
+        if p >= end_p or ptr_read_u8(buf + p) != 58 { return 0 }
+        p = st_skip_ws(buf, p + 1, end_p)
+
+        if st_str_eq(buf + k_off, k_len, ptr_of(ST_K_DTYPE), ST_K_DTYPE.len) == 1 {
+            p = st_parse_str(buf, p, end_p, ptr_of(pair))
+            if p == 0 { return 0 }
+            dtype = u64(st_dtype_from_str(buf + pair[0], pair[1]))
+        } else if st_str_eq(buf + k_off, k_len, ptr_of(ST_K_SHAPE), ST_K_SHAPE.len) == 1 {
+            if p >= end_p or ptr_read_u8(buf + p) != 91 { return 0 }
+            p = p + 1
+            ndims = 0
+            loop {
+                p = st_skip_ws(buf, p, end_p)
+                if p >= end_p { return 0 }
+                if ptr_read_u8(buf + p) == 93 { p = p + 1; break }
+                p = st_parse_u64(buf, p, end_p, ptr_of(vtmp))
+                if p == 0 { return 0 }
+                let dv: u64 = vtmp[0]
+                if ndims == 0 { d0 = dv }
+                else if ndims == 1 { d1 = dv }
+                else if ndims == 2 { d2 = dv }
+                else if ndims == 3 { d3 = dv }
+                ndims = ndims + 1
+                p = st_skip_ws(buf, p, end_p)
+                if p < end_p and ptr_read_u8(buf + p) == 44 { p = p + 1 }
+            }
+        } else if st_str_eq(buf + k_off, k_len, ptr_of(ST_K_OFFS), ST_K_OFFS.len) == 1 {
+            if p >= end_p or ptr_read_u8(buf + p) != 91 { return 0 }
+            p = st_parse_u64(buf, p + 1, end_p, ptr_of(vtmp))
+            if p == 0 { return 0 }
+            off_s = vtmp[0]
+            p = st_skip_ws(buf, p, end_p)
+            if p >= end_p or ptr_read_u8(buf + p) != 44 { return 0 }
+            p = st_parse_u64(buf, p + 1, end_p, ptr_of(vtmp))
+            if p == 0 { return 0 }
+            off_e = vtmp[0]
+            p = st_skip_ws(buf, p, end_p)
+            if p >= end_p or ptr_read_u8(buf + p) != 93 { return 0 }
+            p = p + 1
+            has_offs = 1
+        } else {
+            p = st_skip_val(buf, p, end_p)
+            if p == 0 { return 0 }
+        }
+        p = st_skip_ws(buf, p, end_p)
+        if p < end_p and ptr_read_u8(buf + p) == 44 { p = p + 1 }
+    }
+    if has_offs == 0 { return 0 }
+    _ = ptr_write_u64(out_desc + 0,  dtype)
+    _ = ptr_write_u64(out_desc + 8,  ndims)
+    _ = ptr_write_u64(out_desc + 16, d0)
+    _ = ptr_write_u64(out_desc + 24, d1)
+    _ = ptr_write_u64(out_desc + 32, d2)
+    _ = ptr_write_u64(out_desc + 40, d3)
+    _ = ptr_write_u64(out_desc + 48, off_s)
+    _ = ptr_write_u64(out_desc + 56, off_e)
+    p
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Copy `mmap` Safetensors Open, Parse & O(1) Lookup
+// ---------------------------------------------------------------------------
+
+fn st_close() cap(io) -> u64 =
+    if st_file[3] == 1 {
+        if st_file[0] != 0 and st_file[1] > 0 {
+            _ = sys_munmap(st_file[0], st_file[1])
+        }
+        if st_file[2] != 0 {
+            _ = sys_close(i64(st_file[2]))
+        }
+        st_file[0] = 0; st_file[1] = 0; st_file[2] = 0
+        st_file[3] = 0; st_file[4] = 0; st_file[5] = 0
+    }
+    0
+
+fn st_open_and_parse(path_cstr: u64) cap(io) -> i64 =
+    _ = st_close()
+    for i in 0..8192 { st_t_ht[i] = 0 }
+
+    let fd: i64 = sys_open_file(path_cstr, 0, 0)
+    if fd < 0 { return -1 }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 10 { _ = sys_close(fd); return -2 }
+    let fsz: u64 = u64(fsz_i)
+    let mapped: i64 = sys_mmap_ro_file(fd, fsz)
+    if mapped < 0 { _ = sys_close(fd); return -3 }
+    let base: u64 = u64(mapped)
+    st_file[0] = base
+    st_file[1] = fsz
+    st_file[2] = u64(fd)
+    st_file[3] = 1
+
+    let hdr_len: u64 = ptr_read_u64(base)
+    if hdr_len > 104857600 or st_range_ok(8, hdr_len, fsz) == 0 {
+        _ = st_close()
+        return -4
+    }
+    st_file[4] = hdr_len
+    let data_base: u64 = 8 + hdr_len
+    let hdr_buf: u64 = base + 8
+
+    buf pair: [u64; 2]
+    buf desc: [u64; 8]
+    let p: u64 = st_skip_ws(hdr_buf, 0, hdr_len)
+    if p >= hdr_len or ptr_read_u8(hdr_buf + p) != 123 { _ = st_close(); return -5 }
+    p = p + 1
+
+    let n_t: u64 = 0
+    loop {
+        p = st_skip_ws(hdr_buf, p, hdr_len)
+        if p >= hdr_len { _ = st_close(); return -6 }
+        if ptr_read_u8(hdr_buf + p) == 125 { break }
+        p = st_parse_str(hdr_buf, p, hdr_len, ptr_of(pair))
+        if p == 0 { _ = st_close(); return -7 }
+        let name_off: u64 = pair[0]
+        let name_len: u64 = pair[1]
+        p = st_skip_ws(hdr_buf, p, hdr_len)
+        if p >= hdr_len or ptr_read_u8(hdr_buf + p) != 58 { _ = st_close(); return -8 }
+        p = st_skip_ws(hdr_buf, p + 1, hdr_len)
+
+        if st_str_eq(hdr_buf + name_off, name_len, ptr_of(ST_K_META), ST_K_META.len) == 1 {
+            p = st_skip_val(hdr_buf, p, hdr_len)
+            if p == 0 { _ = st_close(); return -9 }
+        } else {
+            if n_t >= 4096 { _ = st_close(); return -10 }
+            p = st_parse_tensor_obj(hdr_buf, p, hdr_len, ptr_of(desc))
+            if p == 0 { _ = st_close(); return -11 }
+            let start_o: u64 = desc[6]
+            let end_o: u64 = desc[7]
+            if st_span_ok(data_base, start_o, end_o, fsz) == 0 { _ = st_close(); return -12 }
+
+            st_t_noff[n_t] = 8 + name_off
+            st_t_nlen[n_t] = name_len
+            st_t_dtype[n_t] = u32(desc[0])
+            st_t_ndims[n_t] = u32(desc[1])
+            st_t_d0[n_t] = desc[2]
+            st_t_d1[n_t] = desc[3]
+            st_t_d2[n_t] = desc[4]
+            st_t_d3[n_t] = desc[5]
+            st_t_start[n_t] = data_base + start_o
+            st_t_end[n_t] = data_base + end_o
+
+            let h: u64 = hash_bytes64(hdr_buf + name_off, name_len)
+            st_t_hash[n_t] = h
+            let slot: u64 = h & 8191
+            loop {
+                if st_t_ht[slot] == 0 {
+                    st_t_ht[slot] = u32(n_t + 1)
+                    break
+                }
+                slot = (slot + 1) & 8191
+            }
+            n_t = n_t + 1
+        }
+        p = st_skip_ws(hdr_buf, p, hdr_len)
+        if p < hdr_len and ptr_read_u8(hdr_buf + p) == 44 { p = p + 1 }
+    }
+    st_file[5] = n_t
+    0
+
+fn st_tensor_count() with Inline cap(io) -> u64 = st_file[5]
+
+fn st_find_tensor(name_ptr: u64, name_len: u64) cap(io) -> i64 =
+    let base: u64 = st_file[0]
+    if base == 0 { return -1 }
+    let h: u64 = hash_bytes64(name_ptr, name_len)
+    let slot: u64 = h & 8191
+    let probes: u64 = 0
+    loop {
+        if probes >= 8192 { break }
+        let ent: u32 = st_t_ht[slot]
+        if ent == 0 { return -1 }
+        let idx: u64 = u64(ent - 1)
+        if st_t_hash[idx] == h and st_t_nlen[idx] == name_len {
+            if mem_eq(base + st_t_noff[idx], name_ptr, name_len) == 1 {
+                return i64(idx)
+            }
+        }
+        slot = (slot + 1) & 8191
+        probes = probes + 1
+    }
+    -1
+
+fn st_tensor_ptr(idx: u64) with Inline cap(io) -> u64 =
+    if idx < st_file[5] { st_file[0] + st_t_start[idx] } else { 0 }
+
+fn st_tensor_dtype(idx: u64) with Inline cap(io) -> u64 =
+    if idx < st_file[5] { u64(st_t_dtype[idx]) } else { 0 }
+
+fn st_tensor_ndims(idx: u64) with Inline cap(io) -> u64 =
+    if idx < st_file[5] { u64(st_t_ndims[idx]) } else { 0 }
+
+fn st_tensor_dim(idx: u64, d: u64) with Inline cap(io) -> u64 =
+    if idx >= st_file[5] { 0 }
+    else if d == 0 { st_t_d0[idx] }
+    else if d == 1 { st_t_d1[idx] }
+    else if d == 2 { st_t_d2[idx] }
+    else if d == 3 { st_t_d3[idx] }
+    else { 1 }
+
+fn st_tensor_nbytes(idx: u64) with Inline cap(io) -> u64 =
+    if idx < st_file[5] { st_t_end[idx] - st_t_start[idx] } else { 0 }
+
+// Stateless zero-copy lookup in any mapped safetensors buffer (for Multi-LoRA adapters).
+// Writes `[abs_ptr, nbytes, dtype, ndims, d0, d1, d2, d3]` into `out_info` (8x u64).
+// Returns 1 if found and bounds-valid, 0 otherwise.
+fn st_find_tensor_in_mem(base: u64, fsz: u64, name_ptr: u64, name_len: u64, out_info: u64) cap(io) -> u64 =
+    if fsz < 10 { return 0 }
+    let hdr_len: u64 = ptr_read_u64(base)
+    if hdr_len > 104857600 or st_range_ok(8, hdr_len, fsz) == 0 { return 0 }
+    let data_base: u64 = 8 + hdr_len
+    let hdr_buf: u64 = base + 8
+
+    buf pair: [u64; 2]
+    buf desc: [u64; 8]
+    let p: u64 = st_skip_ws(hdr_buf, 0, hdr_len)
+    if p >= hdr_len or ptr_read_u8(hdr_buf + p) != 123 { return 0 }
+    p = p + 1
+
+    loop {
+        p = st_skip_ws(hdr_buf, p, hdr_len)
+        if p >= hdr_len or ptr_read_u8(hdr_buf + p) == 125 { break }
+        p = st_parse_str(hdr_buf, p, hdr_len, ptr_of(pair))
+        if p == 0 { return 0 }
+        let k_off: u64 = pair[0]
+        let k_len: u64 = pair[1]
+        p = st_skip_ws(hdr_buf, p, hdr_len)
+        if p >= hdr_len or ptr_read_u8(hdr_buf + p) != 58 { return 0 }
+        p = st_skip_ws(hdr_buf, p + 1, hdr_len)
+
+        if st_str_eq(hdr_buf + k_off, k_len, name_ptr, name_len) == 1 {
+            let np: u64 = st_parse_tensor_obj(hdr_buf, p, hdr_len, ptr_of(desc))
+            if np == 0 { return 0 }
+            let s0: u64 = desc[6]
+            let e0: u64 = desc[7]
+            if st_span_ok(data_base, s0, e0, fsz) == 0 { return 0 }
+            _ = ptr_write_u64(out_info + 0,  base + data_base + s0)
+            _ = ptr_write_u64(out_info + 8,  e0 - s0)
+            _ = ptr_write_u64(out_info + 16, desc[0])
+            _ = ptr_write_u64(out_info + 24, desc[1])
+            _ = ptr_write_u64(out_info + 32, desc[2])
+            _ = ptr_write_u64(out_info + 40, desc[3])
+            _ = ptr_write_u64(out_info + 48, desc[4])
+            _ = ptr_write_u64(out_info + 56, desc[5])
+            return 1
+        }
+        p = st_skip_val(hdr_buf, p, hdr_len)
+        if p == 0 { return 0 }
+        p = st_skip_ws(hdr_buf, p, hdr_len)
+        if p < hdr_len and ptr_read_u8(hdr_buf + p) == 44 { p = p + 1 }
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. Hugging Face `config.json` Parser
+// ---------------------------------------------------------------------------
+
+fn hf_model_type_id(p: u64, n: u64) cap(io) -> u64 =
+    if st_str_eq(p, n, ptr_of(HF_M_LLAMA), HF_M_LLAMA.len) == 1 { 1 }
+    else if st_str_eq(p, n, ptr_of(HF_M_QWEN2), HF_M_QWEN2.len) == 1 { 2 }
+    else if st_str_eq(p, n, ptr_of(HF_M_QWEN3M), HF_M_QWEN3M.len) == 1 { 3 }
+    else if st_str_eq(p, n, ptr_of(HF_M_MISTRAL), HF_M_MISTRAL.len) == 1 { 4 }
+    else if st_str_eq(p, n, ptr_of(HF_M_MIXTRAL), HF_M_MIXTRAL.len) == 1 { 5 }
+    else if st_str_eq(p, n, ptr_of(HF_M_DSV3), HF_M_DSV3.len) == 1 { 6 }
+    else if st_str_eq(p, n, ptr_of(HF_M_GEMMA2), HF_M_GEMMA2.len) == 1 { 7 }
+    else if st_str_eq(p, n, ptr_of(HF_M_GEMMA3), HF_M_GEMMA3.len) == 1 { 8 }
+    else if st_str_eq(p, n, ptr_of(HF_M_PHI3), HF_M_PHI3.len) == 1 { 9 }
+    else if st_str_eq(p, n, ptr_of(HF_M_PHI4), HF_M_PHI4.len) == 1 { 10 }
+    else if st_str_eq(p, n, ptr_of(HF_M_LLAVA), HF_M_LLAVA.len) == 1 { 11 }
+    else if st_str_eq(p, n, ptr_of(HF_M_Q2VL), HF_M_Q2VL.len) == 1 { 12 }
+    else { 99 }
+
+fn hf_config_parse_buf(buf: u64, len: u64) cap(io) -> i64 =
+    for i in 0..32 { hf_cfg[i] = 0 }
+    hf_cfg[7] = 0x461C4000   // default rope_theta = 10000.0f
+    hf_cfg[8] = 0x3727C5AC   // default rms_norm_eps = 1e-5f
+
+    buf pair: [u64; 2]
+    buf vtmp: [u64; 1]
+    let p: u64 = st_skip_ws(buf, 0, len)
+    if p >= len or ptr_read_u8(buf + p) != 123 { return -1 }
+    p = p + 1
+
+    loop {
+        p = st_skip_ws(buf, p, len)
+        if p >= len { return -2 }
+        if ptr_read_u8(buf + p) == 125 { break }
+        p = st_parse_str(buf, p, len, ptr_of(pair))
+        if p == 0 { return -3 }
+        let kp: u64 = buf + pair[0]
+        let kn: u64 = pair[1]
+        p = st_skip_ws(buf, p, len)
+        if p >= len or ptr_read_u8(buf + p) != 58 { return -4 }
+        p = st_skip_ws(buf, p + 1, len)
+        if p >= len { return -5 }
+
+        let vc: u64 = u64(ptr_read_u8(buf + p))
+        // Handle `null` cleanly for any optional field
+        if vc == 110 {
+            p = st_skip_val(buf, p, len)
+        } else if st_str_eq(kp, kn, ptr_of(HF_K_MTYPE), HF_K_MTYPE.len) == 1 and vc == 34 {
+            p = st_parse_str(buf, p, len, ptr_of(pair))
+            if p == 0 { return -6 }
+            hf_cfg[0] = hf_model_type_id(buf + pair[0], pair[1])
+        } else if st_str_eq(kp, kn, ptr_of(HF_K_ROPE), HF_K_ROPE.len) == 1 {
+            p = st_parse_f32_bits(buf, p, len, ptr_of(vtmp)); if p == 0 { return -7 }; hf_cfg[7] = vtmp[0]
+        } else if st_str_eq(kp, kn, ptr_of(HF_K_EPS), HF_K_EPS.len) == 1 {
+            p = st_parse_f32_bits(buf, p, len, ptr_of(vtmp)); if p == 0 { return -7 }; hf_cfg[8] = vtmp[0]
+        } else if st_str_eq(kp, kn, ptr_of(HF_K_ASCAP), HF_K_ASCAP.len) == 1 {
+            p = st_parse_f32_bits(buf, p, len, ptr_of(vtmp)); if p == 0 { return -7 }; hf_cfg[12] = vtmp[0]
+        } else if st_str_eq(kp, kn, ptr_of(HF_K_FSCAP), HF_K_FSCAP.len) == 1 {
+            p = st_parse_f32_bits(buf, p, len, ptr_of(vtmp)); if p == 0 { return -7 }; hf_cfg[13] = vtmp[0]
+        } else if vc >= 48 and vc <= 57 {
+            let np: u64 = st_parse_u64(buf, p, len, ptr_of(vtmp))
+            if np == 0 { return -8 }
+            let iv: u64 = vtmp[0]
+            if st_str_eq(kp, kn, ptr_of(HF_K_HIDDEN), HF_K_HIDDEN.len) == 1 { hf_cfg[1] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_INTER), HF_K_INTER.len) == 1 { hf_cfg[2] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_LAYERS), HF_K_LAYERS.len) == 1 { hf_cfg[3] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_HEADS), HF_K_HEADS.len) == 1 { hf_cfg[4] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_KVHEADS), HF_K_KVHEADS.len) == 1 { hf_cfg[5] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_VOCAB), HF_K_VOCAB.len) == 1 { hf_cfg[6] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_EXP), HF_K_EXP.len) == 1 or st_str_eq(kp, kn, ptr_of(HF_K_REXP), HF_K_REXP.len) == 1 { hf_cfg[9] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_TOPK), HF_K_TOPK.len) == 1 { hf_cfg[10] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_SWIN), HF_K_SWIN.len) == 1 { hf_cfg[11] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_KVLR), HF_K_KVLR.len) == 1 { hf_cfg[14] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_QLR), HF_K_QLR.len) == 1 { hf_cfg[15] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_MAXPOS), HF_K_MAXPOS.len) == 1 { hf_cfg[16] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_HDIM), HF_K_HDIM.len) == 1 { hf_cfg[17] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_QKROPE), HF_K_QKROPE.len) == 1 { hf_cfg[18] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_QKNOPE), HF_K_QKNOPE.len) == 1 { hf_cfg[19] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_VHDIM), HF_K_VHDIM.len) == 1 { hf_cfg[20] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_SHEXP), HF_K_SHEXP.len) == 1 { hf_cfg[21] = iv }
+            else if st_str_eq(kp, kn, ptr_of(HF_K_MOEINT), HF_K_MOEINT.len) == 1 { hf_cfg[22] = iv }
+            // Skip any trailing fractional/exponent characters on ignored numeric fields
+            p = st_skip_val(buf, p, len)
+        } else {
+            p = st_skip_val(buf, p, len)
+        }
+        if p == 0 { return -9 }
+        p = st_skip_ws(buf, p, len)
+        if p < len and ptr_read_u8(buf + p) == 44 { p = p + 1 }
+    }
+    if hf_cfg[5] == 0 { hf_cfg[5] = hf_cfg[4] }
+    if hf_cfg[17] == 0 and hf_cfg[4] > 0 { hf_cfg[17] = hf_cfg[1] / hf_cfg[4] }
+    0
+
+fn hf_config_parse_file(path_cstr: u64) cap(io) -> i64 =
+    let fd: i64 = sys_open_file(path_cstr, 0, 0)
+    if fd < 0 { return -1 }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i <= 0 or fsz_i > 16777216 { _ = sys_close(fd); return -2 }
+    let fsz: u64 = u64(fsz_i)
+    let mapped: i64 = sys_mmap_ro_file(fd, fsz)
+    if mapped < 0 { _ = sys_close(fd); return -3 }
+    let rc: i64 = hf_config_parse_buf(u64(mapped), fsz)
+    _ = sys_munmap(u64(mapped), fsz)
+    _ = sys_close(fd)
+    rc

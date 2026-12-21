@@ -1,0 +1,381 @@
+// ===========================================================================
+// Velvet-LLM Zero-Alloc Continuous-Batching Scheduler (`src/scheduler.vlv`)
+// ---------------------------------------------------------------------------
+// Expects `std/linux.vlv`, `std/arena.vlv`, `src/io_util.vlv`,
+// `src/paged_kv_proof.vlv`, and `src/paged_kv.vlv`.
+//
+// Features:
+//   - Wall-1 proved pure scheduling invariants (`sched_chunk_tokens`,
+//     `sched_queue_conserved`).
+//   - Zero heap allocation: fixed 512-slot request pool in cache-line-aligned
+//     `.bss` with O(1) intrusive doubly-linked `WAITING`, `RUNNING`, and
+//     `PREEMPTED` queues + O(1) free slot stack.
+//   - Chunked prefill token budget (`token_budget` per iteration): mixes decode
+//     tokens and chunked prefill slices in the exact same iteration batch!
+//   - Automatic KV-block allocation, prefix-cache hit skipping, OOM preemption
+//     with clean recompute resume, and `<1 µs/step` target latency!
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Pure Wall-1 Proved Scheduler Core
+// ---------------------------------------------------------------------------
+
+// Compute prefill chunk size bounded strictly by both remaining prompt and token budget.
+fn sched_chunk_tokens(rem_prompt: u64 in 0..1048576, budget: u64 in 0..1048576) -> u64
+    ensures result <= rem_prompt and result <= budget
+=
+    if rem_prompt < budget { rem_prompt } else { budget }
+
+// Verify request slot conservation across queues + freelist.
+fn sched_queue_conserved(w: u64 in 0..512, r: u64 in 0..512, p: u64 in 0..512, f: u64 in 0..512, qcap: u64 in 1..512) -> u64
+    ensures result <= 1
+=
+    if w + r + p + f == qcap { 1 } else { 0 }
+
+law sched_chunk_zero_when_budget_zero(rem: u64 in 0..1048576):
+    sched_chunk_tokens(rem, 0) == 0
+
+law sched_chunk_positive_when_both_positive(rem: u64 in 1..1048576, bud: u64 in 1..1048576):
+    sched_chunk_tokens(rem, bud) >= 1
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Alloc Request Pool & Intrusive Queues (Capacity = 512 requests)
+// ---------------------------------------------------------------------------
+
+// Queue indices: 0 = WAITING, 1 = RUNNING, 2 = PREEMPTED
+// Sentinel for NONE = 512
+state sched_q_head:  [u32; 4].align(64)
+state sched_q_tail:  [u32; 4].align(64)
+state sched_q_len:   [u64; 4].align(64)
+
+// Free slot stack & scheduler stats:
+//   sched_meta[0] = free_top
+//   sched_meta[1] = max_batch_seqs (default 64)
+//   sched_meta[2] = total_steps
+//   sched_meta[3] = total_admitted
+//   sched_meta[4] = total_completed
+//   sched_meta[5] = total_preemptions
+//   sched_meta[6] = total_resumes
+//   sched_meta[7] = total_prefix_toks_saved
+state sched_meta:      [u64; 16].align(64)
+state sched_free_stk:  [u32; 512].align(64)
+
+// Per-request SoA fields (512 slots; cache-friendly hot scans)
+state req_id:          [u64; 512].align(64)
+state req_tenant:      [u64; 512].align(64)
+state req_prompt_ptr:  [u64; 512].align(64)
+state req_prompt_len:  [u32; 512].align(64)
+state req_prompt_done: [u32; 512].align(64)
+state req_gen_len:     [u32; 512].align(64)
+state req_max_new:     [u32; 512].align(64)
+state req_priority:    [u32; 512].align(64)
+state req_state:       [u8; 512].align(64)    // 0=FREE, 1=WAITING, 2=RUNNING, 3=PREEMPTED
+state req_seq_id:      [i32; 512].align(64)   // -1 if no KV seq bound
+state req_q_prev:      [u32; 512].align(64)   // 512 = NONE
+state req_q_next:      [u32; 512].align(64)   // 512 = NONE
+
+// Output BatchPlan for the current iteration (max 256 active items/step)
+//   batch_hdr[0] = n_items
+//   batch_hdr[1] = total_tokens
+//   batch_hdr[2] = n_decode
+//   batch_hdr[3] = n_prefill
+state batch_hdr:       [u64; 8].align(64)
+state batch_req_slot:  [u32; 256].align(64)
+state batch_seq_id:    [u32; 256].align(64)
+state batch_tok_start: [u32; 256].align(64)
+state batch_tok_cnt:   [u32; 256].align(64)
+state batch_is_pref:   [u8; 256].align(64)
+
+// ---------------------------------------------------------------------------
+// 3. O(1) Queue Primitives & Init
+// ---------------------------------------------------------------------------
+
+fn sched_init(max_batch_seqs: u64) cap(io) -> u64 =
+    for i in 0..4 {
+        sched_q_head[i] = 512
+        sched_q_tail[i] = 512
+        sched_q_len[i] = 0
+    }
+    for i in 0..16 { sched_meta[i] = 0 }
+    sched_meta[0] = 512
+    sched_meta[1] = if max_batch_seqs == 0 { 64 } else if max_batch_seqs > 256 { 256 } else { max_batch_seqs }
+    for i in 0..8 { batch_hdr[i] = 0 }
+
+    let i: u64 = 0
+    loop {
+        if i >= 512 { break }
+        sched_free_stk[i] = u32(511 - i)
+        req_state[i] = 0
+        req_seq_id[i] = -1
+        req_q_prev[i] = 512
+        req_q_next[i] = 512
+        i = i + 1
+    }
+    512
+
+fn sched_q_push_tail(q: u64, slot: u64) with Inline cap(io) -> u64 =
+    let tail: u64 = u64(sched_q_tail[q])
+    req_q_prev[slot] = u32(tail)
+    req_q_next[slot] = 512
+    if tail < 512 {
+        req_q_next[tail] = u32(slot)
+    } else {
+        sched_q_head[q] = u32(slot)
+    }
+    sched_q_tail[q] = u32(slot)
+    sched_q_len[q] = sched_q_len[q] + 1
+    1
+
+fn sched_q_remove(q: u64, slot: u64) with Inline cap(io) -> u64 =
+    let pr: u64 = u64(req_q_prev[slot])
+    let nx: u64 = u64(req_q_next[slot])
+    if pr < 512 { req_q_next[pr] = u32(nx) } else { sched_q_head[q] = u32(nx) }
+    if nx < 512 { req_q_prev[nx] = u32(pr) } else { sched_q_tail[q] = u32(pr) }
+    req_q_prev[slot] = 512
+    req_q_next[slot] = 512
+    if sched_q_len[q] > 0 { sched_q_len[q] = sched_q_len[q] - 1 }
+    1
+
+fn sched_release_slot(slot: u64) with Inline cap(io) -> u64 =
+    let sid: i32 = req_seq_id[slot]
+    if sid >= 0 {
+        _ = kv_seq_free(u64(sid))
+        req_seq_id[slot] = -1
+    }
+    req_state[slot] = 0
+    let ft: u64 = sched_meta[0]
+    if ft < 512 {
+        sched_free_stk[ft] = u32(slot)
+        sched_meta[0] = ft + 1
+    }
+    1
+
+// Submit a new inference request into WAITING queue in O(1).
+// Returns slot index `0..511`, or `-1` if queue pool is full.
+fn sched_submit(rid: u64, tenant_id: u64, prompt_ptr: u64, prompt_len: u64, max_new: u64, priority: u64) cap(io) -> i64 =
+    if tenant_id == 0 or prompt_len == 0 or prompt_len > 8192 { return -1 }
+    let ft: u64 = sched_meta[0]
+    if ft == 0 { return -1 }
+    let nft: u64 = ft - 1
+    sched_meta[0] = nft
+    let slot: u64 = u64(sched_free_stk[nft])
+
+    req_id[slot] = rid
+    req_tenant[slot] = tenant_id
+    req_prompt_ptr[slot] = prompt_ptr
+    req_prompt_len[slot] = u32(prompt_len)
+    req_prompt_done[slot] = 0
+    req_gen_len[slot] = 0
+    req_max_new[slot] = u32(max_new)
+    req_priority[slot] = u32(priority)
+    req_state[slot] = 1
+    req_seq_id[slot] = -1
+    _ = sched_q_push_tail(0, slot)
+    i64(slot)
+
+// Preempt the most-recently-admitted running request (excluding `protect_slot`).
+// Frees its KV blocks immediately and moves it to PREEMPTED queue.
+fn sched_preempt_victim(protect_slot: u64) cap(io) -> u64 =
+    let cur: u64 = u64(sched_q_tail[1])
+    loop {
+        if cur >= 512 { return 0 }
+        if cur != protect_slot {
+            _ = sched_q_remove(1, cur)
+            let sid: i32 = req_seq_id[cur]
+            if sid >= 0 {
+                _ = kv_seq_free(u64(sid))
+                req_seq_id[cur] = -1
+            }
+            req_prompt_done[cur] = 0
+            req_state[cur] = 3
+            _ = sched_q_push_tail(2, cur)
+            sched_meta[5] = sched_meta[5] + 1
+            return 1
+        }
+        cur = u64(req_q_prev[cur])
+    }
+    0
+
+fn sched_emit_item(slot: u64, seq_id: u64, tok_start: u64, tok_cnt: u64, is_prefill: u8) with Inline cap(io) -> u64 =
+    let n: u64 = batch_hdr[0]
+    if n >= 256 { return 0 }
+    batch_req_slot[n] = u32(slot)
+    batch_seq_id[n] = u32(seq_id)
+    batch_tok_start[n] = u32(tok_start)
+    batch_tok_cnt[n] = u32(tok_cnt)
+    batch_is_pref[n] = is_prefill
+    batch_hdr[0] = n + 1
+    batch_hdr[1] = batch_hdr[1] + tok_cnt
+    if is_prefill == 1 {
+        batch_hdr[3] = batch_hdr[3] + 1
+    } else {
+        batch_hdr[2] = batch_hdr[2] + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 4. Iteration-Level Continuous-Batching Step (`sched_step`)
+// ---------------------------------------------------------------------------
+
+fn sched_step(token_budget: u64) cap(io) -> u64 =
+    batch_hdr[0] = 0
+    batch_hdr[1] = 0
+    batch_hdr[2] = 0
+    batch_hdr[3] = 0
+    let bud: u64 = if token_budget > 1048576 { 1048576 } else { token_budget }
+    sched_meta[2] = sched_meta[2] + 1
+
+    // Phase 1: Running requests (completions, decode tokens, ongoing chunked prefill)
+    let cur: u64 = u64(sched_q_head[1])
+    loop {
+        if cur >= 512 { break }
+        let nxt: u64 = u64(req_q_next[cur])
+        let plen: u64 = u64(req_prompt_len[cur])
+        let pdone: u64 = u64(req_prompt_done[cur])
+        let glen: u64 = u64(req_gen_len[cur])
+        let mnew: u64 = u64(req_max_new[cur])
+
+        if pdone >= plen and glen >= mnew {
+            // Request finished! Release KV blocks & slot.
+            _ = sched_q_remove(1, cur)
+            _ = sched_release_slot(cur)
+            sched_meta[4] = sched_meta[4] + 1
+        } else if bud > 0 and batch_hdr[0] < 256 {
+            let sid: u64 = u64(req_seq_id[cur])
+            if pdone >= plen {
+                // Decode step: 1 token
+                let target_toks: u64 = plen + glen + 1
+                let ok: u64 = kv_seq_ensure_blocks(sid, target_toks)
+                if ok == 0 {
+                    // OOM: preempt victim(s) until block is available
+                    loop {
+                        if sched_preempt_victim(cur) == 0 { break }
+                        ok = kv_seq_ensure_blocks(sid, target_toks)
+                        if ok == 1 { break }
+                    }
+                    // Reload `nxt` in case `nxt` was preempted
+                    nxt = u64(req_q_next[cur])
+                }
+                if ok == 1 {
+                    _ = sched_emit_item(cur, sid, plen + glen, 1, 0)
+                    bud = bud - 1
+                }
+            } else {
+                // Continue chunked prefill
+                let rem: u64 = plen - pdone
+                let chunk: u64 = sched_chunk_tokens(rem, bud)
+                if chunk > 0 {
+                    let ok: u64 = kv_seq_ensure_blocks(sid, pdone + chunk)
+                    if ok == 1 {
+                        _ = sched_emit_item(cur, sid, pdone, chunk, 1)
+                        bud = bud - chunk
+                    }
+                }
+            }
+        }
+        cur = nxt
+    }
+
+    // Phase 2: Resume PREEMPTED requests before admitting new WAITING requests
+    let max_b: u64 = sched_meta[1]
+    loop {
+        if bud == 0 or sched_q_len[1] >= max_b or batch_hdr[0] >= 256 { break }
+        let pslot: u64 = u64(sched_q_head[2])
+        if pslot >= 512 { break }
+        let plen: u64 = u64(req_prompt_len[pslot])
+        let glen: u64 = u64(req_gen_len[pslot])
+        let total_recomp: u64 = plen + glen
+        let chunk: u64 = sched_chunk_tokens(total_recomp, bud)
+        let need_blks: u64 = (chunk + 15) / 16
+        if kv_available_blocks() < need_blks { break }
+
+        let sid_i: i64 = kv_seq_alloc(req_tenant[pslot])
+        if sid_i < 0 { break }
+        let sid: u64 = u64(sid_i)
+        if kv_seq_ensure_blocks(sid, chunk) == 0 {
+            _ = kv_seq_free(sid)
+            break
+        }
+        _ = sched_q_remove(2, pslot)
+        req_seq_id[pslot] = i32(sid)
+        req_state[pslot] = 2
+        _ = sched_q_push_tail(1, pslot)
+        _ = sched_emit_item(pslot, sid, 0, chunk, 1)
+        bud = bud - chunk
+        sched_meta[6] = sched_meta[6] + 1
+    }
+
+    // Phase 3: Admit WAITING requests with Radix Prefix-Cache hit skipping + chunked prefill
+    loop {
+        if bud == 0 or sched_q_len[1] >= max_b or batch_hdr[0] >= 256 { break }
+        let wslot: u64 = u64(sched_q_head[0])
+        if wslot >= 512 { break }
+
+        let sid_i: i64 = kv_seq_alloc(req_tenant[wslot])
+        if sid_i < 0 { break }
+        let sid: u64 = u64(sid_i)
+
+        let plen: u64 = u64(req_prompt_len[wslot])
+        let pptr: u64 = req_prompt_ptr[wslot]
+        let matched: u64 = 0
+        if pptr != 0 and plen >= 16 {
+            matched = kv_seq_attach_prefix(sid, pptr, plen)
+            // Keep at least 1 uncached token so first logits are computed
+            if matched >= plen and plen > 0 { matched = plen - 1 }
+        }
+        let rem: u64 = plen - matched
+        let chunk: u64 = sched_chunk_tokens(rem, bud)
+        if chunk == 0 {
+            _ = kv_seq_free(sid)
+            break
+        }
+        if kv_seq_ensure_blocks(sid, matched + chunk) == 0 {
+            _ = kv_seq_free(sid)
+            break
+        }
+
+        _ = sched_q_remove(0, wslot)
+        req_seq_id[wslot] = i32(sid)
+        req_prompt_done[wslot] = u32(matched)
+        req_state[wslot] = 2
+        _ = sched_q_push_tail(1, wslot)
+        _ = sched_emit_item(wslot, sid, matched, chunk, 1)
+        bud = bud - chunk
+        sched_meta[3] = sched_meta[3] + 1
+        sched_meta[7] = sched_meta[7] + matched
+    }
+
+    batch_hdr[0]
+
+// Advance progress of every request in the current BatchPlan and commit full
+// 16-token prefix blocks into `paged_kv`'s radix cache.
+fn sched_commit_step() cap(io) -> u64 =
+    let n: u64 = batch_hdr[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let slot: u64 = u64(batch_req_slot[i])
+        let sid: u64 = u64(batch_seq_id[i])
+        let cnt: u64 = u64(batch_tok_cnt[i])
+        let is_p: u8 = batch_is_pref[i]
+        if is_p == 1 {
+            let npd: u64 = u64(req_prompt_done[slot]) + cnt
+            let plen: u64 = u64(req_prompt_len[slot])
+            req_prompt_done[slot] = u32(if npd > plen { plen } else { npd })
+            let pptr: u64 = req_prompt_ptr[slot]
+            if pptr != 0 and npd >= 16 {
+                _ = kv_seq_commit_prefix(sid, pptr, if npd > plen { plen } else { npd })
+            }
+            // If prefill just finished on this iteration, 1st generated token is sampled!
+            if npd >= plen {
+                req_gen_len[slot] = req_gen_len[slot] + 1
+            }
+        } else {
+            req_gen_len[slot] = req_gen_len[slot] + u32(cnt)
+        }
+        i = i + 1
+    }
+    n
+
+fn sched_conservation_ok() cap(io) -> u64 =
+    sched_queue_conserved(sched_q_len[0], sched_q_len[1], sched_q_len[2], sched_meta[0], 512)

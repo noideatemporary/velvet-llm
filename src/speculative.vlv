@@ -1,0 +1,671 @@
+// ===========================================================================
+// Velvet-LLM Live Leviathan/Chen Speculative Decoding Engine
+// (`src/speculative.vlv`)
+// ---------------------------------------------------------------------------
+// Expects caller to include `std/linux.vlv`, `std/arena.vlv`, `std/simd.vlv`,
+// `src/io_util.vlv`, `src/gguf.vlv`, `src/tokenizer.vlv`,
+// `src/paged_kv_proof.vlv`, `src/paged_kv.vlv`, `src/threadpool.vlv`,
+// `src/kernels_cpu.vlv`, and `src/model.vlv`.
+//
+// Features:
+//   - Wall-1 SMT-proved rollback-length, KV-length, and physical-block
+//     reclamation bounds (`SoundSpecRollback` modifier + algebraic laws).
+//   - Dual-model context swap (`slot 0` = Draft, `slot 1` = Target) keeping
+//     BOTH real GGUF models simultaneously `mmap`-resident without modifying
+//     `gguf.vlv`, `model.vlv`, or `paged_kv.vlv` (~1 us swap in L1 cache!).
+//   - Exact Leviathan/Chen Speculative Decoding:
+//       * Draft model generates `K` lookahead tokens rapidly.
+//       * Target model verifies ALL `K + 1` tokens in ONE batched forward
+//         pass (`model_forward_batch(..., all_logits = 1)`), reusing weights
+//         across the verification batch!
+//       * Exact greedy verification (100% token-for-token identical to
+//         standalone Target) AND exact stochastic rejection sampling
+//         (`min(1, p(x)/q(x))` + normalized `(p - q)_+` residual resampling).
+//       * Exact KV cache rollback on BOTH Draft and Target, reclaiming
+//         excess physical 16-token KV blocks via `kv_decref_block` while
+//         preserving `kv_conservation_ok() == 1`.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 SMT-Proved Speculative Rollback & Block Reclamation Bounds
+// ---------------------------------------------------------------------------
+
+modifier SoundSpecRollback() {
+    law zero_when_all_accepted(k: u64 in 1..16):
+        proceed(k, k) == 0
+    law full_when_none_accepted(k: u64 in 1..16):
+        proceed(k, 0) == k
+    law conserves_draft_budget(k: u64 in 1..16, acc: u64 in 0..16)
+        requires acc <= k
+        : acc + proceed(k, acc) == k
+    witness partial_rollback(k: u64 in 1..16, acc: u64 in 0..16)
+        requires acc < k
+        : proceed(k, acc) > 0
+    witness full_accept_zero_rollback(k: u64 in 1..16, acc: u64 in 0..16)
+        requires acc == k
+        : proceed(k, acc) == 0
+}
+
+fn spec_rollback_count(k: u64 in 1..16, acc: u64 in 0..16) with SoundSpecRollback -> u64
+    requires acc <= k
+    ensures result <= k
+=
+    k - acc
+
+fn spec_accepted_kv_len(base_len: u64 in 0..8176, acc: u64 in 0..16, k: u64 in 1..16) -> u64
+    requires acc <= k
+    ensures result >= base_len and result <= base_len + k
+=
+    base_len + acc
+
+fn spec_blocks_for_tokens(toks: u64 in 0..8192) -> u64
+    ensures result <= 512
+=
+    if toks == 0 { 0 } else { (toks + 15) / 16 }
+
+fn spec_blocks_to_reclaim(cur_blks: u64 in 0..512, new_blks: u64 in 0..512) -> u64
+    ensures result <= cur_blks
+=
+    if cur_blks > new_blks { cur_blks - new_blks } else { 0 }
+
+law spec_reclaim_exact_remainder(cur_blks: u64 in 0..512, new_blks: u64 in 0..512)
+    requires new_blks <= cur_blks
+    : cur_blks - spec_blocks_to_reclaim(cur_blks, new_blks) == new_blks
+
+law spec_kv_len_never_exceeds_verified(base_len: u64 in 0..8176, acc: u64 in 0..16, k: u64 in 1..16)
+    requires acc <= k
+    : spec_accepted_kv_len(base_len, acc, k) + spec_rollback_count(k, acc) == base_len + k
+
+law spec_blocks_exact_multiple(b: u64 in 1..512):
+    spec_blocks_for_tokens(b * 16) == b
+
+law spec_blocks_zero_is_zero():
+    spec_blocks_for_tokens(0) == 0
+
+// ---------------------------------------------------------------------------
+// 2. Dual-Model Context Swap State (Draft = Slot 0, Target = Slot 1)
+// ---------------------------------------------------------------------------
+
+// Each slot stores 4096 u64 words (32 KB) holding all `model.vlv` &
+// `paged_kv.vlv` runtime descriptors for up to 256 physical KV blocks (4096
+// context tokens) and 4 concurrent sequences.
+const SPEC_SLOT_STRIDE: u64 = 4096
+const SPEC_MAX_KV_BLKS: u64 = 256
+
+state spec_slots:      [u64; 8192].align(64)
+state spec_draft_gguf: [u64; 4].align(64)   // saved Draft mmap (base, size, fd, loaded)
+// spec_st: [0]=loaded, [1]=active_slot (0=draft, 1=target), [2]=kv_blks, [3]=vocab, [4]=eos_id
+state spec_st:         [u64; 8].align(64)
+
+// Telemetry from the last `spec_generate_*` call:
+//   [0] = generated tokens
+//   [1] = total drafted tokens
+//   [2] = total accepted draft tokens
+//   [3] = total target forward steps
+//   [4] = total kv blocks reclaimed by rollback
+//   [5] = prefill_ns (target + draft)
+//   [6] = decode_ns (total speculative decode wall time)
+//   [7] = draft_ns
+//   [8] = target_verify_ns
+//   [9] = rollback_calls
+state spec_stats:      [u64; 16].align(64)
+
+// Verification & stochastic sampling scratch buffers
+state spec_d_toks:     [u32; 32].align(64)
+state spec_v_toks:     [u32; 32].align(64)
+state spec_v_sids:     [u32; 32].align(64)
+state spec_v_poss:     [u32; 32].align(64)
+state spec_d_probs:    [f32; 32].align(64) // saved draft probability q(d_i) for stochastic mode
+
+fn spec_copy_u64(dst: u64, src: u64, n_words: u64) with Inline cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n_words { break }
+        _ = ptr_write_u64(dst + (i << 3), ptr_read_u64(src + (i << 3)))
+        i = i + 1
+    }
+    n_words
+
+// Save all live `model.vlv` + `paged_kv.vlv` runtime state into `spec_slots[slot]`.
+fn spec_save_slot(slot: u64) cap(io) -> u64 =
+    let p: u64 = ptr_of(spec_slots) + (slot * SPEC_SLOT_STRIDE * 8)
+    let off: u64 = 0
+    // Model config & global weights & arenas & buffers
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_cfg), 24);           off = off + 24
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_glob_w), 8);         off = off + 8
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_rope_arena), 2);     off = off + 2
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_kv_arena), 2);       off = off + 2
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_act_arena), 2);      off = off + 2
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_bufs), 16);          off = off + 16
+    // 19 per-layer pointer/type tables (64 layers each)
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_attn_norm_p), 64);   off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wq_p), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wq_t), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_bq_p), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wk_p), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wk_t), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_bk_p), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wv_p), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wv_t), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_bv_p), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wo_p), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wo_t), 64);          off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_ffn_norm_p), 64);    off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wgate_p), 64);       off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wgate_t), 64);       off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wup_p), 64);         off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wup_t), 64);         off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wdown_p), 64);       off = off + 64
+    _ = spec_copy_u64(p + (off << 3), ptr_of(m_wdown_t), 64);       off = off + 64
+    // Paged KV metadata for up to SPEC_MAX_KV_BLKS (256) blocks & seqs 0..3
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_cfg), 16);          off = off + 16
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_free_stack), 128);  off = off + 128
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_refcnt), 128);      off = off + 128
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_blk_tenant), 256);  off = off + 256
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_blk_hash), 256);    off = off + 256
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_blk_pht), 128);     off = off + 128
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_lru_prev), 128);    off = off + 128
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_lru_next), 128);    off = off + 128
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_blk_in_lru), 32);   off = off + 32
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_seq_used), 1);      off = off + 1
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_seq_tenant), 4);    off = off + 4
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_seq_nblks), 2);     off = off + 2
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_seq_cached), 2);    off = off + 2
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_seq_phash), 4);     off = off + 4
+    _ = spec_copy_u64(p + (off << 3), ptr_of(kv_seq_blks), 1024);   off = off + 1024
+    off
+
+// Restore all live `model.vlv` + `paged_kv.vlv` runtime state from `spec_slots[slot]`.
+fn spec_load_slot(slot: u64) cap(io) -> u64 =
+    let p: u64 = ptr_of(spec_slots) + (slot * SPEC_SLOT_STRIDE * 8)
+    let off: u64 = 0
+    _ = spec_copy_u64(ptr_of(m_cfg), p + (off << 3), 24);           off = off + 24
+    _ = spec_copy_u64(ptr_of(m_glob_w), p + (off << 3), 8);         off = off + 8
+    _ = spec_copy_u64(ptr_of(m_rope_arena), p + (off << 3), 2);     off = off + 2
+    _ = spec_copy_u64(ptr_of(m_kv_arena), p + (off << 3), 2);       off = off + 2
+    _ = spec_copy_u64(ptr_of(m_act_arena), p + (off << 3), 2);      off = off + 2
+    _ = spec_copy_u64(ptr_of(m_bufs), p + (off << 3), 16);          off = off + 16
+    _ = spec_copy_u64(ptr_of(m_attn_norm_p), p + (off << 3), 64);   off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wq_p), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wq_t), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_bq_p), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wk_p), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wk_t), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_bk_p), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wv_p), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wv_t), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_bv_p), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wo_p), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wo_t), p + (off << 3), 64);          off = off + 64
+    _ = spec_copy_u64(ptr_of(m_ffn_norm_p), p + (off << 3), 64);    off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wgate_p), p + (off << 3), 64);       off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wgate_t), p + (off << 3), 64);       off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wup_p), p + (off << 3), 64);         off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wup_t), p + (off << 3), 64);         off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wdown_p), p + (off << 3), 64);       off = off + 64
+    _ = spec_copy_u64(ptr_of(m_wdown_t), p + (off << 3), 64);       off = off + 64
+    _ = spec_copy_u64(ptr_of(kv_cfg), p + (off << 3), 16);          off = off + 16
+    _ = spec_copy_u64(ptr_of(kv_free_stack), p + (off << 3), 128);  off = off + 128
+    _ = spec_copy_u64(ptr_of(kv_refcnt), p + (off << 3), 128);      off = off + 128
+    _ = spec_copy_u64(ptr_of(kv_blk_tenant), p + (off << 3), 256);  off = off + 256
+    _ = spec_copy_u64(ptr_of(kv_blk_hash), p + (off << 3), 256);    off = off + 256
+    _ = spec_copy_u64(ptr_of(kv_blk_pht), p + (off << 3), 128);     off = off + 128
+    _ = spec_copy_u64(ptr_of(kv_lru_prev), p + (off << 3), 128);    off = off + 128
+    _ = spec_copy_u64(ptr_of(kv_lru_next), p + (off << 3), 128);    off = off + 128
+    _ = spec_copy_u64(ptr_of(kv_blk_in_lru), p + (off << 3), 32);   off = off + 32
+    _ = spec_copy_u64(ptr_of(kv_seq_used), p + (off << 3), 1);      off = off + 1
+    _ = spec_copy_u64(ptr_of(kv_seq_tenant), p + (off << 3), 4);    off = off + 4
+    _ = spec_copy_u64(ptr_of(kv_seq_nblks), p + (off << 3), 2);     off = off + 2
+    _ = spec_copy_u64(ptr_of(kv_seq_cached), p + (off << 3), 2);    off = off + 2
+    _ = spec_copy_u64(ptr_of(kv_seq_phash), p + (off << 3), 4);     off = off + 4
+    _ = spec_copy_u64(ptr_of(kv_seq_blks), p + (off << 3), 1024);   off = off + 1024
+    off
+
+fn spec_activate(slot: u64) cap(io) -> u64 =
+    if spec_st[1] == slot { return 0 }
+    _ = spec_save_slot(spec_st[1])
+    _ = spec_load_slot(slot)
+    spec_st[1] = slot
+    1
+
+// Load BOTH Draft (`slot 0`) and Target (`slot 1`) GGUF models simultaneously!
+// Target remains active on return (with its tokenizer & vocab loaded).
+fn spec_load_models(draft_path: u64, target_path: u64, n_threads: u64, kv_blocks: u64) cap(io) -> i64 =
+    let kv_blks: u64 = if kv_blocks == 0 or kv_blocks > SPEC_MAX_KV_BLKS { SPEC_MAX_KV_BLKS } else { kv_blocks }
+
+    // 1. Load Draft model (slot 0)
+    let rc_d: i64 = model_load(draft_path, n_threads, kv_blks, 16)
+    if rc_d < 0 { return -1000 + rc_d }
+    let d_vocab: u64 = m_cfg[10]
+    _ = spec_copy_u64(ptr_of(spec_draft_gguf), ptr_of(gguf_file), 4)
+    _ = spec_save_slot(0)
+
+    // Detach Draft's live mmap & arenas so loading Target does NOT unmap Draft!
+    gguf_file[0] = 0; gguf_file[1] = 0; gguf_file[2] = 0; gguf_file[3] = 0
+    m_rope_arena[0] = 0; m_rope_arena[1] = 0
+    m_kv_arena[0] = 0;   m_kv_arena[1] = 0
+    m_act_arena[0] = 0;  m_act_arena[1] = 0
+
+    // 2. Load Target model (slot 1); its GGUF & tokenizer stay live!
+    let rc_t: i64 = model_load(target_path, n_threads, kv_blks, 16)
+    if rc_t < 0 {
+        // Clean up Draft on error
+        _ = spec_load_slot(0)
+        _ = spec_copy_u64(ptr_of(gguf_file), ptr_of(spec_draft_gguf), 4)
+        _ = model_close()
+        return -2000 + rc_t
+    }
+    let t_vocab: u64 = m_cfg[10]
+    if d_vocab != t_vocab {
+        _ = model_close()
+        _ = spec_load_slot(0)
+        _ = spec_copy_u64(ptr_of(gguf_file), ptr_of(spec_draft_gguf), 4)
+        _ = model_close()
+        return -500
+    }
+
+    _ = spec_save_slot(1)
+    spec_st[0] = 1
+    spec_st[1] = 1
+    spec_st[2] = kv_blks
+    spec_st[3] = t_vocab
+    spec_st[4] = m_cfg[16]
+    0
+
+fn spec_close() cap(io) -> u64 =
+    if spec_st[0] == 0 { return 0 }
+    // Close Target (slot 1) first while its gguf_file is live
+    _ = spec_activate(1)
+    _ = model_close()
+    // Restore Draft (slot 0) + its saved gguf_file and close cleanly
+    _ = spec_load_slot(0)
+    _ = spec_copy_u64(ptr_of(gguf_file), ptr_of(spec_draft_gguf), 4)
+    _ = model_close()
+    for i in 0..4 { spec_draft_gguf[i] = 0 }
+    for i in 0..8 { spec_st[i] = 0 }
+    0
+
+// ---------------------------------------------------------------------------
+// 3. Exact Paged KV Cache Rollback (Wall-1 Proved Bounds!)
+// ---------------------------------------------------------------------------
+
+// Roll back sequence `seq_id`'s paged KV cache to `new_tok_len` valid tokens,
+// decref'ing and reclaiming any excess physical 16-token blocks.
+// Returns the number of physical KV blocks reclaimed.
+fn spec_kv_rollback(seq_id: u64, new_tok_len: u64) cap(io) -> u64 =
+    if seq_id >= 256 or kv_seq_used[seq_id] == 0 { return 0 }
+    let clamped_len: u64 = if new_tok_len > 8192 { 8192 } else { new_tok_len }
+    let new_blks: u64 = spec_blocks_for_tokens(clamped_len)
+    let cur_raw: u64 = u64(kv_seq_nblks[seq_id])
+    let cur_blks: u64 = if cur_raw > 512 { 512 } else { cur_raw }
+    let to_free: u64 = spec_blocks_to_reclaim(cur_blks, new_blks)
+    if to_free == 0 { return 0 }
+
+    let base_idx: u64 = seq_id * 512
+    let b: u64 = new_blks
+    loop {
+        if b >= cur_blks { break }
+        let blk: u64 = u64(kv_seq_blks[base_idx + b])
+        _ = kv_decref_block(blk)
+        kv_seq_blks[base_idx + b] = 4096
+        b = b + 1
+    }
+    kv_seq_nblks[seq_id] = u32(new_blks)
+    if u64(kv_seq_cached[seq_id]) > new_blks {
+        kv_seq_cached[seq_id] = u32(new_blks)
+    }
+    to_free
+
+// Fast prefill helper for Draft: skips expensive `lm_head` on all chunks (`all_logits = 2`).
+fn spec_prefill_no_logits(seq_id: u64, tok_ptr: u64, total_len: u64) cap(io) -> u64 =
+    buf b_tids: [u32; 16]
+    buf b_sids: [u32; 16]
+    buf b_poss: [u32; 16]
+    let max_b: u64 = m_cfg[17]
+    let cap_b: u64 = if max_b > 16 { 16 } else { max_b }
+    let cur: u64 = 0
+    loop {
+        if cur >= total_len { break }
+        let rem: u64 = total_len - cur
+        let cnt: u64 = if rem > cap_b { cap_b } else { rem }
+        let i: u64 = 0
+        loop {
+            if i >= cnt { break }
+            b_tids[i] = ptr_read_u32(tok_ptr + ((cur + i) << 2))
+            b_sids[i] = u32(seq_id)
+            b_poss[i] = u32(cur + i)
+            i = i + 1
+        }
+        _ = model_forward_batch(ptr_of(b_tids), ptr_of(b_sids), ptr_of(b_poss), cnt, 2)
+        cur = cur + cnt
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 4. Standalone Target Baseline Greedy Generation (for Exact Verification)
+// ---------------------------------------------------------------------------
+
+// Generates `max_new` tokens using ONLY the Target model (`slot 1`).
+// Stores timing in `spec_stats[5]` (prefill_ns) and `spec_stats[6]` (decode_ns).
+fn spec_target_baseline_greedy(
+    prompt_toks_p: u64, prompt_len: u64, out_toks_p: u64, max_new: u64, eos_stop: u64
+) cap(io) -> u64 =
+    if spec_st[0] == 0 or prompt_len == 0 or max_new == 0 { return 0 }
+    for i in 0..16 { spec_stats[i] = 0 }
+    _ = spec_activate(1)
+    let vocab: u64 = spec_st[3]
+    let eos_id: u64 = spec_st[4]
+    let sid_i: i64 = kv_seq_alloc(1)
+    if sid_i < 0 { return 0 }
+    let sid: u64 = u64(sid_i)
+    if kv_seq_ensure_blocks(sid, prompt_len + max_new + 2) == 0 {
+        _ = kv_seq_free(sid)
+        return 0
+    }
+
+    let tp0: u64 = now_ns()
+    let logits_p: u64 = model_prefill_seq(sid, prompt_toks_p, 0, prompt_len)
+    let tp1: u64 = now_ns()
+    spec_stats[5] = if tp1 >= tp0 { tp1 - tp0 } else { 0 }
+
+    let tok: u64 = sample_argmax(logits_p, vocab)
+    _ = ptr_write_u32(out_toks_p, tok)
+    let gen: u64 = 1
+
+    let td0: u64 = now_ns()
+    loop {
+        if gen >= max_new { break }
+        if eos_stop == 1 and tok == eos_id { break }
+        let lp: u64 = model_decode_one(sid, tok, prompt_len + gen - 1)
+        tok = sample_argmax(lp, vocab)
+        _ = ptr_write_u32(out_toks_p + (gen << 2), tok)
+        gen = gen + 1
+    }
+    let td1: u64 = now_ns()
+    spec_stats[6] = if td1 >= td0 { td1 - td0 } else { 0 }
+    spec_stats[0] = gen
+    spec_stats[3] = if gen > 0 { gen - 1 } else { 0 }
+    _ = kv_seq_free(sid)
+    gen
+
+// ---------------------------------------------------------------------------
+// 5. Exact Greedy Leviathan/Chen Speculative Decoding
+// ---------------------------------------------------------------------------
+
+// Runs greedy speculative decoding (Draft = slot 0, Target = slot 1) with
+// lookahead `draft_k` (in 1..12).
+// Guarantees 100% token-for-token identical output to `spec_target_baseline_greedy`!
+fn spec_generate_greedy(
+    prompt_toks_p: u64, prompt_len: u64, out_toks_p: u64,
+    max_new: u64, draft_k: u64, eos_stop: u64
+) cap(io) -> u64 =
+    if spec_st[0] == 0 or prompt_len == 0 or max_new == 0 { return 0 }
+    for i in 0..16 { spec_stats[i] = 0 }
+    let K: u64 = if draft_k == 0 { 3 } else if draft_k > 12 { 12 } else { draft_k }
+    let vocab: u64 = spec_st[3]
+    let eos_id: u64 = spec_st[4]
+    let vocab_bytes: u64 = vocab << 2
+
+    // 1. Prefill Target (produces first confirmed token y_0) and Draft (no lm_head)
+    let tp0: u64 = now_ns()
+    _ = spec_activate(1)
+    let t_sid_i: i64 = kv_seq_alloc(1)
+    if t_sid_i < 0 { return 0 }
+    let t_sid: u64 = u64(t_sid_i)
+    if kv_seq_ensure_blocks(t_sid, prompt_len) == 0 {
+        _ = kv_seq_free(t_sid)
+        return 0
+    }
+    let t_pref_logits: u64 = model_prefill_seq(t_sid, prompt_toks_p, 0, prompt_len)
+    let y0: u64 = sample_argmax(t_pref_logits, vocab)
+    _ = ptr_write_u32(out_toks_p, y0)
+    let gen: u64 = 1
+
+    _ = spec_activate(0)
+    let d_sid_i: i64 = kv_seq_alloc(1)
+    if d_sid_i < 0 {
+        _ = spec_activate(1); _ = kv_seq_free(t_sid)
+        return 0
+    }
+    let d_sid: u64 = u64(d_sid_i)
+    if kv_seq_ensure_blocks(d_sid, prompt_len) == 0 {
+        _ = kv_seq_free(d_sid)
+        _ = spec_activate(1); _ = kv_seq_free(t_sid)
+        return 0
+    }
+    _ = spec_prefill_no_logits(d_sid, prompt_toks_p, prompt_len)
+    let tp1: u64 = now_ns()
+    spec_stats[5] = if tp1 >= tp0 { tp1 - tp0 } else { 0 }
+
+    if eos_stop == 1 and y0 == eos_id {
+        _ = kv_seq_free(d_sid)
+        _ = spec_activate(1); _ = kv_seq_free(t_sid)
+        spec_stats[0] = gen
+        return gen
+    }
+
+    // 2. Speculative Decode Loop
+    let draft_behind: u64 = 0
+    let prev_last_draft: u64 = 0
+    let td0: u64 = now_ns()
+
+    loop {
+        if gen >= max_new { break }
+        let last_tok: u64 = u64(ptr_read_u32(out_toks_p + ((gen - 1) << 2)))
+        let cur_pos: u64 = prompt_len + gen - 1
+        let rem: u64 = max_new - gen
+        let step_k: u64 = if rem < K { rem } else { K }
+
+        // --- Phase A: Draft `step_k` lookahead tokens on Draft (slot 0) ---
+        let t_da: u64 = now_ns()
+        _ = spec_activate(0)
+        if kv_seq_ensure_blocks(d_sid, cur_pos + step_k) == 0 { break }
+
+        let d_logits: u64 = 0
+        if draft_behind == 1 {
+            // Catch up `prev_last_draft` AND score `last_tok` in ONE 2-token batched pass!
+            spec_v_toks[0] = u32(prev_last_draft); spec_v_toks[1] = u32(last_tok)
+            spec_v_sids[0] = u32(d_sid);           spec_v_sids[1] = u32(d_sid)
+            spec_v_poss[0] = u32(cur_pos - 1);     spec_v_poss[1] = u32(cur_pos)
+            d_logits = model_forward_batch(ptr_of(spec_v_toks), ptr_of(spec_v_sids), ptr_of(spec_v_poss), 2, 0)
+            draft_behind = 0
+        } else {
+            d_logits = model_decode_one(d_sid, last_tok, cur_pos)
+        }
+        let d0: u64 = sample_argmax(d_logits, vocab)
+        spec_d_toks[0] = u32(d0)
+
+        let dj: u64 = 1
+        loop {
+            if dj >= step_k { break }
+            let dl: u64 = model_decode_one(d_sid, u64(spec_d_toks[dj - 1]), cur_pos + dj)
+            spec_d_toks[dj] = u32(sample_argmax(dl, vocab))
+            dj = dj + 1
+        }
+        let t_db: u64 = now_ns()
+        spec_stats[7] = spec_stats[7] + (if t_db >= t_da { t_db - t_da } else { 0 })
+
+        // --- Phase B: Verify ALL `step_k + 1` tokens in ONE Target batch (slot 1) ---
+        let t_va: u64 = now_ns()
+        _ = spec_activate(1)
+        if kv_seq_ensure_blocks(t_sid, cur_pos + step_k + 1) == 0 { break }
+        spec_v_toks[0] = u32(last_tok)
+        spec_v_sids[0] = u32(t_sid)
+        spec_v_poss[0] = u32(cur_pos)
+        let vj: u64 = 0
+        loop {
+            if vj >= step_k { break }
+            spec_v_toks[vj + 1] = spec_d_toks[vj]
+            spec_v_sids[vj + 1] = u32(t_sid)
+            spec_v_poss[vj + 1] = u32(cur_pos + 1 + vj)
+            vj = vj + 1
+        }
+        let t_logits_all: u64 = model_forward_batch(
+            ptr_of(spec_v_toks), ptr_of(spec_v_sids), ptr_of(spec_v_poss), step_k + 1, 1
+        )
+        let t_vb: u64 = now_ns()
+        spec_stats[8] = spec_stats[8] + (if t_vb >= t_va { t_vb - t_va } else { 0 })
+
+        // --- Phase C: Exact Greedy Prefix Acceptance + Bonus/Correction Token ---
+        let acc: u64 = 0
+        let corrected: u64 = 0
+        let hit_eos: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= step_k { break }
+            let t_tok: u64 = sample_argmax(t_logits_all + j * vocab_bytes, vocab)
+            let d_tok: u64 = u64(spec_d_toks[j])
+            if t_tok == d_tok {
+                _ = ptr_write_u32(out_toks_p + (gen << 2), t_tok)
+                gen = gen + 1
+                acc = acc + 1
+                if eos_stop == 1 and t_tok == eos_id {
+                    hit_eos = 1
+                    break
+                }
+            } else {
+                _ = ptr_write_u32(out_toks_p + (gen << 2), t_tok)
+                gen = gen + 1
+                corrected = 1
+                if eos_stop == 1 and t_tok == eos_id { hit_eos = 1 }
+                break
+            }
+            j = j + 1
+        }
+        if corrected == 0 and hit_eos == 0 and gen < max_new {
+            let bonus: u64 = sample_argmax(t_logits_all + step_k * vocab_bytes, vocab)
+            _ = ptr_write_u32(out_toks_p + (gen << 2), bonus)
+            gen = gen + 1
+            if eos_stop == 1 and bonus == eos_id { hit_eos = 1 }
+        }
+
+        // --- Phase D: Exact Wall-1 Proved KV Cache Rollback on Target & Draft ---
+        spec_stats[1] = spec_stats[1] + step_k
+        spec_stats[2] = spec_stats[2] + acc
+        spec_stats[3] = spec_stats[3] + 1
+
+        let sk_b: u64 = if step_k >= 1 and step_k <= 16 { step_k } else { 1 }
+        let acc_b: u64 = if acc <= sk_b { acc } else { sk_b }
+        let rb_toks: u64 = spec_rollback_count(sk_b, acc_b)
+        let base_kv: u64 = if cur_pos + 1 <= 8176 { cur_pos + 1 } else { 8176 }
+        let valid_kv_len: u64 = spec_accepted_kv_len(base_kv, acc_b, sk_b)
+
+        // Rollback Target KV (currently active in slot 1)
+        if rb_toks > 0 {
+            let rec_t: u64 = spec_kv_rollback(t_sid, valid_kv_len)
+            spec_stats[4] = spec_stats[4] + rec_t
+            spec_stats[9] = spec_stats[9] + 1
+        }
+
+        // Rollback Draft KV (slot 0) or mark 1-token catch-up if all `step_k` accepted
+        if acc < step_k {
+            _ = spec_activate(0)
+            let rec_d: u64 = spec_kv_rollback(d_sid, valid_kv_len)
+            spec_stats[4] = spec_stats[4] + rec_d
+            draft_behind = 0
+        } else {
+            draft_behind = 1
+            prev_last_draft = u64(spec_d_toks[step_k - 1])
+        }
+
+        if hit_eos == 1 { break }
+    }
+
+    let td1: u64 = now_ns()
+    spec_stats[6] = if td1 >= td0 { td1 - td0 } else { 0 }
+    spec_stats[0] = gen
+
+    // Cleanly free both sequences (ensuring conservation invariant on both pools)
+    _ = spec_activate(0)
+    _ = kv_seq_free(d_sid)
+    _ = spec_activate(1)
+    _ = kv_seq_free(t_sid)
+    gen
+
+// ---------------------------------------------------------------------------
+// 6. Exact Stochastic Leviathan/Chen Rejection Sampling Primitives
+// ---------------------------------------------------------------------------
+// Computes exact softmax probability `p(tok_id)` at `temperature` in f32.
+fn spec_softmax_prob_of(logits_p: u64, vocab: u64, tok_id: u64, inv_temp: f32) cap(io) -> f32 =
+    let mx: f32 = bits_to_f32(u32(ptr_read_u32(logits_p)))
+    let i: u64 = 1
+    loop {
+        if i >= vocab { break }
+        let v: f32 = bits_to_f32(u32(ptr_read_u32(logits_p + (i << 2))))
+        if v > mx { mx = v }
+        i = i + 1
+    }
+    let sum_e: f32 = 0.0
+    i = 0
+    loop {
+        if i >= vocab { break }
+        let v: f32 = bits_to_f32(u32(ptr_read_u32(logits_p + (i << 2))))
+        sum_e = sum_e + exp_f32((v - mx) * inv_temp)
+        i = i + 1
+    }
+    let vt: f32 = bits_to_f32(u32(ptr_read_u32(logits_p + (tok_id << 2))))
+    let et: f32 = exp_f32((vt - mx) * inv_temp)
+    if sum_e > 0.0 { et / sum_e } else { 0.0 }
+
+// Exact Leviathan/Chen stochastic acceptance test: returns 1 iff draft token is
+// accepted with probability `min(1, p_target / q_draft)`.
+fn spec_stochastic_accept(p_target: f32, q_draft: f32) cap(io) -> u64 =
+    if q_draft <= 0.0 { return 1 }
+    if p_target >= q_draft { return 1 }
+    let u: f32 = sample_rng_f32()
+    if u * q_draft <= p_target { 1 } else { 0 }
+
+// Sample from the normalized residual distribution `norm(max(0, p(x) - q(x)))`
+// upon rejection (Leviathan et al. 2023 Algorithm 1).
+fn spec_sample_residual(p_logits: u64, q_logits: u64, vocab: u64, inv_temp: f32) cap(io) -> u64 =
+    let mp: f32 = bits_to_f32(u32(ptr_read_u32(p_logits)))
+    let mq: f32 = bits_to_f32(u32(ptr_read_u32(q_logits)))
+    let i: u64 = 1
+    loop {
+        if i >= vocab { break }
+        let vp: f32 = bits_to_f32(u32(ptr_read_u32(p_logits + (i << 2))))
+        let vq: f32 = bits_to_f32(u32(ptr_read_u32(q_logits + (i << 2))))
+        if vp > mp { mp = vp }
+        if vq > mq { mq = vq }
+        i = i + 1
+    }
+    let sp: f32 = 0.0
+    let sq: f32 = 0.0
+    i = 0
+    loop {
+        if i >= vocab { break }
+        let vp: f32 = bits_to_f32(u32(ptr_read_u32(p_logits + (i << 2))))
+        let vq: f32 = bits_to_f32(u32(ptr_read_u32(q_logits + (i << 2))))
+        sp = sp + exp_f32((vp - mp) * inv_temp)
+        sq = sq + exp_f32((vq - mq) * inv_temp)
+        i = i + 1
+    }
+    let one: f32 = 1.0
+    let inv_sp: f32 = if sp > 0.0 { one / sp } else { 0.0 }
+    let inv_sq: f32 = if sq > 0.0 { one / sq } else { 0.0 }
+    let z_res: f32 = 0.0
+    i = 0
+    loop {
+        if i >= vocab { break }
+        let vp: f32 = bits_to_f32(u32(ptr_read_u32(p_logits + (i << 2))))
+        let vq: f32 = bits_to_f32(u32(ptr_read_u32(q_logits + (i << 2))))
+        let dp: f32 = exp_f32((vp - mp) * inv_temp) * inv_sp - exp_f32((vq - mq) * inv_temp) * inv_sq
+        if dp > 0.0 { z_res = z_res + dp }
+        i = i + 1
+    }
+    if z_res <= 0.0 { return sample_argmax(p_logits, vocab) }
+    let target_r: f32 = sample_rng_f32() * z_res
+    let acc: f32 = 0.0
+    i = 0
+    loop {
+        if i >= vocab { break }
+        let vp: f32 = bits_to_f32(u32(ptr_read_u32(p_logits + (i << 2))))
+        let vq: f32 = bits_to_f32(u32(ptr_read_u32(q_logits + (i << 2))))
+        let dp: f32 = exp_f32((vp - mp) * inv_temp) * inv_sp - exp_f32((vq - mq) * inv_temp) * inv_sq
+        if dp > 0.0 {
+            acc = acc + dp
+            if acc >= target_r { return i }
+        }
+        i = i + 1
+    }
+    sample_argmax(p_logits, vocab)

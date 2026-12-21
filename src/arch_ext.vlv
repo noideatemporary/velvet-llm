@@ -1,0 +1,1039 @@
+// ===========================================================================
+// Velvet-LLM Production Model Architectures & Dynamic Multi-LoRA
+// (`src/arch_ext.vlv`)
+// ---------------------------------------------------------------------------
+// Expects `std/linux.vlv`, `std/arena.vlv`, `std/simd.vlv`, `src/io_util.vlv`,
+// `src/kernels_cpu.vlv`, `src/quant_ext.vlv`, and `src/safetensors.vlv`.
+//
+// Features:
+//   1. Pure-VEX AVX2 8-wide `tanh_f32`, `gelu_tanh_f32`, Gemma 2/3 **GeGLU**,
+//      **attention & final logit soft-capping** (`cap * tanh(x / cap)`), and
+//      **sliding-window causal attention**.
+//   2. **Mixture-of-Experts (MoE)** — Mixtral / Qwen3-MoE (softmax router) &
+//      DeepSeek-V3 (sigmoid router + correction bias), Top-K selection,
+//      weight normalization, sparse SwiGLU dispatch & shared-expert accumulation.
+//   3. **DeepSeek-V3 Multi-Head Latent Attention (MLA)** — compressed `c_KV`
+//      (`kv_lora_rank`) projection & cache read/write, decoupled RoPE key
+//      concatenation, and exact matrix-absorbed compressed-KV attention.
+//   4. **Phi-3 / Phi-4** — AVX2 fused `qkv_proj` and fused `gate_up_proj`
+//      slice unpacking + single-pass fused `gate_up -> SwiGLU`.
+//   5. **Vision-Language (VLM) Multimodal Projector** — 2D image patch
+//      embedding (`patch_size=14/16` conv/linear), 2-layer GELU MLP projector
+//      (`mm_projector`), and multimodal token-stream splicing.
+//   6. **Dynamic Multi-LoRA Hot-Swapping** — per-request adapter registry,
+//      zero-copy `mmap` `.safetensors` adapter loading, and concurrent
+//      mixed-adapter batched `y += (alpha/r) * B * (A * x)`.
+// ===========================================================================
+
+// Aligned AVX2 math constants for pure-VEX 8-wide `tanh` / `gelu_tanh`
+state arch_inited: [u64; 1].align(64)
+state arch_c:      [u32; 16].align(64)
+
+// Dynamic Multi-LoRA Registry (up to 64 active adapters)
+state lora_active:    [u64; 64].align(64)
+state lora_id:        [u64; 64].align(64)
+state lora_a_ptr:     [u64; 64].align(64)
+state lora_b_ptr:     [u64; 64].align(64)
+state lora_in_dim:    [u64; 64].align(64)
+state lora_out_dim:   [u64; 64].align(64)
+state lora_rank:      [u64; 64].align(64)
+state lora_scale_u32: [u32; 64].align(64)
+state lora_dtype:     [u32; 64].align(64)   // 1 = F32, 2 = F16
+state lora_mmap_base: [u64; 64].align(64)
+state lora_mmap_len:  [u64; 64].align(64)
+state lora_mmap_fd:   [i64; 64].align(64)
+
+fn arch_ext_init() cap(io) -> u64 =
+    _ = quant_ext_init()
+    if arch_inited[0] == 1 { return 0 }
+    arch_c[0]  = 0x7FFFFFFF                  // abs mask
+    arch_c[1]  = 0x80000000                  // sign mask
+    arch_c[2]  = f32_to_bits(-2.0)           // -2.0
+    arch_c[3]  = f32_to_bits(-20.0)          // clamp min for -2*|x|
+    arch_c[4]  = f32_to_bits(1.44269504)     // log2(e)
+    arch_c[5]  = f32_to_bits(-0.693359375)   // -ln2_hi
+    arch_c[6]  = f32_to_bits(0.00021219444)  // +ln2_lo
+    arch_c[7]  = f32_to_bits(0.0013888889)   // 1/720
+    arch_c[8]  = f32_to_bits(0.008333334)    // 1/120
+    arch_c[9]  = f32_to_bits(0.041666668)    // 1/24
+    arch_c[10] = f32_to_bits(0.16666667)     // 1/6
+    arch_c[11] = f32_to_bits(0.5)            // 1/2
+    arch_c[12] = f32_to_bits(1.0)            // 1.0
+    arch_c[13] = 127                         // f32 exponent bias (i32)
+    arch_c[14] = f32_to_bits(0.79788456)     // sqrt(2/pi)
+    arch_c[15] = f32_to_bits(0.044715)       // GELU cubic coeff
+    arch_inited[0] = 1
+    0
+
+// ---------------------------------------------------------------------------
+// 1. Exact Scalar + Pure-VEX AVX2 8-Wide `tanh_f32`, Gemma 2/3 GeGLU,
+//    Soft-Capping & Sliding-Window Attention
+// ---------------------------------------------------------------------------
+
+fn tanh_f32(x: f32) with Inline -> f32 =
+    let xb: u32 = f32_to_bits(x)
+    let sign: u32 = xb & 0x80000000
+    let ax: f32 = bits_to_f32(xb & 0x7FFFFFFF)
+    if ax >= 10.0 { return bits_to_f32(sign | 0x3F800000) }
+    let e: f32 = exp_f32(-2.0 * ax)
+    let t: f32 = (1.0 - e) / (1.0 + e)
+    bits_to_f32(f32_to_bits(t) | sign)
+
+fn gelu_tanh_scalar(x: f32) with Inline -> f32 =
+    let inner: f32 = 0.79788456 * (x + 0.044715 * x * x * x)
+    0.5 * x * (1.0 + tanh_f32(inner))
+
+// Pure-VEX AVX2 8-wide vectorized `out[i] = tanh(in[i])` (< 2e-7 error everywhere)
+fn tanh_vec_f32(out_ptr: u64, in_ptr: u64, n: u64) cap(io) -> u64 =
+    let pc: u64 = ptr_of(arch_c)
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vx: f32x8 = 0
+    let vsign: f32x8 = 0
+    let vz: f32x8 = 0
+    let vki: i32x8 = 0
+    let vkf: f32x8 = 0
+    let vr: f32x8 = 0
+    let vp: f32x8 = 0
+    let vc: f32x8 = 0
+    let pi: u64 = in_ptr
+    let po: u64 = out_ptr
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, pi)
+        _ = simd_bcast_f32(vc, pc + 4);  _ = simd_and(vsign, vx, vc)
+        _ = simd_bcast_f32(vc, pc + 0);  _ = simd_and(vz, vx, vc)
+        _ = simd_bcast_f32(vc, pc + 8);  _ = simd_mul_f32(vz, vz, vc)
+        _ = simd_bcast_f32(vc, pc + 12); _ = simd_max_f32(vz, vz, vc)
+        _ = simd_bcast_f32(vc, pc + 16); _ = simd_mul_f32(vp, vz, vc)
+        _ = simd_cvt_f32_i32(vki, vp)
+        _ = simd_cvt_i32_f32(vkf, vki)
+        // r = z + kf*(-ln2_hi) + kf*(+ln2_lo)
+        _ = simd_bcast_f32(vc, pc + 20); _ = simd_fma_f32(vz, vkf, vc)
+        _ = simd_bcast_f32(vc, pc + 24); _ = simd_fma_f32(vz, vkf, vc)
+        // Horner degree-6 polynomial for exp(r)
+        _ = simd_bcast_f32(vp, pc + 32); _ = simd_bcast_f32(vc, pc + 28); _ = simd_fma_f32(vp, vz, vc)
+        _ = simd_bcast_f32(vc, pc + 36); _ = simd_mul_f32(vp, vp, vz);    _ = simd_add_f32(vp, vp, vc)
+        _ = simd_bcast_f32(vc, pc + 40); _ = simd_mul_f32(vp, vp, vz);    _ = simd_add_f32(vp, vp, vc)
+        _ = simd_bcast_f32(vc, pc + 44); _ = simd_mul_f32(vp, vp, vz);    _ = simd_add_f32(vp, vp, vc)
+        _ = simd_bcast_f32(vc, pc + 48); _ = simd_mul_f32(vp, vp, vz);    _ = simd_add_f32(vp, vp, vc)
+        _ = simd_mul_f32(vp, vp, vz);    _ = simd_add_f32(vp, vp, vc)
+        // pow2k = (ki + 127) << 23
+        _ = simd_bcast_f32(vr, pc + 52); _ = simd_add_i32(vki, vki, vr);  _ = simd_shl_u32(vki, vki, 23)
+        _ = simd_mul_f32(vp, vp, vki)
+        // t = (1 - e) / (1 + e) | sign
+        _ = simd_sub_f32(vr, vc, vp)
+        _ = simd_add_f32(vp, vc, vp)
+        _ = simd_div_f32(vr, vr, vp)
+        _ = simd_or(vr, vr, vsign)
+        _ = simd_store(vr, po)
+        pi = pi + 32; po = po + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(pi)))
+        _ = ptr_write_u32(po, u64(f32_to_bits(tanh_f32(fv))))
+        pi = pi + 4; po = po + 4; rem = rem - 1
+    }
+    0
+
+// Gemma 2/3 Attention & Final Logit Soft-Capping: `x[i] = softcap * tanh(x[i] / softcap)`
+fn gemma_softcap_f32(ptr: u64, n: u64, softcap: f32) cap(io) -> u64 =
+    if softcap <= 0.0 { return 0 }
+    let inv_cap: f32 = 1.0 / softcap
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vx: f32x8 = 0
+    let vs: f32x8 = 0
+    _ = simd_splat_f32(vs, inv_cap)
+    let p: u64 = ptr
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, p); _ = simd_mul_f32(vx, vx, vs); _ = simd_store(vx, p)
+        p = p + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(p))) * inv_cap
+        _ = ptr_write_u32(p, u64(f32_to_bits(fv)))
+        p = p + 4; rem = rem - 1
+    }
+    _ = tanh_vec_f32(ptr, ptr, n)
+    _ = simd_splat_f32(vs, softcap)
+    p = ptr
+    rem = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, p); _ = simd_mul_f32(vx, vx, vs); _ = simd_store(vx, p)
+        p = p + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(p))) * softcap
+        _ = ptr_write_u32(p, u64(f32_to_bits(fv)))
+        p = p + 4; rem = rem - 1
+    }
+    0
+
+// Pure-VEX AVX2 8-wide in-place `gelu_tanh(x)`: `0.5 * x * (1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))`
+fn gelu_tanh_inplace_f32(ptr: u64, n: u64) cap(io) -> u64 =
+    buf tbuf: [f32; 8]
+    let pt: u64 = ptr_of(tbuf)
+    let pc: u64 = ptr_of(arch_c)
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vx: f32x8 = 0
+    let vx2: f32x8 = 0
+    let vin: f32x8 = 0
+    let vc1: f32x8 = 0
+    let vc2: f32x8 = 0
+    let vhalf: f32x8 = 0
+    let vone: f32x8 = 0
+    let p: u64 = ptr
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, p)
+        _ = simd_mul_f32(vx2, vx, vx)
+        _ = simd_bcast_f32(vc2, pc + 60)   // 0.044715
+        _ = simd_mul_f32(vin, vx2, vc2)
+        _ = simd_bcast_f32(vone, pc + 48)  // 1.0
+        _ = simd_add_f32(vin, vin, vone)
+        _ = simd_mul_f32(vin, vin, vx)
+        _ = simd_bcast_f32(vc1, pc + 56)   // sqrt(2/pi)
+        _ = simd_mul_f32(vin, vin, vc1)
+        _ = simd_store(vin, pt)
+        _ = simd_end()
+        _ = tanh_vec_f32(pt, pt, 8)
+        _ = simd_load(vx, p)
+        _ = simd_load(vin, pt)
+        _ = simd_bcast_f32(vone, pc + 48)
+        _ = simd_bcast_f32(vhalf, pc + 44)
+        _ = simd_add_f32(vin, vin, vone)
+        _ = simd_mul_f32(vx, vx, vhalf)
+        _ = simd_mul_f32(vx, vx, vin)
+        _ = simd_store(vx, p)
+        p = p + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(p)))
+        _ = ptr_write_u32(p, u64(f32_to_bits(gelu_tanh_scalar(fv))))
+        p = p + 4; rem = rem - 1
+    }
+    0
+
+// Gemma 2/3 GeGLU: `gate[i] = gelu_tanh(gate[i]) * up[i]`
+fn gemma_geglu_f32(gate_ptr: u64, up_ptr: u64, n: u64) cap(io) -> u64 =
+    _ = gelu_tanh_inplace_f32(gate_ptr, n)
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vg: f32x8 = 0
+    let vu: f32x8 = 0
+    let pg: u64 = gate_ptr
+    let pu: u64 = up_ptr
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vg, pg); _ = simd_load(vu, pu); _ = simd_mul_f32(vg, vg, vu); _ = simd_store(vg, pg)
+        pg = pg + 32; pu = pu + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let g: f32 = bits_to_f32(u32(ptr_read_u32(pg)))
+        let u: f32 = bits_to_f32(u32(ptr_read_u32(pu)))
+        _ = ptr_write_u32(pg, u64(f32_to_bits(g * u)))
+        pg = pg + 4; pu = pu + 4; rem = rem - 1
+    }
+    0
+
+// Gemma 2/3 Sliding-Window Causal Attention with Attention Logit Soft-Capping
+// `k_cache`, `v_cache`: contiguous FP32 [seq_len, head_dim] for this KV head.
+// Attends to `t in [t_start .. t_end]` where `t_end = min(query_pos + 1, seq_len)` and
+// `t_start = (window_size > 0 && query_pos + 1 > window_size) ? query_pos + 1 - window_size : 0`.
+fn gemma_sliding_window_attn_head(q_ptr: u64, k_cache: u64, v_cache: u64, out_ptr: u64,
+                                  query_pos: u64, seq_len: u64, head_dim: u64,
+                                  window_size: u64, attn_softcap: f32) cap(io) -> u64 =
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let vs: f32x8 = 0
+    let vv: f32x8 = 0
+    let vo: f32x8 = 0
+    let d0: u64 = 0
+    loop {
+        if d0 >= head_dim { break }
+        _ = ptr_write_u32(out_ptr + (d0 << 2), 0)
+        d0 = d0 + 1
+    }
+    let t_end: u64 = if query_pos + 1 < seq_len { query_pos + 1 } else { seq_len }
+    let t_start: u64 = if window_size > 0 and t_end > window_size { t_end - window_size } else { 0 }
+    let scale: f32 = 1.0 / f32_sqrt(f32(i64(head_dim)))
+    let inv_cap: f32 = if attn_softcap > 0.0 { 1.0 / attn_softcap } else { 0.0 }
+    let hd_b: u64 = head_dim << 2
+
+    let m_max: f32 = -1.0e30
+    let l_sum: f32 = 0.0
+    let t: u64 = t_start
+    loop {
+        if t >= t_end { break }
+        let kp: u64 = k_cache + t * hd_b
+        let vp: u64 = v_cache + t * hd_b
+        let score: f32 = simd_dot_f32(q_ptr, kp, head_dim) * scale
+        if attn_softcap > 0.0 {
+            score = attn_softcap * tanh_f32(score * inv_cap)
+        }
+        let p_w: f32 = 0.0
+        if score > m_max {
+            let resc: f32 = exp_f32(m_max - score)
+            _ = simd_splat_f32(vs, resc)
+            let po: u64 = out_ptr
+            let rem: u64 = head_dim
+            loop {
+                if rem < 8 { break }
+                _ = simd_load(vo, po); _ = simd_mul_f32(vo, vo, vs); _ = simd_store(vo, po)
+                po = po + 32; rem = rem - 8
+            }
+            _ = simd_end()
+            loop {
+                if rem == 0 { break }
+                let fv: f32 = bits_to_f32(u32(ptr_read_u32(po))) * resc
+                _ = ptr_write_u32(po, u64(f32_to_bits(fv)))
+                po = po + 4; rem = rem - 1
+            }
+            l_sum = l_sum * resc + 1.0
+            m_max = score
+            p_w = 1.0
+        } else {
+            p_w = exp_f32(score - m_max)
+            l_sum = l_sum + p_w
+        }
+        _ = simd_splat_f32(vs, p_w)
+        let po2: u64 = out_ptr
+        let pv2: u64 = vp
+        let rem2: u64 = head_dim
+        loop {
+            if rem2 < 8 { break }
+            _ = simd_load(vv, pv2); _ = simd_load(vo, po2); _ = simd_fma_f32(vo, vv, vs); _ = simd_store(vo, po2)
+            pv2 = pv2 + 32; po2 = po2 + 32; rem2 = rem2 - 8
+        }
+        _ = simd_end()
+        loop {
+            if rem2 == 0 { break }
+            let fv: f32 = bits_to_f32(u32(ptr_read_u32(po2))) + bits_to_f32(u32(ptr_read_u32(pv2))) * p_w
+            _ = ptr_write_u32(po2, u64(f32_to_bits(fv)))
+            pv2 = pv2 + 4; po2 = po2 + 4; rem2 = rem2 - 1
+        }
+        t = t + 1
+    }
+    let inv_l: f32 = if l_sum > 0.0 { 1.0 / l_sum } else { 0.0 }
+    _ = simd_splat_f32(vs, inv_l)
+    let po3: u64 = out_ptr
+    let rem3: u64 = head_dim
+    loop {
+        if rem3 < 8 { break }
+        _ = simd_load(vo, po3); _ = simd_mul_f32(vo, vo, vs); _ = simd_store(vo, po3)
+        po3 = po3 + 32; rem3 = rem3 - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem3 == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(po3))) * inv_l
+        _ = ptr_write_u32(po3, u64(f32_to_bits(fv)))
+        po3 = po3 + 4; rem3 = rem3 - 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 2. Mixture-of-Experts (MoE: Mixtral / Qwen3-MoE / DeepSeek-V3)
+// ---------------------------------------------------------------------------
+
+// Compute router gate logits `out_logits[e] = dot(w_router[e], x)` for `e in 0..n_experts`
+fn moe_router_logits_f32(x_ptr: u64, w_router: u64, n_experts: u64, dim: u64, out_logits: u64) cap(io) -> u64 =
+    let r_bytes: u64 = dim << 2
+    let e: u64 = 0
+    loop {
+        if e >= n_experts { break }
+        let s: f32 = simd_dot_f32(w_router + e * r_bytes, x_ptr, dim)
+        _ = ptr_write_u32(out_logits + (e << 2), u64(f32_to_bits(s)))
+        e = e + 1
+    }
+    0
+
+// Fast Softmax (router_mode=0) or Sigmoid (router_mode=1) Router + Top-K Expert Selection + Renorm
+// Supports up to 256 experts (`n_experts <= 256`) and optional DeepSeek-V3 `bias_ptr`.
+fn moe_router_topk(logits_ptr: u64, bias_ptr: u64, n_experts: u64, top_k: u64,
+                   router_mode: u64, norm_topk: u64, scale_factor: f32,
+                   out_ids: u64, out_weights: u64) cap(io) -> u64 =
+    buf probs:  [f32; 256]
+    buf scores: [f32; 256]
+    buf sel_v:  [f32; 32]
+    let ne: u64 = if n_experts > 256 { 256 } else { n_experts }
+    let kk: u64 = if top_k > 32 { 32 } else if top_k > ne { ne } else { top_k }
+
+    if router_mode == 0 {
+        // Softmax over all experts
+        let mx: f32 = bits_to_f32(u32(ptr_read_u32(logits_ptr)))
+        let i: u64 = 1
+        loop {
+            if i >= ne { break }
+            let v: f32 = bits_to_f32(u32(ptr_read_u32(logits_ptr + (i << 2))))
+            if v > mx { mx = v }
+            i = i + 1
+        }
+        let sum_e: f32 = 0.0
+        i = 0
+        loop {
+            if i >= ne { break }
+            let v: f32 = bits_to_f32(u32(ptr_read_u32(logits_ptr + (i << 2))))
+            let ev: f32 = exp_f32(v - mx)
+            probs[i] = ev
+            sum_e = sum_e + ev
+            i = i + 1
+        }
+        let inv_s: f32 = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+        i = 0
+        loop {
+            if i >= ne { break }
+            let p: f32 = probs[i] * inv_s
+            probs[i] = p
+            scores[i] = p
+            i = i + 1
+        }
+    } else {
+        // Sigmoid router (DeepSeek-V3) + optional score correction bias
+        let i: u64 = 0
+        loop {
+            if i >= ne { break }
+            let v: f32 = bits_to_f32(u32(ptr_read_u32(logits_ptr + (i << 2))))
+            let p: f32 = 1.0 / (1.0 + exp_f32(0.0 - v))
+            probs[i] = p
+            let sc: f32 = if bias_ptr != 0 { p + bits_to_f32(u32(ptr_read_u32(bias_ptr + (i << 2)))) } else { p }
+            scores[i] = sc
+            i = i + 1
+        }
+    }
+
+    // Insertion Top-K selection (descending by `scores[i]`)
+    let j: u64 = 0
+    loop {
+        if j >= kk { break }
+        sel_v[j] = -1.0e30
+        _ = ptr_write_u32(out_ids + (j << 2), 0)
+        _ = ptr_write_u32(out_weights + (j << 2), 0)
+        j = j + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= ne { break }
+        let sc: f32 = scores[i]
+        if sc > sel_v[kk - 1] {
+            let pos: u64 = kk - 1
+            loop {
+                if pos == 0 { break }
+                if sel_v[pos - 1] >= sc { break }
+                sel_v[pos] = sel_v[pos - 1]
+                _ = ptr_write_u32(out_ids + (pos << 2), ptr_read_u32(out_ids + ((pos - 1) << 2)))
+                _ = ptr_write_u32(out_weights + (pos << 2), ptr_read_u32(out_weights + ((pos - 1) << 2)))
+                pos = pos - 1
+            }
+            sel_v[pos] = sc
+            _ = ptr_write_u32(out_ids + (pos << 2), i)
+            _ = ptr_write_u32(out_weights + (pos << 2), u64(f32_to_bits(probs[i])))
+        }
+        i = i + 1
+    }
+
+    // Optional Top-K weight renormalization + scaling factor
+    let wsum: f32 = 0.0
+    if norm_topk != 0 {
+        j = 0
+        loop {
+            if j >= kk { break }
+            wsum = wsum + bits_to_f32(u32(ptr_read_u32(out_weights + (j << 2))))
+            j = j + 1
+        }
+    }
+    let mult: f32 = if norm_topk != 0 and wsum > 0.0 { scale_factor / wsum } else { scale_factor }
+    j = 0
+    loop {
+        if j >= kk { break }
+        let w: f32 = bits_to_f32(u32(ptr_read_u32(out_weights + (j << 2)))) * mult
+        _ = ptr_write_u32(out_weights + (j << 2), u64(f32_to_bits(w)))
+        j = j + 1
+    }
+    kk
+
+// Helper: FP32 linear projection `out[N] = W[N, K] @ x[K]` (optionally + bias)
+fn arch_linear_f32(w_ptr: u64, bias_ptr: u64, x_ptr: u64, out_ptr: u64, N: u64, K: u64) cap(io) -> u64 =
+    let r_b: u64 = K << 2
+    let r: u64 = 0
+    loop {
+        if r >= N { break }
+        let s: f32 = simd_dot_f32(w_ptr + r * r_b, x_ptr, K)
+        if bias_ptr != 0 {
+            s = s + bits_to_f32(u32(ptr_read_u32(bias_ptr + (r << 2))))
+        }
+        _ = ptr_write_u32(out_ptr + (r << 2), u64(f32_to_bits(s)))
+        r = r + 1
+    }
+    0
+
+// Helper: AVX2 scaled residual accumulate `dst[i] += alpha * src[i]`
+fn arch_axpy_f32(dst: u64, src: u64, alpha: f32, n: u64) cap(io) -> u64 =
+    let v0: f32x8 = 0
+    let v1: f32x8 = 0
+    let va: f32x8 = 0
+    let vd: f32x8 = 0
+    let vs: f32x8 = 0
+    _ = simd_splat_f32(va, alpha)
+    let pd: u64 = dst
+    let ps: u64 = src
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vd, pd); _ = simd_load(vs, ps); _ = simd_fma_f32(vd, vs, va); _ = simd_store(vd, pd)
+        pd = pd + 32; ps = ps + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(pd))) + alpha * bits_to_f32(u32(ptr_read_u32(ps)))
+        _ = ptr_write_u32(pd, u64(f32_to_bits(fv)))
+        pd = pd + 4; ps = ps + 4; rem = rem - 1
+    }
+    0
+
+// Sparse Expert SwiGLU Dispatch: accumulates `out = sum_{k=0..top_k-1} w_k * Expert_{id_k}(x)`
+// Weights for expert `e` are located at `w_*_base + e * stride_*`.
+fn moe_dispatch_swiglu_f32(x_ptr: u64, out_ptr: u64, expert_ids: u64, expert_weights: u64,
+                           top_k: u64, dim: u64, hidden_dim: u64,
+                           w_gate_base: u64, w_up_base: u64, w_down_base: u64,
+                           scratch_gate: u64, scratch_up: u64, scratch_out: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= dim { break }
+        _ = ptr_write_u32(out_ptr + (i << 2), 0)
+        i = i + 1
+    }
+    let gu_stride: u64 = (hidden_dim * dim) << 2
+    let dn_stride: u64 = (dim * hidden_dim) << 2
+    let k: u64 = 0
+    loop {
+        if k >= top_k { break }
+        let eid: u64 = u64(ptr_read_u32(expert_ids + (k << 2)))
+        let ew: f32 = bits_to_f32(u32(ptr_read_u32(expert_weights + (k << 2))))
+        _ = arch_linear_f32(w_gate_base + eid * gu_stride, 0, x_ptr, scratch_gate, hidden_dim, dim)
+        _ = arch_linear_f32(w_up_base   + eid * gu_stride, 0, x_ptr, scratch_up,   hidden_dim, dim)
+        _ = swiglu_f32(scratch_gate, scratch_up, hidden_dim)
+        _ = arch_linear_f32(w_down_base + eid * dn_stride, 0, scratch_gate, scratch_out, dim, hidden_dim)
+        _ = arch_axpy_f32(out_ptr, scratch_out, ew, dim)
+        k = k + 1
+    }
+    0
+
+// DeepSeek-V3 / Qwen-MoE Shared Expert Accumulation: `out += SharedExpertSwiGLU(x)`
+fn moe_add_shared_expert_f32(x_ptr: u64, out_ptr: u64, dim: u64, shared_hidden_dim: u64,
+                             w_gate_sh: u64, w_up_sh: u64, w_down_sh: u64,
+                             scratch_gate: u64, scratch_up: u64, scratch_out: u64) cap(io) -> u64 =
+    _ = arch_linear_f32(w_gate_sh, 0, x_ptr, scratch_gate, shared_hidden_dim, dim)
+    _ = arch_linear_f32(w_up_sh,   0, x_ptr, scratch_up,   shared_hidden_dim, dim)
+    _ = swiglu_f32(scratch_gate, scratch_up, shared_hidden_dim)
+    _ = arch_linear_f32(w_down_sh, 0, scratch_gate, scratch_out, dim, shared_hidden_dim)
+    _ = arch_axpy_f32(out_ptr, scratch_out, 1.0, dim)
+    0
+
+// ---------------------------------------------------------------------------
+// 3. DeepSeek-V3 Multi-Head Latent Attention (MLA)
+// ---------------------------------------------------------------------------
+
+// Compress `x -> c_kv` (RMSNorm'd `kv_lora_rank`) + decoupled RoPE `k_pe` (`qk_rope_dim`)
+// and write `[c_kv, k_pe]` directly into the MLA cache slot at `pos`!
+fn mla_compress_kv_to_cache(x_ptr: u64, w_dkv: u64, w_kv_norm: u64, w_kr: u64,
+                            cos_row: u64, sin_row: u64, mla_cache: u64, pos: u64,
+                            dim: u64, kv_lora_rank: u64, qk_rope_dim: u64,
+                            eps: f32, is_neox: u64, scratch_ckv: u64) cap(io) -> u64 =
+    let slot_elems: u64 = kv_lora_rank + qk_rope_dim
+    let dst_ckv: u64 = mla_cache + pos * (slot_elems << 2)
+    let dst_kpe: u64 = dst_ckv + (kv_lora_rank << 2)
+    // 1. c_kv = RMSNorm(W_dkv @ x)
+    _ = arch_linear_f32(w_dkv, 0, x_ptr, scratch_ckv, kv_lora_rank, dim)
+    _ = rmsnorm_f32(dst_ckv, scratch_ckv, w_kv_norm, kv_lora_rank, eps)
+    // 2. k_pe = RoPE(W_kr @ x)
+    _ = arch_linear_f32(w_kr, 0, x_ptr, dst_kpe, qk_rope_dim, dim)
+    _ = apply_rope_f32(dst_kpe, 1, qk_rope_dim, cos_row, sin_row, is_neox)
+    0
+
+// Read compressed MLA slot at `pos` and explicitly decompress & concatenate
+// `K_h = concat(W_uk_h @ c_kv, k_pe)` and `V_h = W_uv_h @ c_kv`.
+fn mla_decompress_kv_slot(mla_cache: u64, pos: u64, w_uk_h: u64, w_uv_h: u64,
+                          kv_lora_rank: u64, qk_nope_dim: u64, qk_rope_dim: u64, v_head_dim: u64,
+                          out_k_full: u64, out_v: u64) cap(io) -> u64 =
+    let slot_elems: u64 = kv_lora_rank + qk_rope_dim
+    let src_ckv: u64 = mla_cache + pos * (slot_elems << 2)
+    let src_kpe: u64 = src_ckv + (kv_lora_rank << 2)
+    _ = arch_linear_f32(w_uk_h, 0, src_ckv, out_k_full, qk_nope_dim, kv_lora_rank)
+    let dst_kpe: u64 = out_k_full + (qk_nope_dim << 2)
+    let j: u64 = 0
+    loop {
+        if j >= qk_rope_dim { break }
+        _ = ptr_write_u32(dst_kpe + (j << 2), ptr_read_u32(src_kpe + (j << 2)))
+        j = j + 1
+    }
+    _ = arch_linear_f32(w_uv_h, 0, src_ckv, out_v, v_head_dim, kv_lora_rank)
+    0
+
+// DeepSeek-V3 Matrix-Absorbed MLA Attention directly over compressed `[c_kv, k_pe]` cache!
+// Mathematically identical to full decompressed `[W_uk @ c_kv, k_pe]` attention while
+// never materializing per-token K/V heads!
+fn mla_attn_head_absorbed(q_nope_h: u64, q_pe_h: u64, w_uk_h: u64, w_uv_h: u64,
+                          mla_cache: u64, seq_len: u64,
+                          kv_lora_rank: u64, qk_nope_dim: u64, qk_rope_dim: u64, v_head_dim: u64,
+                          out_h: u64, scratch_qabs: u64, scratch_cacc: u64) cap(io) -> u64 =
+    // 1. Absorb W_uk_h^T into query: q_abs[r] = sum_{d=0..qk_nope_dim-1} q_nope_h[d] * w_uk_h[d, r]
+    let r: u64 = 0
+    loop {
+        if r >= kv_lora_rank { break }
+        _ = ptr_write_u32(scratch_qabs + (r << 2), 0)
+        _ = ptr_write_u32(scratch_cacc + (r << 2), 0)
+        r = r + 1
+    }
+    let d: u64 = 0
+    let uk_row_b: u64 = kv_lora_rank << 2
+    loop {
+        if d >= qk_nope_dim { break }
+        let qv: f32 = bits_to_f32(u32(ptr_read_u32(q_nope_h + (d << 2))))
+        _ = arch_axpy_f32(scratch_qabs, w_uk_h + d * uk_row_b, qv, kv_lora_rank)
+        d = d + 1
+    }
+
+    // 2. Online softmax over compressed cache: score_t = (dot(q_abs, c_kv_t) + dot(q_pe, k_pe_t)) / sqrt(d_qk)
+    let scale: f32 = 1.0 / f32_sqrt(f32(i64(qk_nope_dim + qk_rope_dim)))
+    let slot_b: u64 = (kv_lora_rank + qk_rope_dim) << 2
+    let m_max: f32 = -1.0e30
+    let l_sum: f32 = 0.0
+    let t: u64 = 0
+    loop {
+        if t >= seq_len { break }
+        let ckv_p: u64 = mla_cache + t * slot_b
+        let kpe_p: u64 = ckv_p + uk_row_b
+        let score: f32 = (simd_dot_f32(scratch_qabs, ckv_p, kv_lora_rank) + simd_dot_f32(q_pe_h, kpe_p, qk_rope_dim)) * scale
+        let p_w: f32 = 0.0
+        if score > m_max {
+            let resc: f32 = exp_f32(m_max - score)
+            let k: u64 = 0
+            loop {
+                if k >= kv_lora_rank { break }
+                let cv: f32 = bits_to_f32(u32(ptr_read_u32(scratch_cacc + (k << 2)))) * resc
+                _ = ptr_write_u32(scratch_cacc + (k << 2), u64(f32_to_bits(cv)))
+                k = k + 1
+            }
+            l_sum = l_sum * resc + 1.0
+            m_max = score
+            p_w = 1.0
+        } else {
+            p_w = exp_f32(score - m_max)
+            l_sum = l_sum + p_w
+        }
+        _ = arch_axpy_f32(scratch_cacc, ckv_p, p_w, kv_lora_rank)
+        t = t + 1
+    }
+
+    // 3. Normalize latent context vector & project ONCE through W_uv_h!
+    let inv_l: f32 = if l_sum > 0.0 { 1.0 / l_sum } else { 0.0 }
+    r = 0
+    loop {
+        if r >= kv_lora_rank { break }
+        let cv: f32 = bits_to_f32(u32(ptr_read_u32(scratch_cacc + (r << 2)))) * inv_l
+        _ = ptr_write_u32(scratch_cacc + (r << 2), u64(f32_to_bits(cv)))
+        r = r + 1
+    }
+    _ = arch_linear_f32(w_uv_h, 0, scratch_cacc, out_h, v_head_dim, kv_lora_rank)
+    0
+
+// ---------------------------------------------------------------------------
+// 4. Phi-3 / Phi-4 Fused QKV & Fused `gate_up_proj` Unpacking
+// ---------------------------------------------------------------------------
+
+fn arch_copy_f32(dst: u64, src: u64, n: u64) with Inline cap(io) -> u64 =
+    let v0: f32x8 = 0
+    let pd: u64 = dst
+    let ps: u64 = src
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(v0, ps); _ = simd_store(v0, pd)
+        ps = ps + 32; pd = pd + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        _ = ptr_write_u32(pd, ptr_read_u32(ps))
+        ps = ps + 4; pd = pd + 4; rem = rem - 1
+    }
+    0
+
+// Unpack Phi-3/4 fused `qkv_proj` output `[B, q_dim + 2*kv_dim]` into `q_out`, `k_out`, `v_out`
+fn phi3_unpack_qkv_f32(qkv_ptr: u64, q_out: u64, k_out: u64, v_out: u64,
+                       q_dim: u64, kv_dim: u64, batch_size: u64) cap(io) -> u64 =
+    let q_b: u64 = q_dim << 2
+    let kv_b: u64 = kv_dim << 2
+    let row_b: u64 = q_b + (kv_b << 1)
+    let b: u64 = 0
+    loop {
+        if b >= batch_size { break }
+        let src: u64 = qkv_ptr + b * row_b
+        _ = arch_copy_f32(q_out + b * q_b,  src,               q_dim)
+        _ = arch_copy_f32(k_out + b * kv_b, src + q_b,         kv_dim)
+        _ = arch_copy_f32(v_out + b * kv_b, src + q_b + kv_b,  kv_dim)
+        b = b + 1
+    }
+    0
+
+// Unpack Phi-3/4 fused `gate_up_proj` output `[B, 2*hidden_dim]` into `gate_out` and `up_out`
+fn phi3_unpack_gate_up_f32(gate_up_ptr: u64, gate_out: u64, up_out: u64,
+                           hidden_dim: u64, batch_size: u64) cap(io) -> u64 =
+    let h_b: u64 = hidden_dim << 2
+    let row_b: u64 = h_b << 1
+    let b: u64 = 0
+    loop {
+        if b >= batch_size { break }
+        let src: u64 = gate_up_ptr + b * row_b
+        _ = arch_copy_f32(gate_out + b * h_b, src,       hidden_dim)
+        _ = arch_copy_f32(up_out   + b * h_b, src + h_b, hidden_dim)
+        b = b + 1
+    }
+    0
+
+// Single-pass Phi-3/4 fused `gate_up_proj` -> SwiGLU into `out_ptr[B, hidden_dim]`
+fn phi3_fused_gate_up_swiglu_f32(gate_up_ptr: u64, out_ptr: u64, hidden_dim: u64, batch_size: u64) cap(io) -> u64 =
+    let h_b: u64 = hidden_dim << 2
+    let row_b: u64 = h_b << 1
+    let b: u64 = 0
+    loop {
+        if b >= batch_size { break }
+        let src_g: u64 = gate_up_ptr + b * row_b
+        let src_u: u64 = src_g + h_b
+        let dst: u64 = out_ptr + b * h_b
+        _ = arch_copy_f32(dst, src_g, hidden_dim)
+        _ = swiglu_f32(dst, src_u, hidden_dim)
+        b = b + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. Vision-Language (VLM) Multimodal Projector (2D Patch Embed + 2-Layer MLP + Splice)
+// ---------------------------------------------------------------------------
+
+// 2D Image Patch Embedding (Conv2d stride=patch_size, e.g. patch_size=14 or 16)
+// `img_chw`: [C, H, W] FP32; `weight`: [vision_dim, C * P * P] FP32; `bias`: [vision_dim] (or 0)
+// `out_patches`: [n_patches, vision_dim] where `n_patches = (H / P) * (W / P)`.
+// `scratch_patch`: at least `C * P * P` floats.
+fn vlm_patch_embed_2d(img_chw: u64, weight: u64, bias: u64, out_patches: u64,
+                      C: u64, H: u64, W: u64, patch_size: u64, vision_dim: u64,
+                      scratch_patch: u64) cap(io) -> u64 =
+    let gh: u64 = H / patch_size
+    let gw: u64 = W / patch_size
+    let p_area: u64 = patch_size * patch_size
+    let patch_dim: u64 = C * p_area
+    let hw: u64 = H * W
+    let v_b: u64 = vision_dim << 2
+
+    let pidx: u64 = 0
+    let py: u64 = 0
+    loop {
+        if py >= gh { break }
+        let px: u64 = 0
+        loop {
+            if px >= gw { break }
+            // Gather [C, P, P] patch into contiguous `scratch_patch`
+            let y0: u64 = py * patch_size
+            let x0: u64 = px * patch_size
+            let dst_k: u64 = 0
+            let ch: u64 = 0
+            loop {
+                if ch >= C { break }
+                let ch_off: u64 = ch * hw
+                let dy: u64 = 0
+                loop {
+                    if dy >= patch_size { break }
+                    let row_off: u64 = ch_off + (y0 + dy) * W + x0
+                    let dx: u64 = 0
+                    loop {
+                        if dx >= patch_size { break }
+                        _ = ptr_write_u32(scratch_patch + (dst_k << 2), ptr_read_u32(img_chw + ((row_off + dx) << 2)))
+                        dst_k = dst_k + 1
+                        dx = dx + 1
+                    }
+                    dy = dy + 1
+                }
+                ch = ch + 1
+            }
+            _ = arch_linear_f32(weight, bias, scratch_patch, out_patches + pidx * v_b, vision_dim, patch_dim)
+            pidx = pidx + 1
+            px = px + 1
+        }
+        py = py + 1
+    }
+    pidx
+
+// 2-Layer GELU(tanh) MLP Multimodal Projector (`mm_projector`):
+// `Linear(vision_dim -> llm_dim) -> GELU(tanh) -> Linear(llm_dim -> llm_dim)`
+fn vlm_mm_projector_mlp(in_patches: u64, n_patches: u64, vision_dim: u64, llm_dim: u64,
+                        w1: u64, b1: u64, w2: u64, b2: u64,
+                        out_embeds: u64, scratch_h: u64) cap(io) -> u64 =
+    let v_b: u64 = vision_dim << 2
+    let l_b: u64 = llm_dim << 2
+    let p: u64 = 0
+    loop {
+        if p >= n_patches { break }
+        _ = arch_linear_f32(w1, b1, in_patches + p * v_b, scratch_h, llm_dim, vision_dim)
+        _ = gelu_tanh_inplace_f32(scratch_h, llm_dim)
+        _ = arch_linear_f32(w2, b2, scratch_h, out_embeds + p * l_b, llm_dim, llm_dim)
+        p = p + 1
+    }
+    n_patches
+
+// Splice `n_img` projected image token embeddings into `text_embeds` at `insert_pos`,
+// replacing `replace_count` placeholder tokens (e.g. 1 `<image>` token).
+// Returns total output token count `n_text - replace_count + n_img`.
+fn vlm_splice_image_tokens(text_embeds: u64, n_text: u64, img_embeds: u64, n_img: u64,
+                           insert_pos: u64, replace_count: u64, llm_dim: u64, out_stream: u64) cap(io) -> u64 =
+    let pos: u64 = if insert_pos > n_text { n_text } else { insert_pos }
+    let rep: u64 = if pos + replace_count > n_text { n_text - pos } else { replace_count }
+    let l_b: u64 = llm_dim << 2
+    let out_idx: u64 = 0
+    // Prefix text tokens [0 .. pos)
+    if pos > 0 {
+        _ = arch_copy_f32(out_stream, text_embeds, pos * llm_dim)
+        out_idx = pos
+    }
+    // Image tokens [0 .. n_img)
+    if n_img > 0 {
+        _ = arch_copy_f32(out_stream + out_idx * l_b, img_embeds, n_img * llm_dim)
+        out_idx = out_idx + n_img
+    }
+    // Suffix text tokens [pos + rep .. n_text)
+    let tail_start: u64 = pos + rep
+    if tail_start < n_text {
+        let tail_n: u64 = n_text - tail_start
+        _ = arch_copy_f32(out_stream + out_idx * l_b, text_embeds + tail_start * l_b, tail_n * llm_dim)
+        out_idx = out_idx + tail_n
+    }
+    out_idx
+
+// ---------------------------------------------------------------------------
+// 6. Dynamic Multi-LoRA Hot-Swapping (Zero-Copy mmap + Mixed-Adapter Batching)
+// ---------------------------------------------------------------------------
+
+fn lora_init() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        lora_active[i] = 0
+        lora_id[i] = 0
+        lora_mmap_base[i] = 0
+        lora_mmap_len[i] = 0
+        lora_mmap_fd[i] = -1
+        i = i + 1
+    }
+    0
+
+fn lora_find_adapter(adapter_id: u64) with Inline cap(io) -> i64 =
+    if adapter_id == 0 { return -1 }
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        if lora_active[i] == 1 and lora_id[i] == adapter_id { return i64(i) }
+        i = i + 1
+    }
+    -1
+
+// Register (or hot-swap replace) an adapter from in-memory A[rank, in_dim] and B[out_dim, rank]
+// `dtype`: 1 = F32, 2 = F16
+fn lora_register_adapter(adapter_id: u64, a_ptr: u64, b_ptr: u64,
+                         in_dim: u64, out_dim: u64, rank: u64,
+                         alpha: f32, dtype: u64) cap(io) -> i64 =
+    if adapter_id == 0 or rank == 0 or in_dim == 0 or out_dim == 0 { return -1 }
+    let slot: i64 = lora_find_adapter(adapter_id)
+    if slot < 0 {
+        let i: u64 = 0
+        loop {
+            if i >= 64 { break }
+            if lora_active[i] == 0 { slot = i64(i); break }
+            i = i + 1
+        }
+    } else {
+        // Release any previous mmap owned by this adapter slot on hot-swap
+        let u: u64 = u64(slot)
+        if lora_mmap_base[u] != 0 and lora_mmap_len[u] > 0 {
+            _ = sys_munmap(lora_mmap_base[u], lora_mmap_len[u])
+            lora_mmap_base[u] = 0; lora_mmap_len[u] = 0
+        }
+        if lora_mmap_fd[u] >= 0 {
+            _ = sys_close(lora_mmap_fd[u])
+            lora_mmap_fd[u] = -1
+        }
+    }
+    if slot < 0 { return -2 }
+    let u: u64 = u64(slot)
+    let sc: f32 = alpha / f32(i64(rank))
+    lora_active[u] = 1
+    lora_id[u] = adapter_id
+    lora_a_ptr[u] = a_ptr
+    lora_b_ptr[u] = b_ptr
+    lora_in_dim[u] = in_dim
+    lora_out_dim[u] = out_dim
+    lora_rank[u] = rank
+    lora_scale_u32[u] = f32_to_bits(sc)
+    lora_dtype[u] = u32(dtype)
+    slot
+
+// Zero-copy `mmap` LoRA adapter loader directly from a Hugging Face `.safetensors` file!
+fn lora_register_safetensors(adapter_id: u64, path_cstr: u64,
+                             a_name: u64, a_len: u64,
+                             b_name: u64, b_len: u64, alpha: f32) cap(io) -> i64 =
+    if adapter_id == 0 { return -1 }
+    let fd: i64 = sys_open_file(path_cstr, 0, 0)
+    if fd < 0 { return -2 }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 16 { _ = sys_close(fd); return -3 }
+    let fsz: u64 = u64(fsz_i)
+    let mapped: i64 = sys_mmap_ro_file(fd, fsz)
+    if mapped < 0 { _ = sys_close(fd); return -4 }
+    let base: u64 = u64(mapped)
+
+    buf info_a: [u64; 8]
+    buf info_b: [u64; 8]
+    let ok_a: u64 = st_find_tensor_in_mem(base, fsz, a_name, a_len, ptr_of(info_a))
+    let ok_b: u64 = st_find_tensor_in_mem(base, fsz, b_name, b_len, ptr_of(info_b))
+    if ok_a == 0 or ok_b == 0 {
+        _ = sys_munmap(base, fsz); _ = sys_close(fd)
+        return -5
+    }
+    // A has shape [rank, in_dim], B has shape [out_dim, rank], matching dtype (1=F32 or 2=F16)
+    let rank: u64 = info_a[4]
+    let in_dim: u64 = info_a[5]
+    let out_dim: u64 = info_b[4]
+    let rank_b: u64 = info_b[5]
+    let dt: u64 = info_a[2]
+    if rank != rank_b or dt != info_b[2] or (dt != 1 and dt != 2) {
+        _ = sys_munmap(base, fsz); _ = sys_close(fd)
+        return -6
+    }
+    let slot: i64 = lora_register_adapter(adapter_id, info_a[0], info_b[0], in_dim, out_dim, rank, alpha, dt)
+    if slot < 0 {
+        _ = sys_munmap(base, fsz); _ = sys_close(fd)
+        return slot
+    }
+    let u: u64 = u64(slot)
+    lora_mmap_base[u] = base
+    lora_mmap_len[u] = fsz
+    lora_mmap_fd[u] = fd
+    slot
+
+fn lora_unregister_adapter(adapter_id: u64) cap(io) -> i64 =
+    let slot: i64 = lora_find_adapter(adapter_id)
+    if slot < 0 { return -1 }
+    let u: u64 = u64(slot)
+    if lora_mmap_base[u] != 0 and lora_mmap_len[u] > 0 {
+        _ = sys_munmap(lora_mmap_base[u], lora_mmap_len[u])
+    }
+    if lora_mmap_fd[u] >= 0 {
+        _ = sys_close(lora_mmap_fd[u])
+    }
+    lora_active[u] = 0
+    lora_id[u] = 0
+    lora_mmap_base[u] = 0
+    lora_mmap_len[u] = 0
+    lora_mmap_fd[u] = -1
+    0
+
+// Apply single-request low-rank delta in-place: `y += (alpha/r) * B * (A * x)`
+// `scratch_r`: at least `rank` FP32 elements.
+fn lora_apply_delta(adapter_id: u64, x_ptr: u64, y_ptr: u64, scratch_r: u64) cap(io) -> i64 =
+    if adapter_id == 0 { return 0 }
+    let slot: i64 = lora_find_adapter(adapter_id)
+    if slot < 0 { return -1 }
+    let u: u64 = u64(slot)
+    let a_ptr: u64 = lora_a_ptr[u]
+    let b_ptr: u64 = lora_b_ptr[u]
+    let in_dim: u64 = lora_in_dim[u]
+    let out_dim: u64 = lora_out_dim[u]
+    let rank: u64 = lora_rank[u]
+    let sc: f32 = bits_to_f32(lora_scale_u32[u])
+    let dt: u64 = u64(lora_dtype[u])
+
+    if dt == 1 {
+        // F32 adapter: h[r] = sc * dot(A[r], x), y[o] += dot(B[o], h)
+        let a_st: u64 = in_dim << 2
+        let r: u64 = 0
+        loop {
+            if r >= rank { break }
+            let hv: f32 = simd_dot_f32(a_ptr + r * a_st, x_ptr, in_dim) * sc
+            _ = ptr_write_u32(scratch_r + (r << 2), u64(f32_to_bits(hv)))
+            r = r + 1
+        }
+        let b_st: u64 = rank << 2
+        let o: u64 = 0
+        loop {
+            if o >= out_dim { break }
+            let delta: f32 = simd_dot_f32(b_ptr + o * b_st, scratch_r, rank)
+            let prev: f32 = bits_to_f32(u32(ptr_read_u32(y_ptr + (o << 2))))
+            _ = ptr_write_u32(y_ptr + (o << 2), u64(f32_to_bits(prev + delta)))
+            o = o + 1
+        }
+    } else {
+        // F16 adapter: hardware F16C dot products!
+        let a_st: u64 = in_dim << 1
+        let r: u64 = 0
+        loop {
+            if r >= rank { break }
+            let hv: f32 = simd_dot_f16_f32(a_ptr + r * a_st, x_ptr, in_dim) * sc
+            _ = ptr_write_u32(scratch_r + (r << 2), u64(f32_to_bits(hv)))
+            r = r + 1
+        }
+        let b_st: u64 = rank << 1
+        let o: u64 = 0
+        loop {
+            if o >= out_dim { break }
+            let delta: f32 = 0.0
+            let k: u64 = 0
+            loop {
+                if k >= rank { break }
+                let bw: f32 = k_f16_lut[u64(ptr_read_u16(b_ptr + o * b_st + (k << 1)))]
+                delta = delta + bw * bits_to_f32(u32(ptr_read_u32(scratch_r + (k << 2))))
+                k = k + 1
+            }
+            let prev: f32 = bits_to_f32(u32(ptr_read_u32(y_ptr + (o << 2))))
+            _ = ptr_write_u32(y_ptr + (o << 2), u64(f32_to_bits(prev + delta)))
+            o = o + 1
+        }
+    }
+    0
+
+// Concurrent mixed-adapter batch delta: each request `b` in `0..batch_size` has its own `adapter_ids[b]` (u64)
+// (0 = base model / no delta, >0 = registered adapter ID). Returns count of adapters applied.
+fn lora_apply_delta_batch(adapter_ids: u64, x_batch: u64, y_batch: u64,
+                          batch_size: u64, in_dim: u64, out_dim: u64, scratch_r: u64) cap(io) -> u64 =
+    let x_st: u64 = in_dim << 2
+    let y_st: u64 = out_dim << 2
+    let applied: u64 = 0
+    let b: u64 = 0
+    loop {
+        if b >= batch_size { break }
+        let aid: u64 = ptr_read_u64(adapter_ids + (b << 3))
+        if aid != 0 {
+            if lora_apply_delta(aid, x_batch + b * x_st, y_batch + b * y_st, scratch_r) == 0 {
+                applied = applied + 1
+            }
+        }
+        b = b + 1
+    }
+    applied

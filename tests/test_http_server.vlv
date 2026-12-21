@@ -1,0 +1,323 @@
+// ===========================================================================
+// Velvet-LLM OpenAI HTTP/1.1 + SSE Server Test (`tests/test_http_server.vlv`)
+// ---------------------------------------------------------------------------
+// Self-contained unit + one-shot localhost loopback socket test:
+//   1. Unit tests `http_parse_req` (routes, framing, JSON escapes, ChatML,
+//      `X-Tenant-Id` numeric & hashed, `temperature`/`top_p` milli-units).
+//   2. Spins up ephemeral `127.0.0.1:0` server via `http_server_init`, forks
+//      a loopback client that sends `/health`, `/v1/models`, `/v1/completions`
+//      (non-streaming JSON), `/v1/chat/completions` (streaming SSE), and
+//      `/metrics` (Prometheus), asserts exact wire framing & payloads, reaps
+//      child, closes server, and exits cleanly.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "../src/io_util.vlv"
+include "../src/paged_kv_proof.vlv"
+include "../src/paged_kv.vlv"
+include "../src/scheduler.vlv"
+include "../src/http_server.vlv"
+
+// Test request payloads
+const REQ_HEALTH:   [u8] = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+const REQ_MODELS:   [u8] = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"
+const REQ_METRICS:  [u8] = "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
+const REQ_404:      [u8] = "GET /does/not/exist HTTP/1.1\r\nHost: localhost\r\n\r\n"
+const REQ_405:      [u8] = "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+const REQ_BAD_TE:   [u8] = "POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+const REQ_OPT:      [u8] = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n"
+const EXP_HTTP_204: [u8] = "HTTP/1.1 204 No Content\r\n"
+const EXP_HTTP_404: [u8] = "HTTP/1.1 404 Not Found\r\n"
+
+const REQ_CMPL: [u8] = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Tenant-Id: 42\r\nContent-Length: 114\r\n\r\n{\"model\":\"SmolLM2-135M\",\"prompt\":\"Hi \\\"A\\\"\\n\\u0042\",\"max_tokens\":32,\"temperature\":0.7,\"top_p\":0.95,\"stream\":false}"
+const EXP_CMPL_PROMPT: [u8] = "Hi \"A\"\nB"
+
+const REQ_CHAT: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-tenant-id: acme-alpha\r\nContent-Length: 193\r\n\r\n{\"stream\":true,\"max_tokens\":16,\"temperature\":0.0,\"extra\":{\"nested\":[1,2]},\"messages\":[{\"content\":\"Be concise.\",\"role\":\"system\"},{\"role\":\"user\",\"content\":\"Say \\\"hi\\\"\\n\"}],\"model\":\"SmolLM2-135M\"}"
+const EXP_CHATML: [u8] = "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nSay \"hi\"\n<|im_end|>\n<|im_start|>assistant\n"
+
+// Expected wire substrings for loopback verification
+const MODEL_NAME:     [u8] = "SmolLM2-135M-Instruct-Q8_0"
+const MOCK_CMPL_OUT:  [u8] = "Hello \"world\"\nline2"
+const MOCK_SSE_TOK0:  [u8] = "Hi \"there\""
+const MOCK_SSE_TOK1:  [u8] = "\n!"
+
+const EXP_HTTP_200:   [u8] = "HTTP/1.1 200 OK\r\n"
+const EXP_HEALTH_B:   [u8] = "{\"status\":\"ok\",\"engine\":\"velvet-llm\"}"
+const EXP_MODEL_SUB:  [u8] = "\"id\":\"SmolLM2-135M-Instruct-Q8_0\""
+const EXP_CMPL_OBJ:   [u8] = "\"object\":\"text_completion\""
+const EXP_CMPL_TXT:   [u8] = "\"text\":\"Hello \\\"world\\\"\\nline2\""
+const EXP_CMPL_USE:   [u8] = "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}"
+const EXP_SSE_HDR:    [u8] = "Content-Type: text/event-stream\r\n"
+const EXP_SSE_C0:     [u8] = "\"object\":\"chat.completion.chunk\""
+const EXP_SSE_D0:     [u8] = "\"delta\":{\"content\":\"Hi \\\"there\\\"\"}"
+const EXP_SSE_D1:     [u8] = "\"delta\":{\"content\":\"\\n!\"}"
+const EXP_SSE_DONE:   [u8] = "data: [DONE]\n\n"
+const EXP_PM_REQ:     [u8] = "velvet_requests_total "
+const EXP_PM_TOK:     [u8] = "velvet_tokens_generated_total 17"
+const EXP_PM_PFX:     [u8] = "velvet_prefix_cache_hits_total 5"
+const EXP_PM_USED:    [u8] = "velvet_kv_blocks_used 2"
+const EXP_PM_FREE:    [u8] = "velvet_kv_blocks_free 126"
+const EXP_PM_STEP:    [u8] = "velvet_scheduler_step_ns 420"
+
+const S_UNIT_OK: [u8] = "HTTP_UNIT_OK routes=6 chatml=OK escapes=OK tenant_iso=OK\n"
+const S_LIVE_OK: [u8] = "HTTP_LOOPBACK_OK port="
+const S_REQS:    [u8] = " served_reqs="
+const S_SSE:     [u8] = " sse_chunks="
+const S_ALL_OK:  [u8] = "HTTP_SERVER_TEST_PASS\n"
+const S_FAIL:    [u8] = "HTTP_SERVER_TEST_FAIL code="
+
+state cli_rx: [u8; 32768].align(64)
+
+// Substring search in raw byte buffer (returns 1 if needle found in haystack, else 0).
+fn buf_contains(hay: u64, hlen: u64, ndl: u64, nlen: u64) cap(io) -> u64 =
+    if nlen == 0 { return 1 }
+    if nlen > hlen { return 0 }
+    let lim: u64 = hlen - nlen + 1
+    let i: u64 = 0
+    loop {
+        if i >= lim { break }
+        if mem_eq(hay + i, ndl, nlen) == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+// Client helper: connect to 127.0.0.1:port, send request, read response until EOF.
+fn client_exchange(port: u64, req_p: u64, req_n: u64) cap(io) -> i64 =
+    let fd: i64 = sys_socket(2, 1, 0)
+    if fd < 0 { return -1 }
+    let cr: i64 = sys_connect_ipv4(fd, 0x7F000001, port)
+    if cr < 0 {
+        _ = sys_close(fd)
+        return -2
+    }
+    let sw: i64 = http_send_all(fd, req_p, req_n)
+    if sw < 0 {
+        _ = sys_close(fd)
+        return -3
+    }
+    let total: u64 = 0
+    loop {
+        if total >= 32768 { break }
+        let n: i64 = sys_read_buf(fd, ptr_of(cli_rx), total, 32768 - total)
+        if n > 0 {
+            total = total + u64(n)
+        } else if n == -4 {
+            // EINTR: retry
+            _ = http_sys_yield()
+        } else {
+            break
+        }
+    }
+    _ = sys_close(fd)
+    i64(total)
+
+// Split-write client helper: sends request in two TCP chunks with a 2 ms pause
+// to verify incremental epoll reassembly across multiple `read()` calls.
+fn client_exchange_split(port: u64, req_p: u64, req_n: u64, split_at: u64) cap(io) -> i64 =
+    let fd: i64 = sys_socket(2, 1, 0)
+    if fd < 0 { return -1 }
+    if sys_connect_ipv4(fd, 0x7F000001, port) < 0 {
+        _ = sys_close(fd)
+        return -2
+    }
+    if http_send_all(fd, req_p, split_at) < 0 {
+        _ = sys_close(fd)
+        return -3
+    }
+    _ = http_sys_sleep_us(2000)
+    if http_send_all(fd, req_p + split_at, req_n - split_at) < 0 {
+        _ = sys_close(fd)
+        return -4
+    }
+    let total: u64 = 0
+    loop {
+        if total >= 32768 { break }
+        let n: i64 = sys_read_buf(fd, ptr_of(cli_rx), total, 32768 - total)
+        if n > 0 {
+            total = total + u64(n)
+        } else if n == -4 {
+            _ = http_sys_yield()
+        } else {
+            break
+        }
+    }
+    _ = sys_close(fd)
+    i64(total)
+
+fn run_unit_tests() cap(io) -> u64 =
+    if http_parse_req(ptr_of(REQ_HEALTH), REQ_HEALTH.len, 0) != 1 { return 1 }
+    if http_parse_req(ptr_of(REQ_MODELS), REQ_MODELS.len, 0) != 2 { return 2 }
+    if http_parse_req(ptr_of(REQ_METRICS), REQ_METRICS.len, 0) != 3 { return 3 }
+    if http_parse_req(ptr_of(REQ_404), REQ_404.len, 0) != 0 { return 4 }
+    if http_parse_req(ptr_of(REQ_405), REQ_405.len, 0) != 8 { return 5 }
+    if http_parse_req(ptr_of(REQ_BAD_TE), REQ_BAD_TE.len, 0) != 7 { return 6 }
+
+    // Completions JSON parsing + escapes + numeric X-Tenant-Id
+    if http_parse_req(ptr_of(REQ_CMPL), REQ_CMPL.len, 1) != 4 { return 7 }
+    if http_req_tenant[1] != 42 { return 8 }
+    if http_req_max_tokens[1] != 32 { return 9 }
+    if http_req_temp_milli[1] != 700 { return 10 }
+    if http_req_top_p_milli[1] != 950 { return 11 }
+    if http_req_stream[1] != 0 { return 12 }
+    let p1_len: u64 = u64(http_req_prompt_len[1])
+    if p1_len != EXP_CMPL_PROMPT.len { return 13 }
+    if mem_eq(ptr_of(http_req_prompt) + 16384, ptr_of(EXP_CMPL_PROMPT), EXP_CMPL_PROMPT.len) != 1 { return 14 }
+
+    // Chat Completions ChatML formatting + string X-Tenant-Id hashing + nested unknown fields
+    if http_parse_req(ptr_of(REQ_CHAT), REQ_CHAT.len, 2) != 5 { return 15 }
+    if http_req_tenant[2] == 0 or http_req_tenant[2] == 1 or http_req_tenant[2] == 42 { return 16 }
+    if http_req_max_tokens[2] != 16 { return 17 }
+    if http_req_temp_milli[2] != 0 { return 18 }
+    if http_req_stream[2] != 1 { return 19 }
+    let p2_len: u64 = u64(http_req_prompt_len[2])
+    if p2_len != EXP_CHATML.len { return 20 }
+    if mem_eq(ptr_of(http_req_prompt) + 2 * 16384, ptr_of(EXP_CHATML), EXP_CHATML.len) != 1 { return 21 }
+    0
+
+fn run_client_child(port: u64) cap(io) -> i64 =
+    let rxp: u64 = ptr_of(cli_rx)
+
+    // 1. GET /health
+    let n1: i64 = client_exchange(port, ptr_of(REQ_HEALTH), REQ_HEALTH.len)
+    if n1 <= 0 { return 31 }
+    if buf_contains(rxp, u64(n1), ptr_of(EXP_HTTP_200), EXP_HTTP_200.len) != 1 { return 32 }
+    if buf_contains(rxp, u64(n1), ptr_of(EXP_HEALTH_B), EXP_HEALTH_B.len) != 1 { return 33 }
+
+    // 2. GET /v1/models
+    let n2: i64 = client_exchange(port, ptr_of(REQ_MODELS), REQ_MODELS.len)
+    if n2 <= 0 { return 34 }
+    if buf_contains(rxp, u64(n2), ptr_of(EXP_MODEL_SUB), EXP_MODEL_SUB.len) != 1 { return 35 }
+
+    // 3. POST /v1/completions (split-write TCP to verify incremental epoll reassembly!)
+    let n3: i64 = client_exchange_split(port, ptr_of(REQ_CMPL), REQ_CMPL.len, 50)
+    if n3 <= 0 { return 36 }
+    if buf_contains(rxp, u64(n3), ptr_of(EXP_CMPL_OBJ), EXP_CMPL_OBJ.len) != 1 { return 37 }
+    if buf_contains(rxp, u64(n3), ptr_of(EXP_CMPL_TXT), EXP_CMPL_TXT.len) != 1 { return 38 }
+    if buf_contains(rxp, u64(n3), ptr_of(EXP_CMPL_USE), EXP_CMPL_USE.len) != 1 { return 39 }
+
+    // 4. POST /v1/chat/completions (streaming SSE with escaped chunks + [DONE])
+    let n4: i64 = client_exchange(port, ptr_of(REQ_CHAT), REQ_CHAT.len)
+    if n4 <= 0 { return 40 }
+    if buf_contains(rxp, u64(n4), ptr_of(EXP_SSE_HDR), EXP_SSE_HDR.len) != 1 { return 41 }
+    if buf_contains(rxp, u64(n4), ptr_of(EXP_SSE_C0), EXP_SSE_C0.len) != 1 { return 42 }
+    if buf_contains(rxp, u64(n4), ptr_of(EXP_SSE_D0), EXP_SSE_D0.len) != 1 { return 43 }
+    if buf_contains(rxp, u64(n4), ptr_of(EXP_SSE_D1), EXP_SSE_D1.len) != 1 { return 44 }
+    if buf_contains(rxp, u64(n4), ptr_of(EXP_SSE_DONE), EXP_SSE_DONE.len) != 1 { return 45 }
+
+    // 5. OPTIONS CORS preflight & 404 Not Found
+    let n5a: i64 = client_exchange(port, ptr_of(REQ_OPT), REQ_OPT.len)
+    if n5a <= 0 or buf_contains(rxp, u64(n5a), ptr_of(EXP_HTTP_204), EXP_HTTP_204.len) != 1 { return 53 }
+    let n5b: i64 = client_exchange(port, ptr_of(REQ_404), REQ_404.len)
+    if n5b <= 0 or buf_contains(rxp, u64(n5b), ptr_of(EXP_HTTP_404), EXP_HTTP_404.len) != 1 { return 54 }
+
+    // 6. GET /metrics (Prometheus metrics check)
+    let n5: i64 = client_exchange(port, ptr_of(REQ_METRICS), REQ_METRICS.len)
+    if n5 <= 0 { return 46 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_PM_REQ), EXP_PM_REQ.len) != 1 { return 47 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_PM_TOK), EXP_PM_TOK.len) != 1 { return 48 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_PM_PFX), EXP_PM_PFX.len) != 1 { return 49 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_PM_USED), EXP_PM_USED.len) != 1 { return 50 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_PM_FREE), EXP_PM_FREE.len) != 1 { return 51 }
+    if buf_contains(rxp, u64(n5), ptr_of(EXP_PM_STEP), EXP_PM_STEP.len) != 1 { return 52 }
+    0
+
+fn fail_exit(code: u64) cap(io) -> i64 =
+    _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len)
+    _ = io_put_u64(code)
+    _ = io_nl()
+    _ = io_flush()
+    i64(code)
+
+fn main() cap(io) -> i64 =
+    _ = kv_init(128)
+    _ = sched_init(16)
+    _ = http_set_model_name(ptr_of(MODEL_NAME), MODEL_NAME.len)
+
+    // 1. Unit tests
+    let uerr: u64 = run_unit_tests()
+    if uerr != 0 { return fail_exit(uerr) }
+    _ = io_put_bytes(ptr_of(S_UNIT_OK), S_UNIT_OK.len)
+    _ = io_flush()
+
+    // Seed PagedKV + metrics state so /metrics has deterministic non-zero values
+    let sid: i64 = kv_seq_alloc(42)
+    if sid < 0 { return fail_exit(60) }
+    if kv_seq_ensure_blocks(u64(sid), 32) != 1 { return fail_exit(61) } // 2 blocks used, 126 free
+    kv_cfg[6] = 5                                                       // 5 prefix cache hits
+    _ = http_record_step_ns(420)
+    _ = http_record_tokens(12)
+
+    // 2. Start ephemeral localhost server (127.0.0.1:0)
+    let port_i: i64 = http_server_init(0x7F000001, 0)
+    if port_i <= 0 { return fail_exit(62) }
+    let port: u64 = u64(port_i)
+
+    // 3. Fork loopback client process
+    let pid: i64 = sys_fork()
+    if pid < 0 {
+        _ = http_server_close()
+        return fail_exit(63)
+    }
+    if pid == 0 {
+        // Child closes inherited server listen/epoll fds before making client requests
+        _ = http_server_close()
+        let crc: i64 = run_client_child(port)
+        _ = sys_exit(u64(crc))
+        return crc
+    }
+
+    // 4. Parent serves until all 5 requests (2 inference + 3 control) are handled or timeout
+    let t_start: u64 = now_ns()
+    loop {
+        _ = http_listen_and_step(10)
+        loop {
+            let slot_i: i64 = http_pop_ready_conn()
+            if slot_i < 0 { break }
+            let slot: u64 = u64(slot_i)
+            let fd: i64 = http_conn_fd[slot]
+            let rid: u64 = http_req_id[slot]
+            let is_chat: u64 = if http_req_route[slot] == 5 { 1 } else { 0 }
+            let mp: u64 = ptr_of(http_req_model) + slot * 128
+            let ml: u64 = u64(http_req_model_len[slot])
+
+            if http_req_stream[slot] == 1 {
+                _ = http_write_sse_headers(fd)
+                _ = http_write_sse_token(fd, rid, is_chat, mp, ml, ptr_of(MOCK_SSE_TOK0), MOCK_SSE_TOK0.len)
+                _ = http_write_sse_token(fd, rid, is_chat, mp, ml, ptr_of(MOCK_SSE_TOK1), MOCK_SSE_TOK1.len)
+                _ = http_write_sse_done(fd, rid, is_chat, mp, ml, 0)
+                _ = http_record_tokens(2)
+            } else {
+                _ = http_write_json_resp(fd, rid, is_chat, mp, ml, ptr_of(MOCK_CMPL_OUT), MOCK_CMPL_OUT.len, 4, 3, 0)
+                _ = http_record_tokens(3)
+            }
+            _ = http_conn_close(slot)
+        }
+        // Stop once all 7 loopback requests have been answered
+        if http_metrics[0] >= 7 { break }
+        if now_ns() - t_start > 3000000000 { break }
+    }
+
+    _ = http_server_close()
+    _ = kv_seq_free(u64(sid))
+
+    // Reap child and check exit status
+    buf wstatus: [u32; 2]
+    _ = ptr_write_u32(ptr_of(wstatus), 0)
+    let wr: i64 = sys_syscall(61, pid, ptr_of(wstatus), 0, 0)
+    let st: u64 = u64(ptr_read_u32(ptr_of(wstatus)))
+    let exit_code: u64 = (st >> 8) & 255
+    if wr < 0 or (st & 127) != 0 or exit_code != 0 {
+        return fail_exit(if exit_code != 0 { exit_code } else { 64 })
+    }
+
+    _ = io_put_bytes(ptr_of(S_LIVE_OK), S_LIVE_OK.len)
+    _ = io_put_u64(port)
+    _ = io_put_bytes(ptr_of(S_REQS), S_REQS.len)
+    _ = io_put_u64(http_metrics[0])
+    _ = io_put_bytes(ptr_of(S_SSE), S_SSE.len)
+    _ = io_put_u64(http_metrics[7])
+    _ = io_nl()
+    _ = io_put_bytes(ptr_of(S_ALL_OK), S_ALL_OK.len)
+    _ = io_flush()
+    0

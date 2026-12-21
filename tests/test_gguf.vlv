@@ -1,0 +1,116 @@
+// ===========================================================================
+// Velvet-LLM GGUF Parser Verification & Timing Test (`tests/test_gguf.vlv`)
+// ---------------------------------------------------------------------------
+// Usage: test_gguf <path/to/model.gguf>
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "../src/io_util.vlv"
+include "../src/gguf.vlv"
+
+state arg_path: [u8; 512].align(64)
+
+const S_HDR:    [u8] = "GGUF_OK ver="
+const S_TENS:   [u8] = " tensors="
+const S_KV:     [u8] = " kv="
+const S_ARCH:   [u8] = " arch="
+const S_DIM:    [u8] = " dim="
+const S_HID:    [u8] = " hidden="
+const S_LAY:    [u8] = " layers="
+const S_HEAD:   [u8] = " heads="
+const S_KVH:    [u8] = " kv_heads="
+const S_VOC:    [u8] = " vocab="
+const S_MRG:    [u8] = " merges="
+const S_DOFF:   [u8] = " data_off="
+const S_US:     [u8] = " parse_us="
+const S_ERR:    [u8] = "GGUF_ERR rc="
+const S_TLOOK:  [u8] = "TENSOR "
+const S_TYPE:   [u8] = " type="
+const S_OFF:    [u8] = " abs_off="
+const S_DIMS:   [u8] = " dims=("
+const S_T_EMB:  [u8] = "token_embd.weight"
+const S_T_NRM:  [u8] = "blk.0.attn_norm.weight"
+const S_T_Q:    [u8] = "blk.0.attn_q.weight"
+const S_T_OUT:  [u8] = "output_norm.weight"
+
+fn report_tensor(name_p: u64, name_n: u64) cap(io) -> u64 =
+    let idx: i64 = gguf_find_tensor(name_p, name_n)
+    _ = io_put_bytes(ptr_of(S_TLOOK), S_TLOOK.len)
+    _ = io_put_bytes(name_p, name_n)
+    if idx < 0 {
+        _ = io_putc(32)
+        _ = io_put_i64(idx)
+        _ = io_nl()
+        return 0
+    }
+    let u: u64 = u64(idx)
+    _ = io_put_bytes(ptr_of(S_TYPE), S_TYPE.len)
+    _ = io_put_u64(gguf_tensor_type(u))
+    _ = io_put_bytes(ptr_of(S_OFF), S_OFF.len)
+    _ = io_put_u64(gguf_tensor_abs_off(u))
+    _ = io_put_bytes(ptr_of(S_DIMS), S_DIMS.len)
+    _ = io_put_u64(gguf_tensor_dim(u, 0))
+    if gguf_tensor_ndims(u) >= 2 {
+        _ = io_putc(44)
+        _ = io_put_u64(gguf_tensor_dim(u, 1))
+    }
+    _ = io_putc(41)
+    _ = io_nl()
+    1
+
+fn main() cap(io) -> i64 =
+    let alen: i64 = sys_argv_copy(1, arg_path, 510)
+    if alen <= 0 {
+        _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len)
+        _ = io_put_i64(-99)
+        _ = io_nl()
+        _ = io_flush()
+        return 1
+    }
+    arg_path[u64(alen)] = 0
+
+    let rc: i64 = gguf_open_and_parse(ptr_of(arg_path))
+    if rc < 0 {
+        _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len)
+        _ = io_put_i64(rc)
+        _ = io_nl()
+        _ = io_flush()
+        return 2
+    }
+
+    _ = io_put_bytes(ptr_of(S_HDR), S_HDR.len)
+    _ = io_put_u64(gguf_meta[0])
+    _ = io_put_bytes(ptr_of(S_TENS), S_TENS.len)
+    _ = io_put_u64(gguf_meta[1])
+    _ = io_put_bytes(ptr_of(S_KV), S_KV.len)
+    _ = io_put_u64(gguf_meta[2])
+    _ = io_put_bytes(ptr_of(S_ARCH), S_ARCH.len)
+    _ = io_put_u64(gguf_meta[5])
+    _ = io_put_bytes(ptr_of(S_DIM), S_DIM.len)
+    _ = io_put_u64(gguf_meta[6])
+    _ = io_put_bytes(ptr_of(S_HID), S_HID.len)
+    _ = io_put_u64(gguf_meta[7])
+    _ = io_put_bytes(ptr_of(S_LAY), S_LAY.len)
+    _ = io_put_u64(gguf_meta[8])
+    _ = io_put_bytes(ptr_of(S_HEAD), S_HEAD.len)
+    _ = io_put_u64(gguf_meta[9])
+    _ = io_put_bytes(ptr_of(S_KVH), S_KVH.len)
+    _ = io_put_u64(gguf_meta[10])
+    _ = io_put_bytes(ptr_of(S_VOC), S_VOC.len)
+    _ = io_put_u64(gguf_meta[11])
+    _ = io_put_bytes(ptr_of(S_MRG), S_MRG.len)
+    _ = io_put_u64(gguf_meta[24])
+    _ = io_put_bytes(ptr_of(S_DOFF), S_DOFF.len)
+    _ = io_put_u64(gguf_meta[4])
+    _ = io_put_bytes(ptr_of(S_US), S_US.len)
+    _ = io_put_u64(gguf_meta[30] / 1000)
+    _ = io_nl()
+
+    let ok_all: u64 = report_tensor(ptr_of(S_T_EMB), S_T_EMB.len)
+                    + report_tensor(ptr_of(S_T_NRM), S_T_NRM.len)
+                    + report_tensor(ptr_of(S_T_Q), S_T_Q.len)
+                    + report_tensor(ptr_of(S_T_OUT), S_T_OUT.len)
+    _ = io_flush()
+    _ = gguf_close()
+    if ok_all == 4 { 0 } else { 3 }

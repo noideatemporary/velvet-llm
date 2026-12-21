@@ -1,0 +1,559 @@
+// ===========================================================================
+// Velvet-LLM Zero-Copy `mmap` GGUF v2/v3 Parser (`src/gguf.vlv`)
+// ---------------------------------------------------------------------------
+// Expects `std/linux.vlv`, `std/arena.vlv`, and `src/io_util.vlv`.
+// Features:
+//   - Wall-1 proved pure bounds & alignment helpers (`gguf_range_ok`,
+//     `gguf_align_up`, `gguf_scalar_size`).
+//   - Zero-copy `sys_mmap_ro_file`: reads header, metadata KV pairs, vocab/
+//     merges/scores/token_type offsets, and tensor headers directly from mmap.
+//   - Supports `llama` and `qwen2` architectures (extracts `dim`, `hidden_dim`,
+//     `n_layers`, `n_heads`, `n_kv_heads`, `vocab_size`, `context_length`,
+//     `rope_dim`, `rope_theta`, `rms_eps`, tokenizer metadata & special IDs).
+//   - O(1) open-addressed hash table for `gguf_find_tensor(name_ptr, len)`
+//     returning exact absolute file offset, ggml_type, ndims, and dims[0..3].
+//   - Parses SmolLM2-135M (~139 MB) and Qwen2.5-0.5B (~645 MB) in <2 ms!
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Pure Wall-1 Proved Bounds & Layout Arithmetic
+// ---------------------------------------------------------------------------
+
+fn gguf_range_ok(off: u64, len: u64, file_sz: u64) -> u64
+    ensures result <= 1
+=
+    if off <= file_sz and len <= file_sz - off { 1 } else { 0 }
+
+fn gguf_scalar_size(vtype: u64) -> u64
+    ensures result <= 8
+=
+    if vtype == 0 or vtype == 1 or vtype == 7 { 1 }
+    else if vtype == 2 or vtype == 3 { 2 }
+    else if vtype == 4 or vtype == 5 or vtype == 6 { 4 }
+    else if vtype == 10 or vtype == 11 or vtype == 12 { 8 }
+    else { 0 }
+
+fn gguf_align32(off: u64 in 0..1099511627776) -> u64
+    ensures result >= off and result <= off + 31
+=
+    let rem: u64 = off % 32
+    if rem == 0 { off } else { off + (32 - rem) }
+
+law gguf_range_rejects_overflow(off: u64, len: u64, fsz: u64)
+    requires off > fsz
+    : gguf_range_ok(off, len, fsz) == 0
+
+law gguf_align32_preserves_aligned(k: u64 in 0..1000000):
+    gguf_align32(k * 32) == k * 32
+
+// ---------------------------------------------------------------------------
+// 2. GGUF Constants & Zero-Alloc Static State
+// ---------------------------------------------------------------------------
+
+// Architecture IDs
+//   1 = llama, 2 = qwen2, 3 = other
+// Tokenizer model IDs
+//   1 = llama (SentencePiece), 2 = gpt2 (Byte-level BPE)
+// Tokenizer pre-tokenizer IDs
+//   1 = smollm, 2 = qwen2, 3 = llama3, 4 = gpt2
+
+// gguf_meta indices:
+//   [0]  version (2 or 3)
+//   [1]  tensor_count
+//   [2]  kv_count
+//   [3]  alignment (default 32)
+//   [4]  data_offset (aligned byte offset of tensor data in file)
+//   [5]  arch_id
+//   [6]  dim (embedding_length)
+//   [7]  hidden_dim (feed_forward_length)
+//   [8]  n_layers (block_count)
+//   [9]  n_heads (attention.head_count)
+//   [10] n_kv_heads (attention.head_count_kv)
+//   [11] vocab_size
+//   [12] context_length
+//   [13] rope_dim
+//   [14] rope_theta_f32_bits (default 0x461C4000 = 10000.0f)
+//   [15] rms_eps_f32_bits    (default 0x3727C5AC = 1e-5f)
+//   [16] tok_model_id
+//   [17] tok_pre_id
+//   [18] bos_token_id
+//   [19] eos_token_id
+//   [20] pad_token_id
+//   [21] add_bos_token
+//   [22] vocab_count
+//   [23] vocab_data_off
+//   [24] merges_count
+//   [25] merges_data_off
+//   [26] scores_count
+//   [27] scores_data_off
+//   [28] token_type_count
+//   [29] token_type_off
+//   [30] parse_ns
+//   [31] file_type
+
+state gguf_file:  [u64; 4].align(64)   // [0]=base_ptr, [1]=file_size, [2]=fd, [3]=loaded
+state gguf_meta:  [u64; 32].align(64)
+
+// Vocab & merges offset/length arenas (mmap'd once, 16 bytes per entry: [off: u64, len: u64])
+state gguf_vocab_arena: [u64; 2].align(64)
+state gguf_merge_arena: [u64; 2].align(64)
+
+// Tensor table: up to 2048 tensors, open-addressed hash table of 4096 slots
+state gguf_t_name_off: [u64; 2048].align(64)
+state gguf_t_name_len: [u64; 2048].align(64)
+state gguf_t_ndims:    [u32; 2048].align(64)
+state gguf_t_type:     [u32; 2048].align(64)
+state gguf_t_dim0:     [u64; 2048].align(64)
+state gguf_t_dim1:     [u64; 2048].align(64)
+state gguf_t_dim2:     [u64; 2048].align(64)
+state gguf_t_dim3:     [u64; 2048].align(64)
+state gguf_t_rel_off:  [u64; 2048].align(64)
+state gguf_t_abs_off:  [u64; 2048].align(64)
+state gguf_t_hash:     [u64; 2048].align(64)
+// Hash table stores tensor_idx + 1 (0 = empty)
+state gguf_t_ht:       [u32; 4096].align(64)
+
+// Metadata key literals
+const K_GEN_ARCH:    [u8] = "general.architecture"
+const K_GEN_ALIGN:   [u8] = "general.alignment"
+const K_GEN_FTYPE:   [u8] = "general.file_type"
+const K_ARCH_LLAMA:  [u8] = "llama"
+const K_ARCH_QWEN2:  [u8] = "qwen2"
+const K_SFX_DIM:     [u8] = ".embedding_length"
+const K_SFX_HIDDEN:  [u8] = ".feed_forward_length"
+const K_SFX_LAYERS:  [u8] = ".block_count"
+const K_SFX_HEADS:   [u8] = ".attention.head_count"
+const K_SFX_KVHEADS: [u8] = ".attention.head_count_kv"
+const K_SFX_VOCAB:   [u8] = ".vocab_size"
+const K_SFX_CTX:     [u8] = ".context_length"
+const K_SFX_ROPEDIM: [u8] = ".rope.dimension_count"
+const K_SFX_ROPEFRQ: [u8] = ".rope.freq_base"
+const K_SFX_RMSEPS:  [u8] = ".attention.layer_norm_rms_epsilon"
+
+const K_TOK_MODEL:   [u8] = "tokenizer.ggml.model"
+const K_TOK_PRE:     [u8] = "tokenizer.ggml.pre"
+const K_TOK_TOKENS:  [u8] = "tokenizer.ggml.tokens"
+const K_TOK_MERGES:  [u8] = "tokenizer.ggml.merges"
+const K_TOK_SCORES:  [u8] = "tokenizer.ggml.scores"
+const K_TOK_TTYPE:   [u8] = "tokenizer.ggml.token_type"
+const K_TOK_BOS:     [u8] = "tokenizer.ggml.bos_token_id"
+const K_TOK_EOS:     [u8] = "tokenizer.ggml.eos_token_id"
+const K_TOK_PAD:     [u8] = "tokenizer.ggml.padding_token_id"
+const K_TOK_ADDBOS:  [u8] = "tokenizer.ggml.add_bos_token"
+
+const V_GPT2:        [u8] = "gpt2"
+const V_SMOLLM:      [u8] = "smollm"
+const V_LLAMA3:      [u8] = "llama-bpe"
+
+// ---------------------------------------------------------------------------
+// 3. Fast Key/Suffix Matching Helpers
+// ---------------------------------------------------------------------------
+
+fn gguf_str_eq(p: u64, n: u64, lit: u64, lit_n: u64) with Inline cap(io) -> u64 =
+    if n != lit_n { 0 } else { mem_eq(p, lit, n) }
+
+fn gguf_str_ends_with(p: u64, n: u64, sfx: u64, sfx_n: u64) with Inline cap(io) -> u64 =
+    if n < sfx_n { 0 } else { mem_eq(p + (n - sfx_n), sfx, sfx_n) }
+
+fn gguf_read_int_val(base: u64, off: u64, vtype: u64) with Inline cap(io) -> u64 =
+    if vtype == 0 or vtype == 1 or vtype == 7 { u64(ptr_read_u8(base + off)) }
+    else if vtype == 2 or vtype == 3 { u64(ptr_read_u16(base + off)) }
+    else if vtype == 4 or vtype == 5 or vtype == 6 { u64(ptr_read_u32(base + off)) }
+    else if vtype == 10 or vtype == 11 or vtype == 12 { ptr_read_u64(base + off) }
+    else { 0 }
+
+// Ensure an index arena has at least `need_bytes` bytes (anon rw mmap).
+fn gguf_ensure_arena(handle: u64, need_bytes: u64) cap(io) -> u64 =
+    let cur_p: u64 = ptr_read_u64(handle)
+    let cur_sz: u64 = ptr_read_u64(handle + 8)
+    if cur_p != 0 and cur_sz >= need_bytes { return cur_p }
+    if cur_p != 0 {
+        _ = sys_munmap(cur_p, cur_sz)
+    }
+    let alloc_sz: u64 = ((need_bytes + 4095) / 4096) * 4096
+    let np: i64 = sys_mmap_anon_rw(alloc_sz)
+    if np < 0 {
+        _ = ptr_write_u64(handle, 0)
+        _ = ptr_write_u64(handle + 8, 0)
+        return 0
+    }
+    _ = ptr_write_u64(handle, u64(np))
+    _ = ptr_write_u64(handle + 8, alloc_sz)
+    u64(np)
+
+// Walk a GGUF string array of `count` elements starting at `off`, optionally
+// recording packed `(str_len << 32) | str_off` into `idx_base` (8 bytes/entry,
+// halves page faults on 151k-vocab models!). Returns new `off` or `0` on error.
+fn gguf_walk_str_array(base: u64, fsz: u64, start_off: u64, count: u64, idx_base: u64) cap(io) -> u64 =
+    let off: u64 = start_off
+    let i: u64 = 0
+    if idx_base != 0 {
+        let out_p: u64 = idx_base
+        loop {
+            if i >= count { break }
+            if off > fsz or fsz - off < 8 { return 0 }
+            let slen: u64 = ptr_read_u64(base + off)
+            off = off + 8
+            if slen > fsz - off { return 0 }
+            _ = ptr_write_u64(out_p, (slen << 32) | (off & 0xFFFFFFFF))
+            out_p = out_p + 8
+            off = off + slen
+            i = i + 1
+        }
+    } else {
+        loop {
+            if i >= count { break }
+            if off > fsz or fsz - off < 8 { return 0 }
+            let slen: u64 = ptr_read_u64(base + off)
+            off = off + 8
+            if slen > fsz - off { return 0 }
+            off = off + slen
+            i = i + 1
+        }
+    }
+    off
+
+// ---------------------------------------------------------------------------
+// 4. Main Zero-Copy GGUF Open & Parse
+// ---------------------------------------------------------------------------
+
+fn gguf_close() cap(io) -> u64 =
+    if gguf_file[3] == 1 {
+        if gguf_file[0] != 0 and gguf_file[1] > 0 {
+            _ = sys_munmap(gguf_file[0], gguf_file[1])
+        }
+        if gguf_file[2] != 0 {
+            _ = sys_close(i64(gguf_file[2]))
+        }
+        gguf_file[0] = 0
+        gguf_file[1] = 0
+        gguf_file[2] = 0
+        gguf_file[3] = 0
+    }
+    0
+
+fn gguf_open_and_parse(path_cstr: u64) cap(io) -> i64 =
+    _ = gguf_close()
+    let t0: u64 = now_ns()
+
+    // Reset metadata & tensor hash table
+    for i in 0..32 { gguf_meta[i] = 0 }
+    gguf_meta[3] = 32                 // default alignment = 32
+    gguf_meta[14] = 0x461C4000        // default rope_theta = 10000.0f
+    gguf_meta[15] = 0x3727C5AC        // default rms_eps = 1e-5f
+    for i in 0..4096 { gguf_t_ht[i] = 0 }
+
+    let fd: i64 = sys_open_file(path_cstr, 0, 0)
+    if fd < 0 { return -1 }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 24 {
+        _ = sys_close(fd)
+        return -2
+    }
+    let fsz: u64 = u64(fsz_i)
+    let mapped: i64 = sys_mmap_ro_file(fd, fsz)
+    if mapped < 0 {
+        _ = sys_close(fd)
+        return -3
+    }
+    let base: u64 = u64(mapped)
+    gguf_file[0] = base
+    gguf_file[1] = fsz
+    gguf_file[2] = u64(fd)
+    gguf_file[3] = 1
+
+    // Header: magic("GGUF"=0x46554747), version(2|3), tensor_count, kv_count
+    let magic: u64 = u64(ptr_read_u32(base))
+    if magic != 0x46554747 { return -4 }
+    let ver: u64 = u64(ptr_read_u32(base + 4))
+    if ver != 2 and ver != 3 { return -5 }
+    let n_tensors: u64 = ptr_read_u64(base + 8)
+    let n_kv: u64 = ptr_read_u64(base + 16)
+    if n_tensors > 2048 { return -6 }
+    gguf_meta[0] = ver
+    gguf_meta[1] = n_tensors
+    gguf_meta[2] = n_kv
+
+    // Parse KV section
+    let off: u64 = 24
+    let ki: u64 = 0
+    loop {
+        if ki >= n_kv { break }
+        if gguf_range_ok(off, 8, fsz) == 0 { return -10 }
+        let klen: u64 = ptr_read_u64(base + off)
+        off = off + 8
+        if gguf_range_ok(off, klen, fsz) == 0 { return -11 }
+        let kp: u64 = base + off
+        off = off + klen
+
+        if gguf_range_ok(off, 4, fsz) == 0 { return -12 }
+        let vtype: u64 = u64(ptr_read_u32(base + off))
+        off = off + 4
+
+        let ssz: u64 = gguf_scalar_size(vtype)
+        if ssz > 0 {
+            if gguf_range_ok(off, ssz, fsz) == 0 { return -13 }
+            let val: u64 = gguf_read_int_val(base, off, vtype)
+            off = off + ssz
+
+            if gguf_str_eq(kp, klen, ptr_of(K_GEN_ALIGN), K_GEN_ALIGN.len) == 1 {
+                if val >= 1 and val <= 65536 { gguf_meta[3] = val }
+            } else if gguf_str_eq(kp, klen, ptr_of(K_GEN_FTYPE), K_GEN_FTYPE.len) == 1 {
+                gguf_meta[31] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_DIM), K_SFX_DIM.len) == 1 {
+                gguf_meta[6] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_HIDDEN), K_SFX_HIDDEN.len) == 1 {
+                gguf_meta[7] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_LAYERS), K_SFX_LAYERS.len) == 1 {
+                gguf_meta[8] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_HEADS), K_SFX_HEADS.len) == 1 {
+                gguf_meta[9] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_KVHEADS), K_SFX_KVHEADS.len) == 1 {
+                gguf_meta[10] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_VOCAB), K_SFX_VOCAB.len) == 1 {
+                gguf_meta[11] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_CTX), K_SFX_CTX.len) == 1 {
+                gguf_meta[12] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_ROPEDIM), K_SFX_ROPEDIM.len) == 1 {
+                gguf_meta[13] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_ROPEFRQ), K_SFX_ROPEFRQ.len) == 1 {
+                gguf_meta[14] = val
+            } else if gguf_str_ends_with(kp, klen, ptr_of(K_SFX_RMSEPS), K_SFX_RMSEPS.len) == 1 {
+                gguf_meta[15] = val
+            } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_BOS), K_TOK_BOS.len) == 1 {
+                gguf_meta[18] = val
+            } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_EOS), K_TOK_EOS.len) == 1 {
+                gguf_meta[19] = val
+            } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_PAD), K_TOK_PAD.len) == 1 {
+                gguf_meta[20] = val
+            } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_ADDBOS), K_TOK_ADDBOS.len) == 1 {
+                gguf_meta[21] = val
+            }
+        } else if vtype == 8 {
+            // STRING
+            if gguf_range_ok(off, 8, fsz) == 0 { return -14 }
+            let slen: u64 = ptr_read_u64(base + off)
+            off = off + 8
+            if gguf_range_ok(off, slen, fsz) == 0 { return -15 }
+            let vp: u64 = base + off
+            off = off + slen
+
+            if gguf_str_eq(kp, klen, ptr_of(K_GEN_ARCH), K_GEN_ARCH.len) == 1 {
+                if gguf_str_eq(vp, slen, ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len) == 1 {
+                    gguf_meta[5] = 1
+                } else if gguf_str_eq(vp, slen, ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len) == 1 {
+                    gguf_meta[5] = 2
+                } else {
+                    gguf_meta[5] = 3
+                }
+            } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_MODEL), K_TOK_MODEL.len) == 1 {
+                if gguf_str_eq(vp, slen, ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len) == 1 {
+                    gguf_meta[16] = 1
+                } else if gguf_str_eq(vp, slen, ptr_of(V_GPT2), V_GPT2.len) == 1 {
+                    gguf_meta[16] = 2
+                }
+            } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_PRE), K_TOK_PRE.len) == 1 {
+                if gguf_str_eq(vp, slen, ptr_of(V_SMOLLM), V_SMOLLM.len) == 1 {
+                    gguf_meta[17] = 1
+                } else if gguf_str_eq(vp, slen, ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len) == 1 {
+                    gguf_meta[17] = 2
+                } else if gguf_str_eq(vp, slen, ptr_of(V_LLAMA3), V_LLAMA3.len) == 1 {
+                    gguf_meta[17] = 3
+                } else {
+                    gguf_meta[17] = 4
+                }
+            }
+        } else if vtype == 9 {
+            // ARRAY
+            if gguf_range_ok(off, 12, fsz) == 0 { return -16 }
+            let etype: u64 = u64(ptr_read_u32(base + off))
+            let alen: u64 = ptr_read_u64(base + off + 4)
+            off = off + 12
+
+            let esz: u64 = gguf_scalar_size(etype)
+            if esz > 0 {
+                // Check multiplication overflow safely
+                if alen > (fsz / esz) + 1 { return -17 }
+                let total_b: u64 = alen * esz
+                if gguf_range_ok(off, total_b, fsz) == 0 { return -18 }
+                if gguf_str_eq(kp, klen, ptr_of(K_TOK_SCORES), K_TOK_SCORES.len) == 1 and etype == 6 {
+                    gguf_meta[26] = alen
+                    gguf_meta[27] = off
+                } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_TTYPE), K_TOK_TTYPE.len) == 1 and etype == 5 {
+                    gguf_meta[28] = alen
+                    gguf_meta[29] = off
+                }
+                off = off + total_b
+            } else if etype == 8 {
+                let idx_p: u64 = 0
+                if gguf_str_eq(kp, klen, ptr_of(K_TOK_TOKENS), K_TOK_TOKENS.len) == 1 {
+                    gguf_meta[22] = alen
+                    gguf_meta[23] = off
+                    if gguf_meta[11] == 0 { gguf_meta[11] = alen }
+                    idx_p = gguf_ensure_arena(ptr_of(gguf_vocab_arena), alen * 8)
+                    if idx_p == 0 { return -19 }
+                } else if gguf_str_eq(kp, klen, ptr_of(K_TOK_MERGES), K_TOK_MERGES.len) == 1 {
+                    gguf_meta[24] = alen
+                    gguf_meta[25] = off
+                    idx_p = gguf_ensure_arena(ptr_of(gguf_merge_arena), alen * 8)
+                    if idx_p == 0 { return -20 }
+                }
+                let next_off: u64 = gguf_walk_str_array(base, fsz, off, alen, idx_p)
+                if next_off == 0 and alen > 0 { return -21 }
+                off = next_off
+            } else {
+                return -22
+            }
+        } else {
+            return -23
+        }
+        ki = ki + 1
+    }
+
+    // Default n_kv_heads and rope_dim if omitted
+    if gguf_meta[10] == 0 { gguf_meta[10] = gguf_meta[9] }
+    if gguf_meta[13] == 0 and gguf_meta[9] > 0 {
+        gguf_meta[13] = gguf_meta[6] / gguf_meta[9]
+    }
+
+    // Parse Tensor Infos & populate O(1) hash table
+    let ti: u64 = 0
+    loop {
+        if ti >= n_tensors { break }
+        if gguf_range_ok(off, 8, fsz) == 0 { return -30 }
+        let nlen: u64 = ptr_read_u64(base + off)
+        off = off + 8
+        if gguf_range_ok(off, nlen, fsz) == 0 { return -31 }
+        let name_off: u64 = off
+        off = off + nlen
+
+        if gguf_range_ok(off, 4, fsz) == 0 { return -32 }
+        let ndims: u64 = u64(ptr_read_u32(base + off))
+        off = off + 4
+        if ndims > 4 { return -33 }
+        if gguf_range_ok(off, ndims * 8 + 12, fsz) == 0 { return -34 }
+
+        let d0: u64 = if ndims >= 1 { ptr_read_u64(base + off) } else { 1 }
+        let d1: u64 = if ndims >= 2 { ptr_read_u64(base + off + 8) } else { 1 }
+        let d2: u64 = if ndims >= 3 { ptr_read_u64(base + off + 16) } else { 1 }
+        let d3: u64 = if ndims >= 4 { ptr_read_u64(base + off + 24) } else { 1 }
+        off = off + ndims * 8
+
+        let gtype: u64 = u64(ptr_read_u32(base + off))
+        let rel_off: u64 = ptr_read_u64(base + off + 4)
+        off = off + 12
+
+        gguf_t_name_off[ti] = name_off
+        gguf_t_name_len[ti] = nlen
+        gguf_t_ndims[ti] = u32(ndims)
+        gguf_t_type[ti] = u32(gtype)
+        gguf_t_dim0[ti] = d0
+        gguf_t_dim1[ti] = d1
+        gguf_t_dim2[ti] = d2
+        gguf_t_dim3[ti] = d3
+        gguf_t_rel_off[ti] = rel_off
+
+        let h: u64 = hash_bytes64(base + name_off, nlen)
+        gguf_t_hash[ti] = h
+        let slot: u64 = h & 4095
+        loop {
+            if gguf_t_ht[slot] == 0 {
+                gguf_t_ht[slot] = u32(ti + 1)
+                break
+            }
+            slot = (slot + 1) & 4095
+        }
+        ti = ti + 1
+    }
+
+    // Align tensor data start offset & resolve absolute file offsets
+    let align: u64 = gguf_meta[3]
+    let data_off: u64 = off
+    if align == 32 and off <= 1099511627776 {
+        data_off = gguf_align32(off)
+    } else if align >= 1 {
+        let rem: u64 = off % align
+        if rem != 0 { data_off = off + (align - rem) }
+    }
+    gguf_meta[4] = data_off
+
+    let ti2: u64 = 0
+    loop {
+        if ti2 >= n_tensors { break }
+        gguf_t_abs_off[ti2] = data_off + gguf_t_rel_off[ti2]
+        ti2 = ti2 + 1
+    }
+
+    let t1: u64 = now_ns()
+    gguf_meta[30] = if t1 >= t0 { t1 - t0 } else { 0 }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. O(1) Tensor & Vocab Accessors
+// ---------------------------------------------------------------------------
+
+fn gguf_find_tensor(name_ptr: u64, name_len: u64) cap(io) -> i64 =
+    let base: u64 = gguf_file[0]
+    if base == 0 { return -1 }
+    let h: u64 = hash_bytes64(name_ptr, name_len)
+    let slot: u64 = h & 4095
+    let probes: u64 = 0
+    loop {
+        if probes >= 4096 { break }
+        let ent: u32 = gguf_t_ht[slot]
+        if ent == 0 { return -1 }
+        let idx: u64 = u64(ent - 1)
+        if gguf_t_hash[idx] == h and gguf_t_name_len[idx] == name_len {
+            if mem_eq(base + gguf_t_name_off[idx], name_ptr, name_len) == 1 {
+                return i64(idx)
+            }
+        }
+        slot = (slot + 1) & 4095
+        probes = probes + 1
+    }
+    -1
+
+fn gguf_tensor_abs_off(idx: u64) with Inline cap(io) -> u64 =
+    if idx < gguf_meta[1] { gguf_t_abs_off[idx] } else { 0 }
+
+fn gguf_tensor_ptr(idx: u64) with Inline cap(io) -> u64 =
+    if idx < gguf_meta[1] { gguf_file[0] + gguf_t_abs_off[idx] } else { 0 }
+
+fn gguf_tensor_type(idx: u64) with Inline cap(io) -> u64 =
+    if idx < gguf_meta[1] { u64(gguf_t_type[idx]) } else { 0 }
+
+fn gguf_tensor_ndims(idx: u64) with Inline cap(io) -> u64 =
+    if idx < gguf_meta[1] { u64(gguf_t_ndims[idx]) } else { 0 }
+
+fn gguf_tensor_dim(idx: u64, d: u64) with Inline cap(io) -> u64 =
+    if idx >= gguf_meta[1] { 0 }
+    else if d == 0 { gguf_t_dim0[idx] }
+    else if d == 1 { gguf_t_dim1[idx] }
+    else if d == 2 { gguf_t_dim2[idx] }
+    else if d == 3 { gguf_t_dim3[idx] }
+    else { 1 }
+
+fn gguf_vocab_str_ptr(tok_id: u64) with Inline cap(io) -> u64 =
+    if tok_id >= gguf_meta[22] { return 0 }
+    let vp: u64 = gguf_vocab_arena[0]
+    gguf_file[0] + (ptr_read_u64(vp + tok_id * 8) & 0xFFFFFFFF)
+
+fn gguf_vocab_str_len(tok_id: u64) with Inline cap(io) -> u64 =
+    if tok_id >= gguf_meta[22] { return 0 }
+    let vp: u64 = gguf_vocab_arena[0]
+    ptr_read_u64(vp + tok_id * 8) >> 32
+
+fn gguf_merge_str_ptr(m_id: u64) with Inline cap(io) -> u64 =
+    if m_id >= gguf_meta[24] { return 0 }
+    let mp: u64 = gguf_merge_arena[0]
+    gguf_file[0] + (ptr_read_u64(mp + m_id * 8) & 0xFFFFFFFF)
+
+fn gguf_merge_str_len(m_id: u64) with Inline cap(io) -> u64 =
+    if m_id >= gguf_meta[24] { return 0 }
+    let mp: u64 = gguf_merge_arena[0]
+    ptr_read_u64(mp + m_id * 8) >> 32
+
+fn gguf_token_type_of(tok_id: u64) with Inline cap(io) -> i64 =
+    if tok_id >= gguf_meta[28] { return 1 }
+    let off: u64 = gguf_meta[29] + tok_id * 4
+    i64(i32(ptr_read_u32(gguf_file[0] + off)))

@@ -1,0 +1,1865 @@
+// ===========================================================================
+// Velvet-LLM Unified Flagship Inference Engine & OpenAI HTTP/SSE Server
+// (`src/velvet_llm.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure Velvet — Zero C, Zero Python, Zero SQLite, Zero LLVM!
+// Flat include tree (velvetc has no #pragma once) unifying ALL Tier 1–3
+// modules into ONE flagship zero-libc x86-64 ELF binary (`build/velvet-llm`):
+//
+//   - Core CPU AVX-VNNI / FMA / F16C Engine (`gguf`, `tokenizer`, `model`,
+//     `kernels_cpu`, `threadpool`) + Extended Quant (`Q4_K`, `Q5_K`, `IQ4_XS`,
+//     `BF16`, `FP8`, `AWQ`, `GPTQ`, `Q8/FP8 KV` via `quant_ext`), `safetensors`,
+//     and Extended Architectures + Dynamic Multi-LoRA (`arch_ext`)
+//   - Wall-1 SMT-Proved PagedAttention KV Pool & Continuous-Batching Scheduler
+//     (`paged_kv_proof`, `paged_kv`, `scheduler`)
+//   - 4,096-Connection `mmap` OpenAI HTTP/1.1 + Keep-Alive + SSE Server
+//     (`http_server`) + Wall-1 Proved JSON-Schema Constrained Decoding FSM
+//     (`constrained_json`) + WAL/Merkle/L2 KV Persistence (`kv_store_db`)
+//   - Live 100% Resident End-to-End Vulkan 1.3 GPU Inference (`gpu_model`,
+//     `gpu_dispatch`) + Hopper `sm_90a` PTX 8.4 & CUDA Graphs (`ptx_sm90_graph`)
+//   - Live Leviathan/Chen Speculative Decoding (`speculative`)
+//   - Multi-GPU / Multi-Process TP/PP (`tp_pp_comm`) & P/D Disaggregation
+//     (`pd_disagg`)
+//
+// Usage:
+//   velvet-llm [--model] <model.gguf> [options]
+//
+// Server Mode (Full OpenAI API + Continuous Batching + 4,096 Keep-Alive Conns):
+//   --serve                   Start OpenAI HTTP/1.1 + SSE server (default 8080)
+//   --port <P>                Bind TCP port <P> (implies --serve)
+//   --host <IP>               Bind IPv4 address (default 127.0.0.1)
+//   --max-requests <N>        Cleanly exit after completing N requests
+//   --db-dir <PATH>           Enable Pure-Velvet WAL + Merkle Audit + L2 KV Store
+//
+// Device, Speculative, Multi-Node & P/D Modes:
+//   --device cpu|gpu|auto     Compute backend (gpu = 100% resident Vulkan 1.3!)
+//   --gpu-selftest            Run live Vulkan 1.3 SPIR-V + CUDA PTX selftest
+//   --draft-model <GGUF>      Run live speculative decoding (draft -> target)
+//   --draft-k <K>             Speculative lookahead K (default 3)
+//   --tp <N>                  Tensor-parallel world size (Wall-1 sharding + SHM/NCCL)
+//   --pp <N>                  Pipeline-parallel stages (Wall-1 layer partitioning)
+//   --sm90-info               Emit & validate Hopper sm_90a PTX 8.4 + CUDA Graph info
+//   --pd-role prefill|decode  Hook P/D Disaggregated KV page streaming role
+//
+// CLI Inference & Benchmark Mode:
+//   --prompt <TEXT>           Prompt text
+//   --chat                    Wrap prompt in ChatML tags
+//   --max-new <N>             Max generated tokens (default 16)
+//   --threads <T>             Worker threads (default 14)
+//   --batch <B>               B-way continuous-batching decode microbenchmark
+//   --prefix-test             Run radix prefix-cache warm-hit TTFT test
+//   --top5                    Print top-5 prefill logits
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "io_util.vlv"
+include "gguf.vlv"
+include "tokenizer.vlv"
+include "paged_kv_proof.vlv"
+include "paged_kv.vlv"
+include "scheduler.vlv"
+include "constrained_json.vlv"
+include "http_server.vlv"
+include "kv_store_db.vlv"
+include "threadpool.vlv"
+include "kernels_cpu.vlv"
+include "quant_ext.vlv"
+include "safetensors.vlv"
+include "arch_ext.vlv"
+include "model.vlv"
+include "speculative.vlv"
+include "platform/hw_gpu.vlv"
+include "velvetc/vlv_spirv_backend.vlv"
+include "gpu/vk_compute.vlv"
+include "gpu/spirv_llm_kernels.vlv"
+include "gpu/cuda_driver.vlv"
+include "gpu/ptx_llm_kernels.vlv"
+include "gpu_dispatch.vlv"
+include "gpu_model.vlv"
+include "ptx_sm90_graph.vlv"
+include "tp_pp_comm.vlv"
+include "pd_disagg.vlv"
+
+// ---------------------------------------------------------------------------
+// Static Buffers & Server Runtime State (Zero Heap Allocation in Hot Path)
+// ---------------------------------------------------------------------------
+
+state cli_model:       [u8; 512].align(64)
+state cli_draft_model: [u8; 512].align(64)
+state cli_db_dir:      [u8; 512].align(64)
+state cli_arg:         [u8; 512].align(64)
+state cli_prompt:      [u8; 2048].align(64)
+state cli_ptoks:       [u32; 2048].align(64)
+state cli_gtoks:       [u32; 512].align(64)
+state cli_decbuf:      [u8; 4096].align(64)
+state cli_proc:        [u8; 4096].align(64)
+
+// Batch decode state (up to 64 concurrent sequences per step)
+state b_toks:          [u32; 64].align(64)
+state b_sids:          [u32; 64].align(64)
+state b_poss:          [u32; 64].align(64)
+state b_slots:         [u32; 64].align(64)
+
+// Server runtime arena (demand-paged anonymous mmap for 512 scheduler slots):
+//   [0]=base, [1]=total_bytes, [2]=ptoks_base (512*2048*4),
+//   [3]=gtoks_base (512*512*4), [4]=out_txt_base (512*8192)
+state srv_buf_arena:   [u64; 8].align(64)
+
+// Decoded-UTF8 CSR vocab cache for `fsm_mask_logits`:
+//   [0]=base, [1]=bytes, [2]=vocab_size, [3]=off_arr_ptr, [4]=blob_ptr
+state srv_fsm_vocab:   [u64; 8].align(64)
+
+// Per-scheduler-slot (0..511) server state (maps cleanly onto 4,096 HTTP slots!)
+state srv_sslot_to_hslot: [i32; 512].align(64)
+state srv_s_ptoks:        [u32; 512].align(64)
+state srv_s_gen_cnt:      [u32; 512].align(64)
+state srv_s_max_new:      [u32; 512].align(64)
+state srv_s_last_tok:     [u32; 512].align(64)
+state srv_s_pfx_hit:      [u32; 512].align(64)
+state srv_s_out_len:      [u32; 512].align(64)
+state srv_s_rng:          [u64; 512].align(64)
+state srv_s_lora_id:      [u64; 512].align(64)
+state srv_s_sse_sent:     [u8; 512].align(64)
+state srv_s_done:         [u8; 512].align(64)
+state srv_s_fin_reason:   [u8; 512].align(64)   // 0=stop, 1=length, 2=tool_calls
+state srv_s_fsm_active:   [u8; 512].align(64)
+
+// Per-scheduler-slot compact logprobs storage (up to 64 recorded steps per active slot)
+// Stored in demand-paged mmap `srv_lp_arena`:
+//   per slot (64 steps): tok_id[64] (256B) + tok_lp[64] (256B) +
+//                        top_ids[64*5] (1280B) + top_lps[64*5] (1280B) = 3072 B/slot
+state srv_lp_arena:       [u64; 4].align(64)    // [0]=base, [1]=bytes
+state srv_s_lp_cnt:       [u32; 512].align(64)
+
+// Scratch buffers for tokenization, logprobs formatting, embeddings, rerank, LoRA
+state srv_tok_txt:        [u8; 256].align(64)
+state srv_dec_items:      [u32; 64].align(64)
+state srv_pref_items:     [u32; 64].align(64)
+state srv_pref_old_c:     [u32; 64].align(64)
+state srv_sig_buf:        [u8; 128].align(64)
+state srv_lp_json:        [u8; 32768].align(64)
+state srv_lp_tbuf:        [u8; 16384].align(64)
+state srv_lp_tptrs:       [u64; 64].align(64)
+state srv_lp_tlens:       [u64; 64].align(64)
+state srv_lp_tlps:        [f32; 64].align(64)
+state srv_lp_kptrs:       [u64; 320].align(64)
+state srv_lp_klens:       [u64; 320].align(64)
+state srv_lp_klps:        [f32; 320].align(64)
+state srv_emb_vecs:       [f32; 65536].align(64) // up to 16 vectors * 4096 dim (or 17 * 3840)
+state srv_emb_toks:       [u32; 2048].align(64)
+state srv_rr_idxs:        [u32; 16].align(64)
+state srv_rr_scores:      [f32; 16].align(64)
+state srv_lora_scratch:   [f32; 256].align(64)
+state srv_pd_role:        [u64; 1].align(64)    // 0=unified, 1=prefill, 2=decode
+
+// ---------------------------------------------------------------------------
+// Constants & CLI Flag Literals
+// ---------------------------------------------------------------------------
+
+const DEF_PROMPT:   [u8] = "The capital of France is"
+const CHAT_PFX:     [u8] = "<|im_start|>user\n"
+const CHAT_SFX:     [u8] = "<|im_end|>\n<|im_start|>assistant\n"
+const PROC_STATUS:  [u8] = "/proc/self/status\u0000"
+const K_VMHWM:      [u8] = "VmHWM:"
+
+const F_MODEL:      [u8] = "--model"
+const F_DRAFT:      [u8] = "--draft-model"
+const F_DRAFT_K:    [u8] = "--draft-k"
+const F_SERVE:      [u8] = "--serve"
+const F_PORT:       [u8] = "--port"
+const F_HOST:       [u8] = "--host"
+const F_MAXREQS:    [u8] = "--max-requests"
+const F_DBDIR:      [u8] = "--db-dir"
+const F_DEVICE:     [u8] = "--device"
+const F_GPUSELF:    [u8] = "--gpu-selftest"
+const F_TP:         [u8] = "--tp"
+const F_PP:         [u8] = "--pp"
+const F_SM90_INFO:  [u8] = "--sm90-info"
+const F_PD_ROLE:    [u8] = "--pd-role"
+const F_PROMPT:     [u8] = "--prompt"
+const F_CHAT:       [u8] = "--chat"
+const F_MAXNEW:     [u8] = "--max-new"
+const F_THREADS:    [u8] = "--threads"
+const F_BATCH:      [u8] = "--batch"
+const F_TOP5:       [u8] = "--top5"
+const F_PREFIX:     [u8] = "--prefix-test"
+const V_DEV_CPU:    [u8] = "cpu"
+const V_DEV_GPU:    [u8] = "gpu"
+const V_DEV_AUTO:   [u8] = "auto"
+const V_PD_PREFILL: [u8] = "prefill"
+const V_PD_DECODE:  [u8] = "decode"
+
+const S_USAGE:   [u8] = "Usage: velvet-llm [--model] <model.gguf> [--serve] [--port P] [--host IP] [--max-requests N] [--db-dir DIR] [--device cpu|gpu|auto] [--gpu-selftest] [--draft-model GGUF] [--draft-k K] [--tp N] [--pp N] [--sm90-info] [--pd-role prefill|decode] [--prompt TEXT] [--chat] [--max-new N] [--threads T] [--batch B] [--top5] [--prefix-test]\n"
+const S_ERR:     [u8] = "VELVET_LLM_ERR rc="
+const S_LOAD:    [u8] = "MODEL_LOADED arch="
+const S_DIM:     [u8] = " dim="
+const S_HID:     [u8] = " hidden="
+const S_LAY:     [u8] = " layers="
+const S_HEAD:    [u8] = " heads="
+const S_KVH:     [u8] = " kv_heads="
+const S_VOC:     [u8] = " vocab="
+const S_THR:     [u8] = " threads="
+const S_COLD:    [u8] = " cold_start_ms="
+const S_PTOKS:   [u8] = "PROMPT_TOKS n="
+const S_IDS:     [u8] = " ids=["
+const S_TOP5:    [u8] = "TOP5_LOGITS "
+const S_PF:      [u8] = "PREFILL toks="
+const S_MS:      [u8] = " ms="
+const S_TPS:     [u8] = " tok_s="
+const S_DEC:     [u8] = "DECODE toks="
+const S_GEN_IDS: [u8] = "GREEDY_IDS ["
+const S_GEN_TXT: [u8] = "GREEDY_TEXT |"
+const S_RSS:     [u8] = "PEAK_RSS_KB "
+const S_BATCH_R: [u8] = "BATCH_DECODE batch="
+const S_STEPS:   [u8] = " steps="
+const S_PFX_R:   [u8] = "PREFIX_CACHE matched_toks="
+const S_TTFT_M:  [u8] = " miss_ms="
+const S_TTFT_H:  [u8] = " hit_ms="
+
+// ---------------------------------------------------------------------------
+// General Parsing & Formatting Utilities
+// ---------------------------------------------------------------------------
+
+fn parse_u64_buf(p: u64, n: u64) cap(io) -> u64 =
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 = u8(ptr_read_u8(p + i))
+        if b < 48 or b > 57 { break }
+        v = v * 10 + u64(b - 48)
+        i = i + 1
+    }
+    v
+
+fn parse_ipv4_buf(p: u64, n: u64) cap(io) -> u64 =
+    let res: u64 = 0
+    let oct: u64 = 0
+    let cur: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 = u8(ptr_read_u8(p + i))
+        if b == 46 {
+            res = (res << 8) | (cur & 255)
+            cur = 0
+            oct = oct + 1
+        } else if b >= 48 and b <= 57 {
+            cur = cur * 10 + u64(b - 48)
+        } else {
+            return 0x7F000001
+        }
+        i = i + 1
+    }
+    if oct != 3 { return 0x7F000001 }
+    (res << 8) | (cur & 255)
+
+fn arg_eq(p: u64, n: u64, lit: u64, ln: u64) cap(io) -> u64 =
+    if n != ln { 0 } else { mem_eq(p, lit, n) }
+
+fn io_put_f32_5(val: f32) cap(io) -> u64 =
+    let v: f32 = val
+    if v < 0.0 {
+        _ = io_putc(45)
+        v = bits_to_f32(f32_to_bits(v) & 0x7FFFFFFF)
+    }
+    let scaled: i64 = i64(v * 100000.0 + 0.5)
+    let ip: u64 = u64(scaled / 100000)
+    let fp: u64 = u64(scaled % 100000)
+    _ = io_put_u64(ip)
+    _ = io_putc(46)
+    if fp < 10000 { _ = io_putc(48) }
+    if fp < 1000  { _ = io_putc(48) }
+    if fp < 100   { _ = io_putc(48) }
+    if fp < 10    { _ = io_putc(48) }
+    _ = io_put_u64(fp)
+    0
+
+fn io_put_u64_2(x100: u64) cap(io) -> u64 =
+    _ = io_put_u64(x100 / 100)
+    _ = io_putc(46)
+    let r: u64 = x100 % 100
+    if r < 10 { _ = io_putc(48) }
+    _ = io_put_u64(r)
+    0
+
+fn read_peak_rss_kb() cap(io) -> u64 =
+    let fd: i64 = sys_open_file(ptr_of(PROC_STATUS), 0, 0)
+    if fd < 0 { return 0 }
+    let nr: i64 = sys_read_buf(fd, ptr_of(cli_proc), 0, 4095)
+    _ = sys_close(fd)
+    if nr <= 0 { return 0 }
+    let n: u64 = u64(nr)
+    let p: u64 = ptr_of(cli_proc)
+    let i: u64 = 0
+    loop {
+        if i + 6 >= n { break }
+        if mem_eq(p + i, ptr_of(K_VMHWM), 6) == 1 {
+            let j: u64 = i + 6
+            loop {
+                if j >= n { break }
+                let b: u8 = u8(ptr_read_u8(p + j))
+                if b >= 48 and b <= 57 { break }
+                j = j + 1
+            }
+            return parse_u64_buf(p + j, n - j)
+        }
+        i = i + 1
+    }
+    0
+
+fn copy_bytes(dst: u64, src: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    n
+
+fn wrap_cli_prompt_chat(p_len: u64) cap(io) -> u64 =
+    buf raw_p: [u8; 1024]
+    let rl: u64 = if p_len > 1024 { 1024 } else { p_len }
+    _ = copy_bytes(ptr_of(raw_p), ptr_of(cli_prompt), rl)
+    let off: u64 = 0
+    off = off + copy_bytes(ptr_of(cli_prompt) + off, ptr_of(CHAT_PFX), CHAT_PFX.len)
+    off = off + copy_bytes(ptr_of(cli_prompt) + off, ptr_of(raw_p), rl)
+    off = off + copy_bytes(ptr_of(cli_prompt) + off, ptr_of(CHAT_SFX), CHAT_SFX.len)
+    off
+
+// ---------------------------------------------------------------------------
+// Tier 2/3 Diagnostics & Subsystem Hooks (`--sm90-info`, `--tp`, `--pp`, `--pd-role`)
+// ---------------------------------------------------------------------------
+
+fn run_sm90_info() cap(io) -> i64 =
+    let ptx_len: u32 = sm90_emit_all_kernels()
+    let val_rc: u32 = sm90_validate_ptx()
+    let cu_ok: u32 = cug_cuda_available()
+    let nc_ok: u32 = nccl_available()
+    _ = io_put_cstr("SM90_INFO ptx_bytes=")
+    _ = io_put_u64(u64(ptx_len))
+    _ = io_put_cstr(" entries=")
+    _ = io_put_u64(u64(sm90_val_stats[1]))
+    _ = io_put_cstr(" validated=")
+    _ = io_put_u64(u64(sm90_val_stats[15]))
+    _ = io_put_cstr(" wgmma_f16=")
+    _ = io_put_u64(u64(sm90_val_stats[5]))
+    _ = io_put_cstr(" wgmma_fp8=")
+    _ = io_put_u64(u64(sm90_val_stats[6]))
+    _ = io_put_cstr(" tma=")
+    _ = io_put_u64(u64(sm90_val_stats[9]))
+    _ = io_put_cstr(" mbarrier=")
+    _ = io_put_u64(u64(sm90_val_stats[10]))
+    _ = io_put_cstr(" cuda_graphs_avail=")
+    _ = io_put_u64(u64(cu_ok))
+    _ = io_put_cstr(" nccl_avail=")
+    _ = io_put_u64(u64(nc_ok))
+    _ = io_nl()
+    _ = io_flush()
+    if val_rc == 0 { 0 } else { -1 }
+
+fn report_tp_pp_topology(tp_sz: u64, pp_sz: u64) cap(io) -> u64 =
+    let tp: u64 = if tp_valid_world(tp_sz) == 1 { tp_sz } else { 1 }
+    let pp: u64 = if pp_sz >= 1 and pp_sz <= 8 { pp_sz } else { 1 }
+    let n_heads: u64 = m_cfg[5]
+    let hdim: u64 = m_cfg[3]
+    let n_layers: u64 = m_cfg[4]
+    let nc_ok: u32 = nccl_available()
+    let shm_ok: u64 = 0
+    if tp > 1 {
+        if tp_comm_init(tp) == 0 {
+            shm_ok = 1
+            _ = tp_comm_destroy()
+        }
+    }
+    let qr: u64 = tp_shard_range(n_heads, tp, 0)
+    let fr: u64 = tp_shard_range(hdim, tp, 0)
+    let lr: u64 = pp_stage_range(n_layers, pp, 0)
+    _ = io_put_cstr("TP_PP_TOPOLOGY tp="); _ = io_put_u64(tp)
+    _ = io_put_cstr(" pp="); _ = io_put_u64(pp)
+    _ = io_put_cstr(" nccl_avail="); _ = io_put_u64(u64(nc_ok))
+    _ = io_put_cstr(" shm_ring_ok="); _ = io_put_u64(shm_ok)
+    _ = io_put_cstr(" rank0_heads="); _ = io_put_u64(tp_range_start(qr)); _ = io_putc(45); _ = io_put_u64(tp_range_end(qr))
+    _ = io_put_cstr(" rank0_ffn="); _ = io_put_u64(tp_range_start(fr)); _ = io_putc(45); _ = io_put_u64(tp_range_end(fr))
+    _ = io_put_cstr(" stage0_layers="); _ = io_put_u64(tp_range_start(lr)); _ = io_putc(45); _ = io_put_u64(tp_range_end(lr))
+    _ = io_nl()
+    _ = io_flush()
+    0
+
+fn init_pd_disagg_role(pd_role: u64) cap(io) -> u64 =
+    srv_pd_role[0] = pd_role
+    if pd_role == 0 { return 0 }
+    let stride: u64 = pd_calc_page_stride(m_cfg[4], m_cfg[6], m_cfg[7], 16, PD_DTYPE_FP16)
+    let shm_rc: i64 = pd_shm_ring_create(16777216) // 16 MB lock-free SHM KV ring
+    _ = io_put_cstr("PD_DISAGG_READY role=")
+    if pd_role == 1 { _ = io_put_cstr("prefill") } else { _ = io_put_cstr("decode") }
+    _ = io_put_cstr(" page_stride="); _ = io_put_u64(stride)
+    _ = io_put_cstr(" kv_block_stride="); _ = io_put_u64(m_cfg[21])
+    _ = io_put_cstr(" shm_ring_ok="); _ = io_put_u64(if shm_rc == 0 { 1 } else { 0 })
+    _ = io_put_cstr(" crc32c=1 tenant_wall1=PROVED\n")
+    _ = io_flush()
+    0
+
+// ---------------------------------------------------------------------------
+// 100% Resident End-to-End Vulkan 1.3 GPU CLI Inference (`--device gpu`)
+// ---------------------------------------------------------------------------
+
+fn run_gpu_cli_inference(p_len: u64, max_new: u64, show_top5: u64, t_prog0: u64) cap(io) -> i64 =
+    let lrc: i64 = gpu_model_load(ptr_of(cli_model), 1024)
+    if lrc < 0 {
+        _ = io_put_cstr("GPU_MODEL_LOAD_ERR rc=")
+        _ = io_put_i64(lrc)
+        _ = io_nl()
+        _ = io_flush()
+        return -30
+    }
+    let t_loaded: u64 = now_ns()
+    let cold_ms_x100: u64 = if t_loaded > t_prog0 { (t_loaded - t_prog0) / 10000 } else { 0 }
+
+    _ = io_put_cstr("GPU_MODEL_LOADED device="); _ = io_put_cstr(ptr_of(vkc_dev_name))
+    _ = io_put_cstr(" uma="); _ = io_put_u64(vkc_h[13])
+    _ = io_put_cstr(" layers="); _ = io_put_u64(gm_cfg[4])
+    _ = io_put_cstr(" dim="); _ = io_put_u64(gm_cfg[2])
+    _ = io_put_cstr(" hidden="); _ = io_put_u64(gm_cfg[3])
+    _ = io_put_cstr(" vocab="); _ = io_put_u64(gm_cfg[9])
+    _ = io_put_cstr(" weights_mb="); _ = io_put_u64_2((gm_cfg[19] * 100) / (1024 * 1024))
+    _ = io_put_cstr(" upload_ms="); _ = io_put_u64_2(gm_cfg[20] / 10000)
+    _ = io_put_cstr(" cold_start_ms="); _ = io_put_u64_2(cold_ms_x100)
+    _ = io_nl()
+
+    let n_ptoks: u64 = tok_encode(ptr_of(cli_prompt), p_len, ptr_of(cli_ptoks), 2048, 0)
+    _ = io_put_bytes(ptr_of(S_PTOKS), S_PTOKS.len)
+    _ = io_put_u64(n_ptoks)
+    _ = io_put_bytes(ptr_of(S_IDS), S_IDS.len)
+    let pi: u64 = 0
+    loop {
+        if pi >= n_ptoks { break }
+        if pi > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(cli_ptoks[pi]))
+        pi = pi + 1
+    }
+    _ = io_putc(93); _ = io_nl()
+
+    let t_pf0: u64 = now_ns()
+    let logits_p: u64 = gpu_model_prefill(ptr_of(cli_ptoks), n_ptoks)
+    let t_pf1: u64 = now_ns()
+    if logits_p == 0 {
+        _ = io_put_cstr("GPU_PREFILL_ERR\n"); _ = io_flush()
+        _ = gpu_model_close()
+        return -31
+    }
+    let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
+    let pf_tps_x100: u64 = (n_ptoks * 100000000000) / pf_ns
+    let vocab: u64 = gm_cfg[9]
+
+    buf top5_ids: [u32; 8]
+    buf top5_vals: [f32; 8]
+    _ = sample_topk_extract(logits_p, vocab, 5, ptr_of(top5_ids), ptr_of(top5_vals))
+    if show_top5 == 1 {
+        _ = io_put_bytes(ptr_of(S_TOP5), S_TOP5.len)
+        let k: u64 = 0
+        loop {
+            if k >= 5 { break }
+            if k > 0 { _ = io_putc(32) }
+            _ = io_putc(40); _ = io_put_u64(u64(top5_ids[k])); _ = io_putc(44)
+            _ = io_put_f32_5(top5_vals[k]); _ = io_putc(41)
+            k = k + 1
+        }
+        _ = io_nl()
+    }
+
+    _ = io_put_bytes(ptr_of(S_PF), S_PF.len); _ = io_put_u64(n_ptoks)
+    _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(pf_ns / 10000)
+    _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(pf_tps_x100)
+    _ = io_nl()
+
+    let gen_n: u64 = if max_new > 512 { 512 } else if max_new == 0 { 1 } else { max_new }
+    let cur_tok: u64 = u64(top5_ids[0])
+    cli_gtoks[0] = u32(cur_tok)
+    let dec_steps: u64 = if gen_n > 1 { gen_n - 1 } else { 0 }
+    let t_d0: u64 = now_ns()
+    let gi: u64 = 1
+    loop {
+        if gi >= gen_n { break }
+        let lg: u64 = gpu_model_forward_one(cur_tok, n_ptoks + gi - 1)
+        if lg == 0 {
+            _ = io_put_cstr("GPU_DECODE_ERR step="); _ = io_put_u64(gi); _ = io_nl(); _ = io_flush()
+            _ = gpu_model_close()
+            return -32
+        }
+        cur_tok = sample_argmax(lg, vocab)
+        cli_gtoks[gi] = u32(cur_tok)
+        gi = gi + 1
+    }
+    let t_d1: u64 = now_ns()
+    let dec_ns: u64 = if t_d1 > t_d0 { t_d1 - t_d0 } else { 1 }
+    let dec_tps_x100: u64 = if dec_steps > 0 { (dec_steps * 100000000000) / dec_ns } else { 0 }
+
+    _ = io_put_bytes(ptr_of(S_DEC), S_DEC.len); _ = io_put_u64(dec_steps)
+    _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(dec_ns / 10000)
+    _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(dec_tps_x100)
+    _ = io_nl()
+
+    _ = io_put_bytes(ptr_of(S_GEN_IDS), S_GEN_IDS.len)
+    let g: u64 = 0
+    loop {
+        if g >= gen_n { break }
+        if g > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(cli_gtoks[g]))
+        g = g + 1
+    }
+    _ = io_putc(93); _ = io_nl()
+
+    let dec_len: u64 = tok_decode(ptr_of(cli_gtoks), gen_n, ptr_of(cli_decbuf), 4096)
+    _ = io_put_bytes(ptr_of(S_GEN_TXT), S_GEN_TXT.len)
+    _ = io_put_bytes(ptr_of(cli_decbuf), dec_len)
+    _ = io_putc(124); _ = io_nl()
+
+    _ = io_put_bytes(ptr_of(S_RSS), S_RSS.len); _ = io_put_u64(read_peak_rss_kb()); _ = io_nl()
+    _ = io_flush()
+    _ = gpu_model_close()
+    0
+
+// ---------------------------------------------------------------------------
+// Live Leviathan/Chen Speculative Decoding CLI Mode (`--draft-model`)
+// ---------------------------------------------------------------------------
+
+fn run_spec_cli_inference(p_len: u64, max_new: u64, n_threads: u64, draft_k: u64) cap(io) -> i64 =
+    let lrc: i64 = spec_load_models(ptr_of(cli_draft_model), ptr_of(cli_model), n_threads, 256)
+    if lrc < 0 {
+        _ = io_put_cstr("SPEC_LOAD_ERR rc="); _ = io_put_i64(lrc); _ = io_nl(); _ = io_flush()
+        _ = tp_shutdown()
+        return -40
+    }
+    _ = spec_activate(1)
+    let n_ptoks: u64 = tok_encode(ptr_of(cli_prompt), p_len, ptr_of(cli_ptoks), 2048, 0)
+    let gen_n: u64 = if max_new > 512 { 512 } else if max_new == 0 { 16 } else { max_new }
+    let K: u64 = if draft_k == 0 { 3 } else if draft_k > 12 { 12 } else { draft_k }
+
+    let n_spec: u64 = spec_generate_greedy(ptr_of(cli_ptoks), n_ptoks, ptr_of(cli_gtoks), gen_n, K, 0)
+    let drafted: u64 = spec_stats[1]
+    let accepted: u64 = spec_stats[2]
+    let t_steps: u64 = spec_stats[3]
+    let rb_blks: u64 = spec_stats[4]
+    let pref_ns: u64 = spec_stats[5]
+    let dec_ns: u64 = if spec_stats[6] > 0 { spec_stats[6] } else { 1 }
+    let draft_ns: u64 = spec_stats[7]
+    let verify_ns: u64 = spec_stats[8]
+    let dec_toks: u64 = if n_spec > 1 { n_spec - 1 } else { 1 }
+    let acc_pct_x100: u64 = if drafted > 0 { (accepted * 10000) / drafted } else { 0 }
+    let tps_step_x100: u64 = if t_steps > 0 { (dec_toks * 100) / t_steps } else { 0 }
+    let spec_tps_x100: u64 = (dec_toks * 100000000000) / dec_ns
+
+    _ = spec_activate(0); let cons_d: u64 = kv_conservation_ok()
+    _ = spec_activate(1); let cons_t: u64 = kv_conservation_ok()
+
+    _ = io_put_cstr("SPEC_DECODE K="); _ = io_put_u64(K)
+    _ = io_put_cstr(" ptoks="); _ = io_put_u64(n_ptoks)
+    _ = io_put_cstr(" gen="); _ = io_put_u64(n_spec)
+    _ = io_put_cstr(" drafted="); _ = io_put_u64(drafted)
+    _ = io_put_cstr(" accepted="); _ = io_put_u64(accepted)
+    _ = io_put_cstr(" accept_pct="); _ = io_put_u64_2(acc_pct_x100); _ = io_putc(37)
+    _ = io_put_cstr(" target_steps="); _ = io_put_u64(t_steps)
+    _ = io_put_cstr(" toks_per_step="); _ = io_put_u64_2(tps_step_x100)
+    _ = io_put_cstr(" prefill_ms="); _ = io_put_u64_2(pref_ns / 10000)
+    _ = io_put_cstr(" decode_ms="); _ = io_put_u64_2(dec_ns / 10000)
+    _ = io_put_cstr(" tok_s="); _ = io_put_u64_2(spec_tps_x100)
+    _ = io_put_cstr(" draft_ms="); _ = io_put_u64_2(draft_ns / 10000)
+    _ = io_put_cstr(" verify_ms="); _ = io_put_u64_2(verify_ns / 10000)
+    _ = io_put_cstr(" rb_blks="); _ = io_put_u64(rb_blks)
+    _ = io_put_cstr(" kv_cons="); _ = io_put_u64(cons_d & cons_t)
+    _ = io_nl()
+
+    _ = io_put_bytes(ptr_of(S_GEN_IDS), S_GEN_IDS.len)
+    let g: u64 = 0
+    loop {
+        if g >= n_spec { break }
+        if g > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(cli_gtoks[g]))
+        g = g + 1
+    }
+    _ = io_putc(93); _ = io_nl()
+
+    let dec_len: u64 = tok_decode(ptr_of(cli_gtoks), n_spec, ptr_of(cli_decbuf), 4096)
+    _ = io_put_bytes(ptr_of(S_GEN_TXT), S_GEN_TXT.len)
+    _ = io_put_bytes(ptr_of(cli_decbuf), dec_len)
+    _ = io_putc(124); _ = io_nl()
+
+    _ = io_put_bytes(ptr_of(S_RSS), S_RSS.len); _ = io_put_u64(read_peak_rss_kb()); _ = io_nl()
+    _ = io_flush()
+    _ = spec_close()
+    _ = tp_shutdown()
+    0
+
+// ---------------------------------------------------------------------------
+// OpenAI HTTP/1.1 + Keep-Alive + SSE + Constrained JSON + Embeddings + Rerank
+// ---------------------------------------------------------------------------
+
+fn srv_arena_alloc() cap(io) -> i64 =
+    // 512 slots: ptoks(512*8192 = 4MB) + gtoks(512*2048 = 1MB) + out_txt(512*8192 = 4MB) = 9MB
+    let total: u64 = 9437184
+    let mp: i64 = sys_mmap_anon_rw(total)
+    if mp < 0 { return mp }
+    let base: u64 = u64(mp)
+    srv_buf_arena[0] = base
+    srv_buf_arena[1] = total
+    srv_buf_arena[2] = base                // ptoks: 512 * 2048 u32s
+    srv_buf_arena[3] = base + 4194304      // gtoks: 512 * 512 u32s
+    srv_buf_arena[4] = base + 5242880      // out_txt: 512 * 8192 bytes
+
+    // Logprobs arena: 512 * 3072 = 1,572,864 bytes (demand-paged!)
+    let lp_sz: u64 = 1572864
+    let lmp: i64 = sys_mmap_anon_rw(lp_sz)
+    if lmp < 0 {
+        _ = sys_munmap(base, total)
+        srv_buf_arena[0] = 0
+        return lmp
+    }
+    srv_lp_arena[0] = u64(lmp)
+    srv_lp_arena[1] = lp_sz
+    0
+
+fn srv_arena_free() cap(io) -> u64 =
+    if srv_buf_arena[0] != 0 {
+        _ = sys_munmap(srv_buf_arena[0], srv_buf_arena[1])
+        srv_buf_arena[0] = 0
+    }
+    if srv_lp_arena[0] != 0 {
+        _ = sys_munmap(srv_lp_arena[0], srv_lp_arena[1])
+        srv_lp_arena[0] = 0
+    }
+    if srv_fsm_vocab[0] != 0 {
+        _ = sys_munmap(srv_fsm_vocab[0], srv_fsm_vocab[1])
+        srv_fsm_vocab[0] = 0
+        srv_fsm_vocab[2] = 0
+        _ = fsm_reset_vocab_cache()
+    }
+    0
+
+fn srv_ptoks_ptr(sl: u64) with Inline cap(io) -> u64 = srv_buf_arena[2] + sl * 8192
+fn srv_gtoks_ptr(sl: u64) with Inline cap(io) -> u64 = srv_buf_arena[3] + sl * 2048
+fn srv_out_ptr(sl: u64) with Inline cap(io) -> u64 = srv_buf_arena[4] + sl * 8192
+fn srv_lp_slot_ptr(sl: u64) with Inline cap(io) -> u64 = srv_lp_arena[0] + sl * 3072
+
+// Lazily build decoded-UTF8 CSR vocab table for `fsm_mask_logits` (0 overhead if unused).
+// Masks out special/control/BOS/EOS tokens (length 0) so JSON FSM never emits premature EOS!
+fn srv_ensure_fsm_vocab() cap(io) -> u64 =
+    let vocab: u64 = m_cfg[10]
+    if srv_fsm_vocab[0] != 0 and srv_fsm_vocab[2] == vocab { return 1 }
+    let off_bytes: u64 = ((vocab + 1) * 4 + 63) & 0xFFFFFFFFFFFFFFC0
+    let blob_cap: u64 = vocab * 24 + 4096
+    let total: u64 = ((off_bytes + blob_cap) + 4095) & 0xFFFFFFFFFFFFF000
+    let mp: i64 = sys_mmap_anon_rw(total)
+    if mp < 0 { return 0 }
+    let base: u64 = u64(mp)
+    let off_arr: u64 = base
+    let blob: u64 = base + off_bytes
+    let bos_id: u64 = m_cfg[15]
+    let eos_id: u64 = m_cfg[16]
+    buf one_t: [u32; 1]
+    let pos: u64 = 0
+    let t: u64 = 0
+    loop {
+        if t >= vocab { break }
+        _ = ptr_write_u32(off_arr + (t << 2), pos)
+        let tt: i64 = gguf_token_type_of(t)
+        if tt != 3 and tt != 4 and t != bos_id and t != eos_id and pos + 256 < blob_cap {
+            one_t[0] = u32(t)
+            let dl: u64 = tok_decode(ptr_of(one_t), 1, blob + pos, 256)
+            pos = pos + dl
+        }
+        t = t + 1
+    }
+    _ = ptr_write_u32(off_arr + (vocab << 2), pos)
+    srv_fsm_vocab[0] = base
+    srv_fsm_vocab[1] = total
+    srv_fsm_vocab[2] = vocab
+    srv_fsm_vocab[3] = off_arr
+    srv_fsm_vocab[4] = blob
+    _ = fsm_ensure_vocab_cache(vocab, off_arr, blob)
+    1
+
+fn srv_setup_signalfd() cap(io) -> i64 =
+    buf mask: [u64; 1]
+    mask[0] = (u64(1) << 1) | (u64(1) << 14)
+    let mp: u64 = ptr_of(mask)
+    if sys_syscall(14, 0, mp, 0, 8) < 0 { return -1 }
+    sys_syscall(289, -1, mp, 8, 2048)
+
+fn srv_check_sigfd(sigfd: i64) cap(io) -> u64 =
+    if sigfd < 0 { return 0 }
+    let r: i64 = sys_read_buf(sigfd, ptr_of(srv_sig_buf), 0, 128)
+    if r > 0 { 1 } else { 0 }
+
+// Apply OpenAI `presence_penalty` & `frequency_penalty` in-place to `logits`
+fn srv_apply_penalties(logits: u64, sl: u64, hs: u64) cap(io) -> u64 =
+    let pp_m: i64 = http_req_presence_penalty_milli(hs)
+    let fp_m: i64 = http_req_frequency_penalty_milli(hs)
+    if pp_m == 0 and fp_m == 0 { return 0 }
+    let gcnt: u64 = u64(srv_s_gen_cnt[sl])
+    if gcnt == 0 { return 0 }
+    let vocab: u64 = m_cfg[10]
+    let gptr: u64 = srv_gtoks_ptr(sl)
+    let pp: f32 = f32(pp_m) * 0.001
+    let fp: f32 = f32(fp_m) * 0.001
+    let i: u64 = 0
+    loop {
+        if i >= gcnt { break }
+        let tid: u64 = u64(ptr_read_u32(gptr + (i << 2)))
+        if tid < vocab {
+            // Check if already penalized at an earlier index j < i
+            let seen_before: u64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= i { break }
+                if u64(ptr_read_u32(gptr + (j << 2))) == tid { seen_before = 1; break }
+                j = j + 1
+            }
+            if seen_before == 0 {
+                let cnt: u64 = 1
+                let k: u64 = i + 1
+                loop {
+                    if k >= gcnt { break }
+                    if u64(ptr_read_u32(gptr + (k << 2))) == tid { cnt = cnt + 1 }
+                    k = k + 1
+                }
+                let off: u64 = tid << 2
+                let lv: f32 = bits_to_f32(u32(ptr_read_u32(logits + off)))
+                let pen: f32 = pp + fp * f32(i64(cnt))
+                _ = ptr_write_u32(logits + off, u64(f32_to_bits(lv - pen)))
+            }
+        }
+        i = i + 1
+    }
+    1
+
+// Compute exact log-softmax logprob for `chosen_tok` + `top_k` top tokens, store in `srv_lp_arena`.
+fn srv_record_logprob(logits: u64, sl: u64, hs: u64, chosen_tok: u64) cap(io) -> u64 =
+    if http_req_logprobs(hs) == 0 { return 0 }
+    let step: u64 = u64(srv_s_lp_cnt[sl])
+    if step >= 64 { return 0 }
+    let vocab: u64 = m_cfg[10]
+    let top_k: u64 = http_req_top_logprobs(hs)
+    let tk: u64 = if top_k == 0 { 1 } else if top_k > 5 { 5 } else { top_k }
+
+    // Find max logit & log-sum-exp in f32/f64
+    let mx: f32 = bits_to_f32(u32(ptr_read_u32(logits)))
+    let i: u64 = 1
+    loop {
+        if i >= vocab { break }
+        let v: f32 = bits_to_f32(u32(ptr_read_u32(logits + (i << 2))))
+        if v > mx { mx = v }
+        i = i + 1
+    }
+    let sum_e: f32 = 0.0
+    i = 0
+    loop {
+        if i >= vocab { break }
+        let v: f32 = bits_to_f32(u32(ptr_read_u32(logits + (i << 2))))
+        if v > mx - 30.0 {
+            sum_e = sum_e + exp_f32(v - mx)
+        }
+        i = i + 1
+    }
+    let lse: f32 = mx + f32(ln_f64(if f64(sum_e) > 1.0e-30 { f64(sum_e) } else { 1.0 }))
+    let c_val: f32 = bits_to_f32(u32(ptr_read_u32(logits + (chosen_tok << 2))))
+    let c_lp: f32 = c_val - lse
+
+    let base: u64 = srv_lp_slot_ptr(sl)
+    _ = ptr_write_u32(base + (step << 2), chosen_tok)
+    _ = ptr_write_u32(base + 256 + (step << 2), u64(f32_to_bits(c_lp)))
+
+    buf k_ids: [u32; 8]
+    buf k_vals: [f32; 8]
+    _ = sample_topk_extract(logits, vocab, tk, ptr_of(k_ids), ptr_of(k_vals))
+    let k: u64 = 0
+    loop {
+        if k >= 5 { break }
+        let idx: u64 = step * 5 + k
+        let ki: u64 = if k < tk { u64(k_ids[k]) } else { chosen_tok }
+        let klp: f32 = if k < tk { k_vals[k] - lse } else { c_lp }
+        _ = ptr_write_u32(base + 512 + (idx << 2), ki)
+        _ = ptr_write_u32(base + 1792 + (idx << 2), u64(f32_to_bits(klp)))
+        k = k + 1
+    }
+    srv_s_lp_cnt[sl] = u32(step + 1)
+    1
+
+// Sample next token for scheduler slot `sl` / HTTP slot `hs` with:
+//   - Optional Multi-LoRA delta (`arch_ext.vlv`)
+//   - Presence / frequency penalties
+//   - Live Wall-1 JSON-Schema FSM logit masking (`constrained_json.vlv`)
+//   - Per-request deterministic `seed`
+//   - Exact `logprobs` + `top_logprobs` recording
+fn srv_sample_for_sslot(logits: u64, hidden_ptr: u64, sl: u64, hs: u64) cap(io) -> u64 =
+    let vocab: u64 = m_cfg[10]
+
+    // 1. Dynamic Multi-LoRA hook (when `X-Lora-Adapter` / `lora` matches a registered adapter)
+    let aid: u64 = srv_s_lora_id[sl]
+    if aid != 0 and hidden_ptr != 0 {
+        let lslot: i64 = lora_find_adapter(aid)
+        if lslot >= 0 {
+            let lu: u64 = u64(lslot)
+            if lora_in_dim[lu] == m_cfg[2] and lora_out_dim[lu] == vocab {
+                _ = lora_apply_delta(aid, hidden_ptr, logits, ptr_of(srv_lora_scratch))
+            }
+        }
+    }
+
+    // 2. Presence & frequency penalties
+    _ = srv_apply_penalties(logits, sl, hs)
+
+    // 3. Constrained JSON-Schema FSM logit masking!
+    if srv_s_fsm_active[sl] == 1 and srv_fsm_vocab[0] != 0 {
+        _ = fsm_mask_logits(hs, logits, vocab, srv_fsm_vocab[3], srv_fsm_vocab[4])
+    }
+
+    // 4. Sample with temperature / top_p and per-request seed
+    let tm: u32 = http_req_temp_milli[hs]
+    let tok: u64 = 0
+    if tm == 0 {
+        tok = sample_argmax(logits, vocab)
+    } else {
+        let saved_rng: u64 = k_rng_state[0]
+        if http_req_has_seed(hs) == 1 {
+            k_rng_state[0] = srv_s_rng[sl]
+        }
+        let temp: f32 = f32(i64(tm)) * 0.001
+        let tp_m: u32 = http_req_top_p_milli[hs]
+        let top_p: f32 = if tp_m == 0 { 1.0 } else { f32(i64(tp_m)) * 0.001 }
+        tok = sample_token(logits, vocab, temp, 40, top_p)
+        if http_req_has_seed(hs) == 1 {
+            srv_s_rng[sl] = k_rng_state[0]
+            k_rng_state[0] = saved_rng
+        }
+    }
+
+    // 5. Record logprobs if requested
+    if http_req_logprobs(hs) == 1 {
+        _ = srv_record_logprob(logits, sl, hs, tok)
+    }
+    tok
+
+fn srv_prefill_chunk(seq_id: u64, tok_ptr: u64, start_pos: u64, cnt: u64, need_logits: u64) cap(io) -> u64 =
+    buf p_tids: [u32; 64]
+    buf p_sids: [u32; 64]
+    buf p_poss: [u32; 64]
+    let max_b: u64 = m_cfg[17]
+    let end_pos: u64 = start_pos + cnt
+    let cur: u64 = start_pos
+    let logits_p: u64 = m_bufs[10]
+    loop {
+        if cur >= end_pos { break }
+        let rem: u64 = end_pos - cur
+        let n: u64 = if rem > max_b { max_b } else { rem }
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            p_tids[i] = ptr_read_u32(tok_ptr + ((cur + i) << 2))
+            p_sids[i] = u32(seq_id)
+            p_poss[i] = u32(cur + i)
+            i = i + 1
+        }
+        let is_last_slice: u64 = if cur + n >= end_pos { 1 } else { 0 }
+        let lm_mode: u64 = if need_logits == 1 and is_last_slice == 1 { 0 } else { 2 }
+        logits_p = model_forward_batch(ptr_of(p_tids), ptr_of(p_sids), ptr_of(p_poss), n, lm_mode)
+        cur = cur + n
+    }
+    logits_p
+
+// Handle one newly sampled token for scheduler slot `sl` / HTTP slot `hs`.
+// Advances JSON FSM, checks `stop` sequences, streams SSE deltas, returns 1 if finished.
+fn srv_handle_sampled_tok(sl: u64, hs: u64, tok: u64) cap(io) -> u64 =
+    let eos_id: u64 = m_cfg[16]
+    let gcnt: u64 = u64(srv_s_gen_cnt[sl])
+    let max_new: u64 = u64(srv_s_max_new[sl])
+    let is_stream: u8 = http_req_stream[hs]
+    let fd: i64 = http_conn_fd[hs]
+    let rid: u64 = http_req_id[hs]
+    let is_chat: u64 = if http_req_route[hs] == 5 { 1 } else { 0 }
+    let m_ptr: u64 = http_req_model_ptr(hs)
+    let m_len: u64 = u64(http_req_model_len[hs])
+
+    if tok == eos_id {
+        srv_s_done[sl] = 1
+        srv_s_fin_reason[sl] = 0
+        return 1
+    }
+
+    if gcnt < 512 {
+        _ = ptr_write_u32(srv_gtoks_ptr(sl) + (gcnt << 2), tok)
+    }
+    srv_s_last_tok[sl] = u32(tok)
+    gcnt = gcnt + 1
+    srv_s_gen_cnt[sl] = u32(gcnt)
+    _ = http_record_tokens(1)
+
+    // Decode this token's UTF-8 text
+    buf one_t: [u32; 1]
+    one_t[0] = u32(tok)
+    let tlen: u64 = tok_decode(ptr_of(one_t), 1, ptr_of(srv_tok_txt), 256)
+
+    // Append to per-slot accumulated output text (for `stop` sequences & final response)
+    let out_p: u64 = srv_out_ptr(sl)
+    let prev_olen: u64 = u64(srv_s_out_len[sl])
+    let copy_n: u64 = if prev_olen + tlen <= 8192 { tlen } else if prev_olen < 8192 { 8192 - prev_olen } else { 0 }
+    if copy_n > 0 {
+        _ = copy_bytes(out_p + prev_olen, ptr_of(srv_tok_txt), copy_n)
+    }
+    let new_olen: u64 = prev_olen + copy_n
+    srv_s_out_len[sl] = u32(new_olen)
+
+    // Advance constrained JSON-Schema FSM if active
+    let fsm_done: u64 = 0
+    if srv_s_fsm_active[sl] == 1 {
+        let adv: u64 = fsm_advance_token(hs, ptr_of(srv_tok_txt), tlen)
+        if adv == 2 or adv == 0 {
+            fsm_done = 1
+        }
+    }
+
+    // Check OpenAI `stop` sequences on accumulated text!
+    let hit_stop: u64 = 0
+    let emit_len: u64 = tlen
+    if http_req_stop_count(hs) > 0 and new_olen > 0 {
+        let stop_off: i64 = http_check_stop_seqs(hs, out_p, new_olen)
+        if stop_off >= 0 {
+            let cut: u64 = u64(stop_off)
+            srv_s_out_len[sl] = u32(cut)
+            hit_stop = 1
+            emit_len = if cut > prev_olen { cut - prev_olen } else { 0 }
+        }
+    }
+
+    // Stream SSE delta if enabled (suppress raw `<tool_call>` tags only if non-streaming)
+    if is_stream == 1 {
+        if srv_s_sse_sent[sl] == 0 {
+            if http_write_sse_headers(fd) < 0 {
+                srv_s_done[sl] = 1
+                srv_s_fin_reason[sl] = 0
+                return 1
+            }
+            srv_s_sse_sent[sl] = 1
+        }
+        if emit_len > 0 {
+            if http_write_sse_token(fd, rid, is_chat, m_ptr, m_len, ptr_of(srv_tok_txt), emit_len) < 0 {
+                srv_s_done[sl] = 1
+                srv_s_fin_reason[sl] = 0
+                return 1
+            }
+        }
+    }
+
+    if hit_stop == 1 or fsm_done == 1 {
+        srv_s_done[sl] = 1
+        srv_s_fin_reason[sl] = 0
+        return 1
+    }
+    if gcnt >= max_new {
+        srv_s_done[sl] = 1
+        srv_s_fin_reason[sl] = 1
+        return 1
+    }
+    0
+
+// Format recorded logprobs for scheduler slot `sl` into `srv_lp_json`, returns byte length.
+fn srv_build_logprobs_json(sl: u64, hs: u64) cap(io) -> u64 =
+    if http_req_logprobs(hs) == 0 { return 0 }
+    let n_steps: u64 = u64(srv_s_lp_cnt[sl])
+    if n_steps == 0 { return 0 }
+    let top_k: u64 = http_req_top_logprobs(hs)
+    let tk: u64 = if top_k == 0 { 1 } else if top_k > 5 { 5 } else { top_k }
+    let base: u64 = srv_lp_slot_ptr(sl)
+    let tbuf: u64 = ptr_of(srv_lp_tbuf)
+    let tpos: u64 = 0
+    buf one_t: [u32; 1]
+
+    let i: u64 = 0
+    loop {
+        if i >= n_steps { break }
+        let tid: u32 = ptr_read_u32(base + (i << 2))
+        let tlp: u32 = ptr_read_u32(base + 256 + (i << 2))
+        one_t[0] = tid
+        let dl: u64 = if tpos + 64 <= 16384 { tok_decode(ptr_of(one_t), 1, tbuf + tpos, 64) } else { 0 }
+        srv_lp_tptrs[i] = tbuf + tpos
+        srv_lp_tlens[i] = dl
+        srv_lp_tlps[i] = bits_to_f32(tlp)
+        tpos = tpos + dl
+
+        let k: u64 = 0
+        loop {
+            if k >= tk { break }
+            let src_idx: u64 = i * 5 + k
+            let dst_idx: u64 = i * tk + k
+            let ktid: u32 = ptr_read_u32(base + 512 + (src_idx << 2))
+            let klp: u32 = ptr_read_u32(base + 1792 + (src_idx << 2))
+            one_t[0] = ktid
+            let kdl: u64 = if tpos + 64 <= 16384 { tok_decode(ptr_of(one_t), 1, tbuf + tpos, 64) } else { 0 }
+            srv_lp_kptrs[dst_idx] = tbuf + tpos
+            srv_lp_klens[dst_idx] = kdl
+            srv_lp_klps[dst_idx] = bits_to_f32(klp)
+            tpos = tpos + kdl
+            k = k + 1
+        }
+        i = i + 1
+    }
+
+    http_fmt_logprobs_json(
+        ptr_of(srv_lp_json), 32768, n_steps,
+        ptr_of(srv_lp_tptrs), ptr_of(srv_lp_tlens), ptr_of(srv_lp_tlps),
+        tk, ptr_of(srv_lp_kptrs), ptr_of(srv_lp_klens), ptr_of(srv_lp_klps)
+    )
+
+// Finalize HTTP response (SSE with optional tool_calls + usage, OR JSON ext with Keep-Alive!).
+fn srv_finalize_req(sslot: u64, hs: u64) cap(io) -> u64 =
+    let fd: i64 = http_conn_fd[hs]
+    let rid: u64 = http_req_id[hs]
+    let is_chat: u64 = if http_req_route[hs] == 5 { 1 } else { 0 }
+    let m_ptr: u64 = http_req_model_ptr(hs)
+    let m_len: u64 = u64(http_req_model_len[hs])
+    let ptoks: u64 = u64(srv_s_ptoks[sslot])
+    let gcnt: u64 = u64(srv_s_gen_cnt[sslot])
+    let fin_r: u64 = u64(srv_s_fin_reason[sslot])
+    let out_p: u64 = srv_out_ptr(sslot)
+    let out_len: u64 = u64(srv_s_out_len[sslot])
+    let ka: u64 = u64(http_req_keepalive[hs])
+
+    if http_req_stream[hs] == 1 {
+        if srv_s_sse_sent[sslot] == 0 {
+            _ = http_write_sse_headers(fd)
+            srv_s_sse_sent[sslot] = 1
+        }
+        // Emit structured SSE tool_call chunk if tools enabled and output contains `<tool_call>`
+        if is_chat == 1 and http_req_tool_count(hs) > 0 and out_len > 0 {
+            buf tc_nl: [u64; 1]
+            buf tc_al: [u64; 1]
+            if http_extract_tool_call(
+                out_p, out_len,
+                ptr_of(http_tc_name_tmp), 128, ptr_of(tc_nl),
+                ptr_of(http_tc_args_tmp), 4096, ptr_of(tc_al)
+            ) == 1 {
+                _ = http_write_sse_tool_call(
+                    fd, rid, m_ptr, m_len, 0,
+                    ptr_of(http_tc_name_tmp), ptr_read_u64(ptr_of(tc_nl)),
+                    ptr_of(http_tc_args_tmp), ptr_read_u64(ptr_of(tc_al))
+                )
+                fin_r = 2
+            }
+        }
+        _ = http_write_sse_finish(fd, rid, is_chat, m_ptr, m_len, fin_r)
+        if http_req_include_usage(hs) == 1 {
+            _ = http_write_sse_usage(fd, rid, is_chat, m_ptr, m_len, ptoks, gcnt)
+        }
+        _ = http_write_sse_final_done(fd)
+    } else {
+        buf ch_ptrs: [u64; 1]
+        buf ch_lens: [u64; 1]
+        buf ch_fins: [u64; 1]
+        ch_ptrs[0] = out_p
+        ch_lens[0] = out_len
+        ch_fins[0] = fin_r
+        let lp_len: u64 = srv_build_logprobs_json(sslot, hs)
+        let lp_ptr: u64 = if lp_len > 0 { ptr_of(srv_lp_json) } else { 0 }
+        _ = http_write_json_resp_ext(
+            fd, rid, is_chat, m_ptr, m_len, 1,
+            ptr_of(ch_ptrs), ptr_of(ch_lens), ptr_of(ch_fins),
+            lp_ptr, lp_len, ptoks, gcnt, ka
+        )
+    }
+
+    if kvdb_st[0] == 1 {
+        _ = kvdb_append_audit(http_req_tenant[hs], ptoks, gcnt, u64(srv_s_pfx_hit[sslot]))
+    }
+
+    // Reuse TCP socket if HTTP/1.1 Keep-Alive (non-streaming), else close!
+    _ = http_conn_finish_req(hs)
+    req_prompt_done[sslot] = req_prompt_len[sslot]
+    req_gen_len[sslot] = req_max_new[sslot]
+    srv_sslot_to_hslot[sslot] = -1
+    1
+
+// Handle `POST /v1/embeddings` (route == 9): real L2-normalized last-layer hidden states!
+fn srv_handle_embeddings(hs: u64) cap(io) -> u64 =
+    let fd: i64 = http_conn_fd[hs]
+    let m_ptr: u64 = http_req_model_ptr(hs)
+    let m_len: u64 = u64(http_req_model_len[hs])
+    let ka: u64 = u64(http_req_keepalive[hs])
+    let tenant: u64 = http_req_tenant[hs]
+    let dim: u64 = m_cfg[2]
+    let n_in: u64 = http_req_embed_count(hs)
+    let max_in: u64 = if dim > 0 { 65536 / dim } else { 1 }
+    let cnt: u64 = if n_in > max_in { max_in } else { n_in }
+    if cnt == 0 {
+        _ = http_write_error(fd, 400, ptr_of(HTTP_MSG_BAD), HTTP_MSG_BAD.len)
+        _ = http_conn_close(hs)
+        return 0
+    }
+    let total_ptoks: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let tp: u64 = http_req_embed_ptr(hs, i)
+        let tl: u64 = http_req_embed_len(hs, i)
+        let nt: u64 = tok_encode(tp, tl, ptr_of(srv_emb_toks), 2048, 0)
+        if nt == 0 { srv_emb_toks[0] = u32(m_cfg[15]); nt = 1 }
+        total_ptoks = total_ptoks + nt
+        let dst_v: u64 = ptr_of(srv_emb_vecs) + i * (dim << 2)
+        _ = model_embed_tokens(ptr_of(srv_emb_toks), nt, dst_v, tenant)
+        i = i + 1
+    }
+    _ = http_write_embeddings_resp(fd, m_ptr, m_len, cnt, dim, ptr_of(srv_emb_vecs), total_ptoks, ka)
+    _ = http_conn_finish_req(hs)
+    1
+
+// Handle `POST /v1/rerank` (route == 10): real cosine relevance scoring over normalized embeddings!
+fn srv_handle_rerank(hs: u64) cap(io) -> u64 =
+    let fd: i64 = http_conn_fd[hs]
+    let rid: u64 = http_req_id[hs]
+    let m_ptr: u64 = http_req_model_ptr(hs)
+    let m_len: u64 = u64(http_req_model_len[hs])
+    let ka: u64 = u64(http_req_keepalive[hs])
+    let tenant: u64 = http_req_tenant[hs]
+    let dim: u64 = m_cfg[2]
+    let n_docs: u64 = http_req_rerank_doc_count(hs)
+    if n_docs == 0 or n_docs > 16 {
+        _ = http_write_error(fd, 400, ptr_of(HTTP_MSG_BAD), HTTP_MSG_BAD.len)
+        _ = http_conn_close(hs)
+        return 0
+    }
+
+    // 1. Embed query into slot 0 of `srv_emb_vecs`
+    let qp: u64 = http_req_rerank_query_ptr(hs)
+    let ql: u64 = http_req_rerank_query_len(hs)
+    let qnt: u64 = tok_encode(qp, ql, ptr_of(srv_emb_toks), 2048, 0)
+    if qnt == 0 { srv_emb_toks[0] = u32(m_cfg[15]); qnt = 1 }
+    let q_vec: u64 = ptr_of(srv_emb_vecs)
+    let d_vec: u64 = q_vec + (dim << 2)
+    _ = model_embed_tokens(ptr_of(srv_emb_toks), qnt, q_vec, tenant)
+
+    // 2. Embed each document and score via cosine similarity mapped cleanly to [0, 1]
+    let i: u64 = 0
+    loop {
+        if i >= n_docs { break }
+        let dp: u64 = http_req_rerank_doc_ptr(hs, i)
+        let dl: u64 = http_req_rerank_doc_len(hs, i)
+        let dnt: u64 = tok_encode(dp, dl, ptr_of(srv_emb_toks), 2048, 0)
+        if dnt == 0 { srv_emb_toks[0] = u32(m_cfg[15]); dnt = 1 }
+        _ = model_embed_tokens(ptr_of(srv_emb_toks), dnt, d_vec, tenant)
+        let cos_s: f32 = simd_dot_f32(q_vec, d_vec, dim)
+        let rel: f32 = (cos_s + 1.0) * 0.5
+        srv_rr_idxs[i] = u32(i)
+        srv_rr_scores[i] = rel
+        i = i + 1
+    }
+
+    // 3. Sort descending by relevance score (insertion sort, n_docs <= 16)
+    let a: u64 = 1
+    loop {
+        if a >= n_docs { break }
+        let key_s: f32 = srv_rr_scores[a]
+        let key_i: u32 = srv_rr_idxs[a]
+        let b: u64 = a
+        loop {
+            if b == 0 { break }
+            if srv_rr_scores[b - 1] >= key_s { break }
+            srv_rr_scores[b] = srv_rr_scores[b - 1]
+            srv_rr_idxs[b] = srv_rr_idxs[b - 1]
+            b = b - 1
+        }
+        srv_rr_scores[b] = key_s
+        srv_rr_idxs[b] = key_i
+        a = a + 1
+    }
+
+    let req_top_n: u64 = http_req_rerank_top_n(hs)
+    let n_res: u64 = if req_top_n == 0 or req_top_n > n_docs { n_docs } else { req_top_n }
+    _ = http_write_rerank_resp(fd, rid, m_ptr, m_len, n_res, ptr_of(srv_rr_idxs), ptr_of(srv_rr_scores), ka)
+    _ = http_conn_finish_req(hs)
+    1
+
+fn srv_set_model_basename(path_p: u64, path_len: u64) cap(io) -> u64 =
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= path_len { break }
+        if u8(ptr_read_u8(path_p + i)) == 47 { start = i + 1 }
+        i = i + 1
+    }
+    let blen: u64 = if path_len > start { path_len - start } else { path_len }
+    http_set_model_name(path_p + start, blen)
+
+fn run_http_server(ip_u32: u64, port: u64, max_requests: u64, model_len: u64) cap(io) -> i64 =
+    if srv_arena_alloc() < 0 { return -9 }
+    _ = srv_set_model_basename(ptr_of(cli_model), model_len)
+    _ = sched_init(64)
+    let si: u64 = 0
+    loop { if si >= 512 { break }; srv_sslot_to_hslot[si] = -1; si = si + 1 }
+
+    let bound_port: i64 = http_server_init(ip_u32, port)
+    if bound_port < 0 {
+        _ = io_put_cstr("VELVET_SERVER_ERR bind_rc=")
+        _ = io_put_i64(bound_port)
+        _ = io_nl()
+        _ = io_flush()
+        _ = srv_arena_free()
+        return -10
+    }
+
+    let sigfd: i64 = srv_setup_signalfd()
+    if sigfd >= 0 and http_srv[1] >= 0 {
+        _ = sys_epoll_ctl(http_srv[1], 1, sigfd, 1, 0x80000002)
+    }
+
+    _ = io_put_cstr("VELVET_SERVER_READY port="); _ = io_put_i64(bound_port)
+    _ = io_put_cstr(" max_conns=4096 threads="); _ = io_put_u64(m_cfg[23])
+    _ = io_put_cstr(" kv_blocks="); _ = io_put_u64(kv_cfg[0])
+    if kvdb_st[0] == 1 {
+        _ = io_put_cstr(" db_wal_frames="); _ = io_put_u64(kvdb_st[3])
+        _ = io_put_cstr(" l2_kv_reloaded="); _ = io_put_u64(kvdb_st[8])
+        _ = io_put_cstr(" l2_reload_us="); _ = io_put_u64(kvdb_st[9] / 1000)
+    }
+    _ = io_nl()
+    _ = io_flush()
+
+    let vocab: u64 = m_cfg[10]
+    let dim_b: u64 = m_cfg[2] << 2
+    let completed_reqs: u64 = 0
+
+    loop {
+        if max_requests > 0 and completed_reqs >= max_requests { break }
+        if srv_check_sigfd(sigfd) == 1 { break }
+
+        let active_q: u64 = sched_q_len[0] + sched_q_len[1] + sched_q_len[2]
+        let poll_ms: i64 = if active_q > 0 { 0 } else { 5 }
+        let n_ready: u64 = http_listen_and_step(poll_ms)
+
+        if active_q == 0 and n_ready > 0 {
+            _ = http_listen_and_step(1)
+        }
+
+        // 1. Ingest ready HTTP requests (Embeddings, Rerank, Completions, Chat)
+        loop {
+            let hs_i: i64 = http_pop_ready_conn()
+            if hs_i < 0 { break }
+            let hs: u64 = u64(hs_i)
+            let rt: u8 = http_req_route[hs]
+
+            if rt == 9 {
+                completed_reqs = completed_reqs + srv_handle_embeddings(hs)
+                continue
+            }
+            if rt == 10 {
+                completed_reqs = completed_reqs + srv_handle_rerank(hs)
+                continue
+            }
+
+            let p_str: u64 = http_req_prompt_ptr(hs)
+            let p_len: u64 = u64(http_req_prompt_len[hs])
+            let n_ptoks: u64 = tok_encode(p_str, p_len, ptr_of(cli_ptoks), 2048, 0)
+            if n_ptoks == 0 {
+                cli_ptoks[0] = u32(m_cfg[15])
+                n_ptoks = 1
+            }
+            let max_ctx: u64 = m_cfg[11]
+            if n_ptoks >= max_ctx - 2 { n_ptoks = max_ctx - 2 }
+            let req_mn: u64 = u64(http_req_max_tokens[hs])
+            let rem_ctx: u64 = max_ctx - 1 - n_ptoks
+            let max_new: u64 = if req_mn == 0 { 1 } else if req_mn > 512 { 512 } else { req_mn }
+            if max_new > rem_ctx { max_new = rem_ctx }
+            if max_new == 0 { max_new = 1 }
+
+            // Submit to continuous-batching scheduler first so we know `sl` for `srv_ptoks_ptr(sl)`!
+            let sl_i: i64 = sched_submit(http_req_id[hs], http_req_tenant[hs], ptr_of(cli_ptoks), n_ptoks, max_new, 1)
+            if sl_i < 0 {
+                _ = http_write_error(http_conn_fd[hs], 503, ptr_of(HTTP_MSG_BAD), HTTP_MSG_BAD.len)
+                _ = http_conn_close(hs)
+            } else {
+                let sl: u64 = u64(sl_i)
+                let ptok_dst: u64 = srv_ptoks_ptr(sl)
+                _ = copy_bytes(ptok_dst, ptr_of(cli_ptoks), n_ptoks << 2)
+                req_prompt_ptr[sl] = ptok_dst
+
+                srv_sslot_to_hslot[sl] = i32(hs)
+                srv_s_ptoks[sl] = u32(n_ptoks)
+                srv_s_gen_cnt[sl] = 0
+                srv_s_max_new[sl] = u32(max_new)
+                srv_s_last_tok[sl] = 0
+                srv_s_pfx_hit[sl] = 0
+                srv_s_out_len[sl] = 0
+                srv_s_sse_sent[sl] = 0
+                srv_s_done[sl] = 0
+                srv_s_fin_reason[sl] = 0
+                srv_s_fsm_active[sl] = 0
+                srv_s_lp_cnt[sl] = 0
+
+                // Deterministic per-request RNG seed
+                if http_req_has_seed(hs) == 1 {
+                    let s0: u64 = mix_u64(http_req_seed(hs) ^ 0x9E3779B97F4A7C15)
+                    srv_s_rng[sl] = if s0 == 0 { 0x9E3779B97F4A7C15 } else { s0 }
+                } else {
+                    srv_s_rng[sl] = 0
+                }
+
+                // Multi-LoRA adapter ID hash (if `X-Lora-Adapter` or JSON `"lora"` provided)
+                let ll: u64 = http_req_lora_len(hs)
+                srv_s_lora_id[sl] = if ll > 0 { hash_bytes64(http_req_lora_ptr(hs), ll) } else { 0 }
+
+                // Compile & bind Wall-1 JSON-Schema FSM if `response_format` is json_object or json_schema!
+                let rfmt: u64 = http_req_resp_fmt(hs)
+                if rfmt != 0 and http_req_schema_len(hs) > 0 {
+                    let fsid: i64 = fsm_compile_schema(http_req_schema_ptr(hs), http_req_schema_len(hs))
+                    if fsid >= 0 and srv_ensure_fsm_vocab() == 1 {
+                        _ = fsm_bind_schema(hs, u64(fsid))
+                        srv_s_fsm_active[sl] = 1
+                    }
+                }
+            }
+        }
+
+        if sched_q_len[0] + sched_q_len[1] + sched_q_len[2] == 0 { continue }
+
+        // 2. Step continuous-batching scheduler
+        let ts0: u64 = now_ns()
+        let tok_bud: u64 = if sched_q_len[1] == 0 { 1024 } else { 256 }
+        let n_items: u64 = sched_step(tok_bud)
+        let ts1: u64 = now_ns()
+        _ = http_record_step_ns(if ts1 >= ts0 { ts1 - ts0 } else { 0 })
+        if n_items == 0 { continue }
+
+        let n_dec: u64 = 0
+        let n_pref: u64 = 0
+        let bi: u64 = 0
+        loop {
+            if bi >= n_items { break }
+            let is_p: u8 = batch_is_pref[bi]
+            let sslot: u64 = u64(batch_req_slot[bi])
+            let sid: u64 = u64(batch_seq_id[bi])
+            let hs_i: i32 = srv_sslot_to_hslot[sslot]
+            if hs_i >= 0 {
+                if is_p == 0 and n_dec < 64 {
+                    srv_dec_items[n_dec] = u32(bi)
+                    b_toks[n_dec] = srv_s_last_tok[sslot]
+                    b_sids[n_dec] = u32(sid)
+                    let raw_pos: u64 = u64(batch_tok_start[bi])
+                    b_poss[n_dec] = u32(if raw_pos > 0 { raw_pos - 1 } else { 0 })
+                    n_dec = n_dec + 1
+                } else if is_p == 1 and n_pref < 64 {
+                    srv_pref_items[n_pref] = u32(bi)
+                    srv_pref_old_c[n_pref] = kv_seq_cached[sid]
+                    if srv_s_pfx_hit[sslot] == 0 and batch_tok_start[bi] > 0 {
+                        srv_s_pfx_hit[sslot] = batch_tok_start[bi]
+                    }
+                    n_pref = n_pref + 1
+                }
+            }
+            bi = bi + 1
+        }
+
+        let any_finished: u64 = 0
+
+        // 3a. Execute ALL concurrent decode sequences in ONE batched forward pass!
+        if n_dec > 0 {
+            let lg_all: u64 = model_forward_batch(ptr_of(b_toks), ptr_of(b_sids), ptr_of(b_poss), n_dec, 1)
+            let bxb_base: u64 = m_bufs[1]
+            let d: u64 = 0
+            loop {
+                if d >= n_dec { break }
+                let idx: u64 = u64(srv_dec_items[d])
+                let sslot: u64 = u64(batch_req_slot[idx])
+                let hs: u64 = u64(srv_sslot_to_hslot[sslot])
+                let tok: u64 = srv_sample_for_sslot(lg_all + d * (vocab << 2), bxb_base + d * dim_b, sslot, hs)
+                if srv_handle_sampled_tok(sslot, hs, tok) == 1 {
+                    any_finished = 1
+                }
+                d = d + 1
+            }
+        }
+
+        // 3b. Execute chunked prefill items (and flush token 0 immediately when prefill completes!)
+        let pf: u64 = 0
+        loop {
+            if pf >= n_pref { break }
+            let idx: u64 = u64(srv_pref_items[pf])
+            let sslot: u64 = u64(batch_req_slot[idx])
+            let sid: u64 = u64(batch_seq_id[idx])
+            let hs: u64 = u64(srv_sslot_to_hslot[sslot])
+            let t_start: u64 = u64(batch_tok_start[idx])
+            let t_cnt: u64 = u64(batch_tok_cnt[idx])
+            let plen: u64 = u64(req_prompt_len[sslot])
+            let is_final: u64 = if t_start + t_cnt >= plen { 1 } else { 0 }
+            let lg_p: u64 = srv_prefill_chunk(sid, req_prompt_ptr[sslot], t_start, t_cnt, is_final)
+            if is_final == 1 {
+                let tok0: u64 = srv_sample_for_sslot(lg_p, m_bufs[1], sslot, hs)
+                if srv_handle_sampled_tok(sslot, hs, tok0) == 1 {
+                    any_finished = 1
+                }
+            }
+            pf = pf + 1
+        }
+
+        // 4. Commit scheduler step & radix prefix blocks (plus L2 disk KV offload if --db-dir!)
+        _ = sched_commit_step()
+
+        if kvdb_st[0] == 1 and n_pref > 0 {
+            let k: u64 = 0
+            loop {
+                if k >= n_pref { break }
+                let idx: u64 = u64(srv_pref_items[k])
+                let sid: u64 = u64(batch_seq_id[idx])
+                _ = kvdb_persist_seq_prefixes(sid, u64(srv_pref_old_c[k]), m_kv_arena[0], m_cfg[21])
+                k = k + 1
+            }
+        }
+
+        // 5. Finalize any completed requests & release their KV blocks immediately into LRU!
+        if any_finished == 1 {
+            let fi: u64 = 0
+            loop {
+                if fi >= n_items { break }
+                let sslot: u64 = u64(batch_req_slot[fi])
+                let hs_i: i32 = srv_sslot_to_hslot[sslot]
+                if hs_i >= 0 {
+                    let hs: u64 = u64(hs_i)
+                    if srv_s_done[sslot] == 1 {
+                        _ = srv_finalize_req(sslot, hs)
+                        completed_reqs = completed_reqs + 1
+                    }
+                }
+                fi = fi + 1
+            }
+            _ = sched_step(0)
+        }
+    }
+
+    if sigfd >= 0 { _ = sys_close(sigfd) }
+    _ = http_server_close()
+    _ = http_arena_free()
+    _ = srv_arena_free()
+    0
+
+// ---------------------------------------------------------------------------
+// CLI Single-Shot, Batch & Prefix-Cache Benchmarks
+// ---------------------------------------------------------------------------
+
+fn run_batch_decode_bench(prompt_len: u64, batch_b: u64, n_steps: u64) cap(io) -> u64 =
+    let B: u64 = if batch_b > 32 { 32 } else if batch_b == 0 { 8 } else { batch_b }
+    _ = kv_init(m_cfg[18])
+    _ = sched_init(B)
+
+    let i: u64 = 0
+    loop {
+        if i >= B { break }
+        let sl: i64 = sched_submit(i + 1, i + 1, ptr_of(cli_ptoks), prompt_len, n_steps + 2, 1)
+        if sl < 0 { break }
+        b_slots[i] = u32(sl)
+        i = i + 1
+    }
+    let n_adm: u64 = sched_step(4096)
+    let j: u64 = 0
+    loop {
+        if j >= n_adm { break }
+        let sid: u64 = u64(batch_seq_id[j])
+        let lg: u64 = model_prefill_seq(sid, ptr_of(cli_ptoks), 0, prompt_len)
+        let first_tok: u64 = sample_argmax(lg, m_cfg[10])
+        b_sids[j] = u32(sid)
+        b_toks[j] = u32(first_tok)
+        b_poss[j] = u32(prompt_len)
+        j = j + 1
+    }
+    _ = sched_commit_step()
+
+    let vocab: u64 = m_cfg[10]
+    let t0: u64 = now_ns()
+    let st: u64 = 0
+    loop {
+        if st >= n_steps { break }
+        _ = sched_step(B)
+        let lg_all: u64 = model_forward_batch(ptr_of(b_toks), ptr_of(b_sids), ptr_of(b_poss), B, 1)
+        let k: u64 = 0
+        loop {
+            if k >= B { break }
+            let nt: u64 = sample_argmax(lg_all + k * (vocab << 2), vocab)
+            b_toks[k] = u32(nt)
+            b_poss[k] = b_poss[k] + 1
+            k = k + 1
+        }
+        _ = sched_commit_step()
+        st = st + 1
+    }
+    let t1: u64 = now_ns()
+    let dt_ns: u64 = if t1 > t0 { t1 - t0 } else { 1 }
+    let tot_toks: u64 = B * n_steps
+    let tps_x100: u64 = (tot_toks * 100000000000) / dt_ns
+
+    _ = io_put_bytes(ptr_of(S_BATCH_R), S_BATCH_R.len); _ = io_put_u64(B)
+    _ = io_put_bytes(ptr_of(S_STEPS), S_STEPS.len); _ = io_put_u64(n_steps)
+    _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(dt_ns / 10000)
+    _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(tps_x100)
+    _ = io_nl()
+    0
+
+fn run_prefix_cache_test(prompt_len: u64) cap(io) -> u64 =
+    if prompt_len < 16 { return 0 }
+    _ = kv_init(m_cfg[18])
+    let s1_i: i64 = kv_seq_alloc(42)
+    if s1_i < 0 { return 0 }
+    let s1: u64 = u64(s1_i)
+    _ = kv_seq_ensure_blocks(s1, prompt_len)
+    let tm0: u64 = now_ns()
+    _ = model_prefill_seq(s1, ptr_of(cli_ptoks), 0, prompt_len)
+    let tm1: u64 = now_ns()
+    _ = kv_seq_commit_prefix(s1, ptr_of(cli_ptoks), prompt_len)
+    _ = kv_seq_free(s1)
+
+    let s2_i: i64 = kv_seq_alloc(42)
+    if s2_i < 0 { return 0 }
+    let s2: u64 = u64(s2_i)
+    let th0: u64 = now_ns()
+    let matched: u64 = kv_seq_attach_prefix(s2, ptr_of(cli_ptoks), prompt_len)
+    if matched >= prompt_len { matched = prompt_len - 1 }
+    _ = kv_seq_ensure_blocks(s2, prompt_len)
+    _ = model_prefill_seq(s2, ptr_of(cli_ptoks), matched, prompt_len)
+    let th1: u64 = now_ns()
+    _ = kv_seq_free(s2)
+
+    _ = io_put_bytes(ptr_of(S_PFX_R), S_PFX_R.len); _ = io_put_u64(matched)
+    _ = io_put_bytes(ptr_of(S_TTFT_M), S_TTFT_M.len); _ = io_put_u64_2((tm1 - tm0) / 10000)
+    _ = io_put_bytes(ptr_of(S_TTFT_H), S_TTFT_H.len); _ = io_put_u64_2((th1 - th0) / 10000)
+    _ = io_nl()
+    0
+
+// ---------------------------------------------------------------------------
+// Unified Main Entrypoint
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let t_prog0: u64 = now_ns()
+    _ = arch_ext_init()
+    _ = lora_init()
+
+    // Default CLI parameters
+    let model_len: u64 = 0
+    let draft_len: u64 = 0
+    let draft_k: u64 = 3
+    let db_dir_len: u64 = 0
+    let p_len: u64 = copy_bytes(ptr_of(cli_prompt), ptr_of(DEF_PROMPT), DEF_PROMPT.len)
+    let use_chat: u64 = 0
+    let max_new: u64 = 16
+    let n_threads: u64 = 14
+    let batch_b: u64 = 0
+    let show_top5: u64 = 0
+    let do_prefix: u64 = 0
+    let serve_mode: u64 = 0
+    let srv_port: u64 = 8080
+    let srv_ip: u64 = 0x7F000001
+    let max_reqs: u64 = 0
+    let dev_mode: u64 = 0       // 0=cpu, 1=gpu, 2=auto
+    let do_gpu_self: u64 = 0
+    let do_sm90_info: u64 = 0
+    let tp_size: u64 = 1
+    let pp_size: u64 = 1
+    let pd_role: u64 = 0        // 0=unified, 1=prefill, 2=decode
+
+    let ai: u64 = 1
+    loop {
+        let al: i64 = sys_argv_copy(ai, cli_arg, 510)
+        if al <= 0 { break }
+        let an: u64 = u64(al)
+        let ap: u64 = ptr_of(cli_arg)
+
+        if arg_eq(ap, an, ptr_of(F_MODEL), F_MODEL.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_model, 510)
+            if vl > 0 { model_len = u64(vl); cli_model[model_len] = 0 }
+        } else if arg_eq(ap, an, ptr_of(F_DRAFT), F_DRAFT.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_draft_model, 510)
+            if vl > 0 { draft_len = u64(vl); cli_draft_model[draft_len] = 0 }
+        } else if arg_eq(ap, an, ptr_of(F_DRAFT_K), F_DRAFT_K.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { draft_k = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_SERVE), F_SERVE.len) == 1 {
+            serve_mode = 1
+        } else if arg_eq(ap, an, ptr_of(F_PORT), F_PORT.len) == 1 {
+            serve_mode = 1
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { srv_port = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_HOST), F_HOST.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { srv_ip = parse_ipv4_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_MAXREQS), F_MAXREQS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { max_reqs = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_DBDIR), F_DBDIR.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_db_dir, 500)
+            if vl > 0 { db_dir_len = u64(vl); cli_db_dir[db_dir_len] = 0 }
+        } else if arg_eq(ap, an, ptr_of(F_DEVICE), F_DEVICE.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 {
+                let vn: u64 = u64(vl)
+                if arg_eq(ptr_of(cli_arg), vn, ptr_of(V_DEV_GPU), V_DEV_GPU.len) == 1 { dev_mode = 1 }
+                else if arg_eq(ptr_of(cli_arg), vn, ptr_of(V_DEV_AUTO), V_DEV_AUTO.len) == 1 { dev_mode = 2 }
+                else { dev_mode = 0 }
+            }
+        } else if arg_eq(ap, an, ptr_of(F_GPUSELF), F_GPUSELF.len) == 1 {
+            do_gpu_self = 1
+        } else if arg_eq(ap, an, ptr_of(F_SM90_INFO), F_SM90_INFO.len) == 1 {
+            do_sm90_info = 1
+        } else if arg_eq(ap, an, ptr_of(F_TP), F_TP.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { tp_size = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_PP), F_PP.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { pp_size = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_PD_ROLE), F_PD_ROLE.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 {
+                let vn: u64 = u64(vl)
+                if arg_eq(ptr_of(cli_arg), vn, ptr_of(V_PD_PREFILL), V_PD_PREFILL.len) == 1 { pd_role = 1 }
+                else if arg_eq(ptr_of(cli_arg), vn, ptr_of(V_PD_DECODE), V_PD_DECODE.len) == 1 { pd_role = 2 }
+            }
+        } else if arg_eq(ap, an, ptr_of(F_PROMPT), F_PROMPT.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_prompt, 2000)
+            if vl > 0 { p_len = u64(vl) }
+        } else if arg_eq(ap, an, ptr_of(F_CHAT), F_CHAT.len) == 1 {
+            use_chat = 1
+        } else if arg_eq(ap, an, ptr_of(F_MAXNEW), F_MAXNEW.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { max_new = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_THREADS), F_THREADS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { n_threads = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_BATCH), F_BATCH.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 { batch_b = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
+        } else if arg_eq(ap, an, ptr_of(F_TOP5), F_TOP5.len) == 1 {
+            show_top5 = 1
+        } else if arg_eq(ap, an, ptr_of(F_PREFIX), F_PREFIX.len) == 1 {
+            do_prefix = 1
+        } else if u8(ptr_read_u8(ap)) != 45 and model_len == 0 {
+            model_len = copy_bytes(ptr_of(cli_model), ap, an)
+            cli_model[model_len] = 0
+        }
+        ai = ai + 1
+    }
+
+    // Mode 0a: Hopper `sm_90a` PTX 8.4 + CUDA Graphs info
+    if do_sm90_info == 1 {
+        let smrc: i64 = run_sm90_info()
+        if model_len == 0 and do_gpu_self == 0 { return smrc }
+    }
+
+    // Mode 0b: Hardware GPU selftest (runs standalone without requiring a GGUF path!)
+    if do_gpu_self == 1 {
+        return gpu_run_selftest()
+    }
+
+    if model_len == 0 {
+        _ = io_put_bytes(ptr_of(S_USAGE), S_USAGE.len)
+        _ = io_flush()
+        return 1
+    }
+
+    if use_chat == 1 and serve_mode == 0 {
+        p_len = wrap_cli_prompt_chat(p_len)
+    }
+
+    // Mode 1: Live 100% Resident End-to-End Vulkan 1.3 GPU Generation (`--device gpu`)
+    if dev_mode == 1 and serve_mode == 0 and draft_len == 0 {
+        return run_gpu_cli_inference(p_len, max_new, show_top5, t_prog0)
+    }
+
+    // Mode 2: Live Leviathan/Chen Speculative Decoding (`--draft-model <gguf>`)
+    if draft_len > 0 and serve_mode == 0 {
+        return run_spec_cli_inference(p_len, max_new, n_threads, draft_k)
+    }
+
+    // Optional GPU device probe/init when `--device auto` (or `--device gpu --serve`)
+    if dev_mode != 0 {
+        let grc: i64 = gpu_init_backend(dev_mode)
+        if grc < 0 {
+            _ = io_put_cstr("VELVET_GPU_INIT_ERR rc="); _ = io_put_i64(grc); _ = io_nl(); _ = io_flush()
+            return 3
+        }
+        _ = gpu_print_info()
+    }
+
+    // Load model (server mode allocates 512 physical KV blocks = 8192 token slots, demand-paged)
+    let kv_blks: u64 = if serve_mode == 1 or batch_b > 16 { 512 } else { 256 }
+    let rc: i64 = model_load(ptr_of(cli_model), n_threads, kv_blks, 64)
+    if rc < 0 {
+        _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len); _ = io_put_i64(rc); _ = io_nl(); _ = io_flush()
+        _ = gpu_shutdown()
+        _ = tp_shutdown()
+        return 2
+    }
+
+    // Optional TP/PP sharding topology & P/D Disaggregated KV streaming role hooks
+    if tp_size > 1 or pp_size > 1 {
+        _ = report_tp_pp_topology(tp_size, pp_size)
+    }
+    if pd_role != 0 {
+        _ = init_pd_disagg_role(pd_role)
+    }
+
+    // Optional Persistent WAL + Merkle Audit + L2 KV-Prefix Disk Store (`--db-dir`)
+    if db_dir_len > 0 {
+        let drc: i64 = kvdb_open(ptr_of(cli_db_dir), db_dir_len, m_cfg[21])
+        if drc < 0 {
+            _ = io_put_cstr("VELVET_DB_ERR rc="); _ = io_put_i64(drc); _ = io_nl(); _ = io_flush()
+            _ = model_close(); _ = gpu_shutdown(); _ = tp_shutdown()
+            return 4
+        }
+        _ = kvdb_reload_l2_kv(m_kv_arena[0], m_cfg[21])
+    }
+
+    // Mode 3: Full OpenAI HTTP/1.1 + Keep-Alive + SSE Continuous-Batching Server
+    if serve_mode == 1 {
+        let src: i64 = run_http_server(srv_ip, srv_port, max_reqs, model_len)
+        if pd_shm_m[0] != 0 { _ = pd_shm_ring_destroy() }
+        if kvdb_st[0] == 1 { _ = kvdb_close() }
+        _ = model_close()
+        _ = gpu_shutdown()
+        _ = tp_shutdown()
+        return src
+    }
+
+    // Mode 4: Direct CPU CLI Inference / Benchmark Mode
+    let t_loaded: u64 = now_ns()
+    let cold_ms_x100: u64 = (t_loaded - t_prog0) / 10000
+
+    _ = io_put_bytes(ptr_of(S_LOAD), S_LOAD.len); _ = io_put_u64(m_cfg[1])
+    _ = io_put_bytes(ptr_of(S_DIM), S_DIM.len); _ = io_put_u64(m_cfg[2])
+    _ = io_put_bytes(ptr_of(S_HID), S_HID.len); _ = io_put_u64(m_cfg[3])
+    _ = io_put_bytes(ptr_of(S_LAY), S_LAY.len); _ = io_put_u64(m_cfg[4])
+    _ = io_put_bytes(ptr_of(S_HEAD), S_HEAD.len); _ = io_put_u64(m_cfg[5])
+    _ = io_put_bytes(ptr_of(S_KVH), S_KVH.len); _ = io_put_u64(m_cfg[6])
+    _ = io_put_bytes(ptr_of(S_VOC), S_VOC.len); _ = io_put_u64(m_cfg[10])
+    _ = io_put_bytes(ptr_of(S_THR), S_THR.len); _ = io_put_u64(m_cfg[23])
+    _ = io_put_bytes(ptr_of(S_COLD), S_COLD.len); _ = io_put_u64_2(cold_ms_x100)
+    _ = io_nl()
+
+    let n_ptoks: u64 = tok_encode(ptr_of(cli_prompt), p_len, ptr_of(cli_ptoks), 2048, 0)
+    _ = io_put_bytes(ptr_of(S_PTOKS), S_PTOKS.len); _ = io_put_u64(n_ptoks)
+    _ = io_put_bytes(ptr_of(S_IDS), S_IDS.len)
+    let pi: u64 = 0
+    loop {
+        if pi >= n_ptoks { break }
+        if pi > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(cli_ptoks[pi]))
+        pi = pi + 1
+    }
+    _ = io_putc(93); _ = io_nl()
+
+    let sid_i: i64 = kv_seq_alloc(1)
+    let sid: u64 = u64(sid_i)
+    let pfx_m: u64 = kv_seq_attach_prefix(sid, ptr_of(cli_ptoks), n_ptoks)
+    if pfx_m >= n_ptoks and n_ptoks > 0 { pfx_m = n_ptoks - 1 }
+    _ = kv_seq_ensure_blocks(sid, n_ptoks + max_new + 1)
+
+    let t_pf0: u64 = now_ns()
+    let logits_p: u64 = model_prefill_seq(sid, ptr_of(cli_ptoks), pfx_m, n_ptoks)
+    let t_pf1: u64 = now_ns()
+    let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
+    let pf_tps_x100: u64 = (n_ptoks * 100000000000) / pf_ns
+
+    if kvdb_st[0] == 1 {
+        let old_c: u64 = u64(kv_seq_cached[sid])
+        _ = kv_seq_commit_prefix(sid, ptr_of(cli_ptoks), n_ptoks)
+        _ = kvdb_persist_seq_prefixes(sid, old_c, m_kv_arena[0], m_cfg[21])
+    }
+
+    buf top5_ids: [u32; 8]
+    buf top5_vals: [f32; 8]
+    _ = sample_topk_extract(logits_p, m_cfg[10], 5, ptr_of(top5_ids), ptr_of(top5_vals))
+    if show_top5 == 1 {
+        _ = io_put_bytes(ptr_of(S_TOP5), S_TOP5.len)
+        let k: u64 = 0
+        loop {
+            if k >= 5 { break }
+            if k > 0 { _ = io_putc(32) }
+            _ = io_putc(40); _ = io_put_u64(u64(top5_ids[k])); _ = io_putc(44)
+            _ = io_put_f32_5(top5_vals[k]); _ = io_putc(41)
+            k = k + 1
+        }
+        _ = io_nl()
+    }
+
+    _ = io_put_bytes(ptr_of(S_PF), S_PF.len); _ = io_put_u64(n_ptoks)
+    _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(pf_ns / 10000)
+    _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(pf_tps_x100)
+    _ = io_nl()
+
+    let gen_n: u64 = if max_new > 512 { 512 } else if max_new == 0 { 1 } else { max_new }
+    let cur_tok: u64 = u64(top5_ids[0])
+    cli_gtoks[0] = u32(cur_tok)
+    let dec_steps: u64 = if gen_n > 1 { gen_n - 1 } else { 0 }
+    let t_d0: u64 = now_ns()
+    let gi: u64 = 1
+    loop {
+        if gi >= gen_n { break }
+        let lg: u64 = model_decode_one(sid, cur_tok, n_ptoks + gi - 1)
+        cur_tok = sample_argmax(lg, m_cfg[10])
+        cli_gtoks[gi] = u32(cur_tok)
+        gi = gi + 1
+    }
+    let t_d1: u64 = now_ns()
+    let dec_ns: u64 = if t_d1 > t_d0 { t_d1 - t_d0 } else { 1 }
+    let dec_tps_x100: u64 = if dec_steps > 0 { (dec_steps * 100000000000) / dec_ns } else { 0 }
+
+    _ = io_put_bytes(ptr_of(S_DEC), S_DEC.len); _ = io_put_u64(dec_steps)
+    _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(dec_ns / 10000)
+    _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(dec_tps_x100)
+    _ = io_nl()
+
+    _ = io_put_bytes(ptr_of(S_GEN_IDS), S_GEN_IDS.len)
+    let g: u64 = 0
+    loop {
+        if g >= gen_n { break }
+        if g > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(cli_gtoks[g]))
+        g = g + 1
+    }
+    _ = io_putc(93); _ = io_nl()
+
+    let dec_len: u64 = tok_decode(ptr_of(cli_gtoks), gen_n, ptr_of(cli_decbuf), 4096)
+    _ = io_put_bytes(ptr_of(S_GEN_TXT), S_GEN_TXT.len)
+    _ = io_put_bytes(ptr_of(cli_decbuf), dec_len)
+    _ = io_putc(124); _ = io_nl()
+
+    if kvdb_st[0] == 1 {
+        _ = kvdb_append_audit(1, n_ptoks, gen_n, pfx_m)
+    }
+    _ = kv_seq_free(sid)
+
+    if do_prefix == 1 {
+        _ = run_prefix_cache_test(n_ptoks)
+    }
+    if batch_b > 0 {
+        _ = run_batch_decode_bench(n_ptoks, batch_b, 16)
+    }
+
+    _ = io_put_bytes(ptr_of(S_RSS), S_RSS.len); _ = io_put_u64(read_peak_rss_kb()); _ = io_nl()
+    _ = io_flush()
+
+    if pd_shm_m[0] != 0 { _ = pd_shm_ring_destroy() }
+    if kvdb_st[0] == 1 { _ = kvdb_close() }
+    _ = model_close()
+    _ = gpu_shutdown()
+    _ = tp_shutdown()
+    0

@@ -1,0 +1,407 @@
+// ===========================================================================
+// Velvet-LLM Qwen4-35B-A3B Live Inference & Benchmark Suite
+// (`tests/test_qwen4.vlv`)
+// ---------------------------------------------------------------------------
+// Usage:
+//   test_qwen4 --selftest
+//   test_qwen4 <shard1.gguf> [shard2.gguf] [--prompt <TEXT>] [--max-new <N>]
+//              [--threads <T>] [--thinking]
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "../src/io_util.vlv"
+include "../src/gguf.vlv"
+include "../src/tokenizer.vlv"
+include "../src/paged_kv_proof.vlv"
+include "../src/paged_kv.vlv"
+include "../src/threadpool.vlv"
+include "../src/kernels_cpu.vlv"
+include "../src/quant_ext.vlv"
+include "../src/qwen4_moe.vlv"
+
+state t_s1:      [u8; 512].align(64)
+state t_s2:      [u8; 512].align(64)
+state t_arg:     [u8; 512].align(64)
+state t_prompt:  [u8; 4096].align(64)
+state t_chat:    [u8; 4608].align(64)
+state t_ptoks:   [u32; 2048].align(64)
+state t_gtoks:   [u32; 512].align(64)
+state t_dec:     [u8; 4096].align(64)
+state t_proc:    [u8; 4096].align(64)
+
+const PROC_SELF_STATUS: [u8] = "/proc/self/status\0"
+const K_HWM:            [u8] = "VmHWM:"
+const F_SELFTEST:       [u8] = "--selftest"
+const F_PROMPT:         [u8] = "--prompt"
+const F_MAXNEW:         [u8] = "--max-new"
+const F_THREADS:        [u8] = "--threads"
+const F_THINKING:       [u8] = "--thinking"
+
+const CHAT_PRE:         [u8] = "<|im_start|>user\n"
+const CHAT_MID_OFF:     [u8] = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+const CHAT_MID_ON:      [u8] = "<|im_end|>\n<|im_start|>assistant\n<think>"
+
+const P_DEFAULT_1:      [u8] = "What is the capital of France?"
+const P_DEFAULT_2:      [u8] = "Write a concise Python function fibonacci(n) that returns the n-th Fibonacci number."
+
+const S_LOAD_OK:        [u8] = "QWEN4_LOAD_OK layers="
+const S_GDN:            [u8] = " gdn="
+const S_QSA:            [u8] = " qsa="
+const S_EXPS:           [u8] = " experts="
+const S_HC:             [u8] = " hc="
+const S_PLE:            [u8] = " ple="
+const S_TENS:           [u8] = " tensors="
+const S_VOC:            [u8] = " vocab="
+const S_THR:            [u8] = " threads="
+const S_COLD:           [u8] = " cold_start_ms="
+const S_ERR:            [u8] = "QWEN4_LOAD_ERR rc="
+
+const S_RUN_HDR:        [u8] = "\n=== PROMPT: "
+const S_RUN_END:        [u8] = " ===\n"
+const S_TOKS:           [u8] = "prompt_tokens="
+const S_GEN_HDR:        [u8] = "OUTPUT:\n"
+const S_STATS:          [u8] = "\nSTATS prefill_toks="
+const S_PF_MS:          [u8] = " prefill_ms="
+const S_PF_TPS:         [u8] = " prefill_tps="
+const S_DC_TOKS:        [u8] = " decode_toks="
+const S_DC_MS:          [u8] = " decode_ms="
+const S_DC_TPS:         [u8] = " decode_tps="
+const S_RSS_MB:         [u8] = " peak_rss_mb="
+const S_DOT:            [u8] = "."
+
+const S_ST_OK:          [u8] = "QWEN4_SELFTEST_PASS\n"
+const S_ST_FAIL:        [u8] = "QWEN4_SELFTEST_FAIL code="
+
+fn parse_u64_s(p: u64, n: u64) cap(io) -> u64 =
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 = u8(ptr_read_u8(p + i))
+        if b < 48 or b > 57 { break }
+        v = v * 10 + u64(b - 48)
+        i = i + 1
+    }
+    v
+
+fn read_vmhwm_kb() cap(io) -> u64 =
+    let fd: i64 = sys_open_file(ptr_of(PROC_SELF_STATUS), 0, 0)
+    if fd < 0 { return 0 }
+    let nr: i64 = sys_read_buf(fd, ptr_of(t_proc), 0, 4095)
+    _ = sys_close(fd)
+    if nr <= 0 { return 0 }
+    let n: u64 = u64(nr)
+    let p: u64 = ptr_of(t_proc)
+    let i: u64 = 0
+    loop {
+        if i + 6 >= n { break }
+        if mem_eq(p + i, ptr_of(K_HWM), 6) == 1 {
+            let j: u64 = i + 6
+            loop {
+                if j >= n { break }
+                let b: u8 = u8(ptr_read_u8(p + j))
+                if b >= 48 and b <= 57 { break }
+                j = j + 1
+            }
+            return parse_u64_s(p + j, n - j)
+        }
+        i = i + 1
+    }
+    0
+
+fn put_fixed2(val_x100: u64) cap(io) -> u64 =
+    _ = io_put_u64(val_x100 / 100)
+    _ = io_put_bytes(ptr_of(S_DOT), 1)
+    let frac: u64 = val_x100 % 100
+    if frac < 10 { _ = io_putc(48) }
+    _ = io_put_u64(frac)
+    0
+
+fn copy_mem(dst: u64, src: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    n
+
+// Self-test core Qwen4 math kernels (IQ4_NL, GDN fused row update, partial IMRoPE, L2 norm)
+fn run_selftest() cap(io) -> i64 =
+    _ = kernels_init()
+    _ = quant_ext_init()
+    _ = q4_init_math()
+
+    // 1. IQ4_NL dequant test (1 block of 32 weights, d=1.0 -> f16 0x3C00)
+    buf blk: [u8; 18]
+    buf out_f: [f32; 32]
+    blk[0] = 0x00; blk[1] = 0x3C  // d = 1.0f16
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        blk[2 + i] = u8((i << 4) | i)
+        i = i + 1
+    }
+    _ = q4_dequant_iq4_nl_row(ptr_of(blk), 32, ptr_of(out_f))
+    // kvalues_iq4nl[0] = -127.0, kvalues_iq4nl[8] = 1.0, kvalues_iq4nl[15] = 113.0
+    if out_f[0] < -127.1 or out_f[0] > -126.9 { return -1 }
+    if out_f[8] < 0.9 or out_f[8] > 1.1 { return -2 }
+    if out_f[31] < 112.9 or out_f[31] > 113.1 { return -3 }
+
+    // 2. GDN fused row pass1 + pass2 exact check
+    // row[i] = 1.0, k[0] = 1.0 (rest 0), q[0] = 1.0 (rest 0), decay = 0.5, beta = 0.5, v_j = 2.0
+    // pass1: row *= 0.5 -> row[i]=0.5; v_hat = dot(row, k) = 0.5
+    // delta_j = (2.0 - 0.5) * 0.5 = 0.75
+    // pass2: row[0] += 0.75 * 1.0 = 1.25; out_j = dot(row, q) = 1.25
+    buf r128: [f32; 128]
+    buf k128: [f32; 128]
+    buf q128: [f32; 128]
+    i = 0
+    loop {
+        if i >= 128 { break }
+        r128[i] = 1.0
+        k128[i] = if i == 0 { 1.0 } else { 0.0 }
+        q128[i] = if i == 0 { 1.0 } else { 0.0 }
+        i = i + 1
+    }
+    let vh: f32 = q4_gdn_row_pass1(ptr_of(r128), ptr_of(k128), 0.5)
+    if vh < 0.499 or vh > 0.501 { return -4 }
+    let dj: f32 = (2.0 - vh) * 0.5
+    let oj: f32 = q4_gdn_row_pass2(ptr_of(r128), ptr_of(k128), ptr_of(q128), dj)
+    if oj < 1.249 or oj > 1.251 { return -5 }
+    if r128[1] < 0.499 or r128[1] > 0.501 { return -6 }
+
+    // 3. L2 norm exact check: [3.0, 4.0, 0..0] -> [0.6, 0.8, 0..0]
+    buf v128: [f32; 128]
+    i = 0
+    loop {
+        if i >= 128 { break }
+        v128[i] = 0.0
+        i = i + 1
+    }
+    v128[0] = 3.0
+    v128[1] = 4.0
+    _ = q4_l2_norm_inplace(ptr_of(v128), 128, 1.0e-6)
+    if v128[0] < 0.599 or v128[0] > 0.601 { return -7 }
+    if v128[1] < 0.799 or v128[1] > 0.801 { return -8 }
+
+    // 4. Partial IMRoPE check (dims 0..63 rotated, dims 64..255 untouched)
+    buf rp: [f32; 256]
+    buf cr: [f32; 32]
+    buf sr: [f32; 32]
+    i = 0
+    loop {
+        if i >= 256 { break }
+        rp[i] = f32(i64(i + 1))
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= 32 { break }
+        cr[i] = 0.0
+        sr[i] = 1.0
+        i = i + 1
+    }
+    _ = q4_apply_partial_rope(ptr_of(rp), 64, ptr_of(cr), ptr_of(sr))
+    // cos=0, sin=1 => new_x0 = -x32 = -33.0, new_x32 = +x0 = +1.0, rp[64] unchanged = 65.0
+    if rp[0] < -33.1 or rp[0] > -32.9 { return -9 }
+    if rp[32] < 0.9 or rp[32] > 1.1 { return -10 }
+    if rp[64] < 64.9 or rp[64] > 65.1 { return -11 }
+
+    // 5. Softplus & Sigmoid check
+    let sp0: f32 = q4_softplus_f32(0.0)
+    if sp0 < 0.692 or sp0 > 0.694 { return -12 }
+    let sg0: f32 = q4_sigmoid_f32(0.0)
+    if sg0 < 0.499 or sg0 > 0.501 { return -13 }
+
+    0
+
+// Run one ChatML prompt through live Qwen4-35B-A3B and stream output + stats
+fn run_chat_prompt(prompt_p: u64, prompt_len: u64, max_new: u64, thinking: u64) cap(io) -> u64 =
+    _ = q4_reset_state()
+    _ = io_put_bytes(ptr_of(S_RUN_HDR), S_RUN_HDR.len)
+    _ = io_put_bytes(prompt_p, prompt_len)
+    _ = io_put_bytes(ptr_of(S_RUN_END), S_RUN_END.len)
+
+    // Wrap prompt in exact Qwen4 ChatML template
+    let cp: u64 = ptr_of(t_chat)
+    let clen: u64 = 0
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_PRE), CHAT_PRE.len)
+    clen = clen + copy_mem(cp + clen, prompt_p, prompt_len)
+    if thinking == 1 {
+        clen = clen + copy_mem(cp + clen, ptr_of(CHAT_MID_ON), CHAT_MID_ON.len)
+    } else {
+        clen = clen + copy_mem(cp + clen, ptr_of(CHAT_MID_OFF), CHAT_MID_OFF.len)
+    }
+
+    let n_ptoks: u64 = tok_encode(cp, clen, ptr_of(t_ptoks), 2048, 0)
+    _ = io_put_bytes(ptr_of(S_TOKS), S_TOKS.len)
+    _ = io_put_u64(n_ptoks)
+    _ = io_nl()
+    _ = io_flush()
+    if n_ptoks == 0 { return 0 }
+
+    // Prefill all prompt tokens (LM head only on the last prompt token!)
+    let t_pf0: u64 = now_ns()
+    let logits_p: u64 = 0
+    let pi: u64 = 0
+    loop {
+        if pi >= n_ptoks { break }
+        let is_last: u64 = if pi + 1 == n_ptoks { 1 } else { 0 }
+        logits_p = q4_forward_token(u64(t_ptoks[pi]), is_last)
+        pi = pi + 1
+    }
+    let t_pf1: u64 = now_ns()
+    let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
+
+    // First sampled token from prefill logits (greedy argmax for deterministic accuracy!)
+    let vocab: u64 = q4_cfg[5]
+    let eos_id: u64 = q4_cfg[35]
+    let next_tok: u64 = sample_argmax(logits_p, vocab)
+
+    _ = io_put_bytes(ptr_of(S_GEN_HDR), S_GEN_HDR.len)
+    _ = io_flush()
+
+    // Autoregressive decode loop
+    let n_gen: u64 = 0
+    let t_dc0: u64 = now_ns()
+    loop {
+        if n_gen >= max_new { break }
+        if next_tok == eos_id or next_tok == 248044 or next_tok == 248046 { break }
+        t_gtoks[n_gen] = u32(next_tok)
+        n_gen = n_gen + 1
+
+        // Stream single decoded token immediately
+        let dlen: u64 = tok_decode(ptr_of(t_gtoks) + ((n_gen - 1) << 2), 1, ptr_of(t_dec), 4096)
+        _ = io_put_bytes(ptr_of(t_dec), dlen)
+        _ = io_flush()
+
+        if n_gen >= max_new { break }
+        logits_p = q4_forward_token(next_tok, 1)
+        next_tok = sample_argmax(logits_p, vocab)
+    }
+    let t_dc1: u64 = now_ns()
+    let dc_ns: u64 = if t_dc1 > t_dc0 { t_dc1 - t_dc0 } else { 1 }
+    let dc_steps: u64 = if n_gen > 1 { n_gen - 1 } else { 1 }
+
+    let pf_ms: u64 = pf_ns / 1000000
+    let dc_ms: u64 = dc_ns / 1000000
+    let pf_tps_x100: u64 = (n_ptoks * 100000000000) / pf_ns
+    let dc_tps_x100: u64 = (dc_steps * 100000000000) / dc_ns
+    let rss_mb: u64 = read_vmhwm_kb() / 1024
+
+    _ = io_put_bytes(ptr_of(S_STATS), S_STATS.len)
+    _ = io_put_u64(n_ptoks)
+    _ = io_put_bytes(ptr_of(S_PF_MS), S_PF_MS.len)
+    _ = io_put_u64(pf_ms)
+    _ = io_put_bytes(ptr_of(S_PF_TPS), S_PF_TPS.len)
+    _ = put_fixed2(pf_tps_x100)
+    _ = io_put_bytes(ptr_of(S_DC_TOKS), S_DC_TOKS.len)
+    _ = io_put_u64(n_gen)
+    _ = io_put_bytes(ptr_of(S_DC_MS), S_DC_MS.len)
+    _ = io_put_u64(dc_ms)
+    _ = io_put_bytes(ptr_of(S_DC_TPS), S_DC_TPS.len)
+    _ = put_fixed2(dc_tps_x100)
+    _ = io_put_bytes(ptr_of(S_RSS_MB), S_RSS_MB.len)
+    _ = io_put_u64(rss_mb)
+    _ = io_nl()
+    _ = io_flush()
+    n_gen
+
+fn main() cap(io) -> i64 =
+    t_s1[0] = 0
+    t_s2[0] = 0
+    let prompt_len: u64 = 0
+    let max_new: u64 = 48
+    let n_threads: u64 = 14
+    let thinking: u64 = 0
+    let do_selftest: u64 = 0
+
+    let ai: u64 = 1
+    loop {
+        let al_i: i64 = sys_argv_copy(ai, t_arg, 510)
+        if al_i <= 0 { break }
+        let al: u64 = u64(al_i)
+        if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_SELFTEST), F_SELFTEST.len) == 1 {
+            do_selftest = 1
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_THINKING), F_THINKING.len) == 1 {
+            thinking = 1
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_PROMPT), F_PROMPT.len) == 1 {
+            ai = ai + 1
+            let pl: i64 = sys_argv_copy(ai, t_prompt, 4090)
+            if pl > 0 { prompt_len = u64(pl) }
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_MAXNEW), F_MAXNEW.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, t_arg, 64)
+            if vl > 0 { max_new = parse_u64_s(ptr_of(t_arg), u64(vl)) }
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_THREADS), F_THREADS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, t_arg, 64)
+            if vl > 0 { n_threads = parse_u64_s(ptr_of(t_arg), u64(vl)) }
+        } else if t_s1[0] == 0 {
+            _ = copy_mem(ptr_of(t_s1), ptr_of(t_arg), al)
+            t_s1[al] = 0
+        } else if t_s2[0] == 0 {
+            _ = copy_mem(ptr_of(t_s2), ptr_of(t_arg), al)
+            t_s2[al] = 0
+        }
+        ai = ai + 1
+    }
+
+    if do_selftest == 1 or t_s1[0] == 0 {
+        let sr: i64 = run_selftest()
+        if sr < 0 {
+            _ = io_put_bytes(ptr_of(S_ST_FAIL), S_ST_FAIL.len)
+            _ = io_put_i64(sr)
+            _ = io_nl()
+            _ = io_flush()
+            return 1
+        }
+        _ = io_put_bytes(ptr_of(S_ST_OK), S_ST_OK.len)
+        _ = io_flush()
+        return 0
+    }
+
+    let rc: i64 = q4_load(ptr_of(t_s1), ptr_of(t_s2), n_threads, 2048)
+    if rc < 0 {
+        _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len)
+        _ = io_put_i64(rc)
+        _ = io_nl()
+        _ = io_flush()
+        return 1
+    }
+
+    _ = io_put_bytes(ptr_of(S_LOAD_OK), S_LOAD_OK.len)
+    _ = io_put_u64(q4_cfg[1])
+    _ = io_put_bytes(ptr_of(S_GDN), S_GDN.len)
+    _ = io_put_u64(q4_cfg[36])
+    _ = io_put_bytes(ptr_of(S_QSA), S_QSA.len)
+    _ = io_put_u64(q4_cfg[37])
+    _ = io_put_bytes(ptr_of(S_EXPS), S_EXPS.len)
+    _ = io_put_u64(q4_cfg[15])
+    _ = io_put_bytes(ptr_of(S_HC), S_HC.len)
+    _ = io_put_u64(q4_cfg[12])
+    _ = io_put_bytes(ptr_of(S_PLE), S_PLE.len)
+    _ = io_put_u64(q4_cfg[24])
+    _ = io_put_bytes(ptr_of(S_TENS), S_TENS.len)
+    _ = io_put_u64(q4_t_cnt[0])
+    _ = io_put_bytes(ptr_of(S_VOC), S_VOC.len)
+    _ = io_put_u64(q4_cfg[5])
+    _ = io_put_bytes(ptr_of(S_THR), S_THR.len)
+    _ = io_put_u64(q4_cfg[33])
+    _ = io_put_bytes(ptr_of(S_COLD), S_COLD.len)
+    _ = io_put_u64(q4_cfg[34] / 1000000)
+    _ = io_nl()
+    _ = io_flush()
+
+    if prompt_len > 0 {
+        _ = run_chat_prompt(ptr_of(t_prompt), prompt_len, max_new, thinking)
+    } else {
+        _ = run_chat_prompt(ptr_of(P_DEFAULT_1), P_DEFAULT_1.len, 32, thinking)
+        _ = run_chat_prompt(ptr_of(P_DEFAULT_2), P_DEFAULT_2.len, 64, thinking)
+    }
+
+    _ = q4_close()
+    0

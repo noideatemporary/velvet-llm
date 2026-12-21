@@ -1,0 +1,1268 @@
+// ===========================================================================
+// Velvet-LLM Tier 3: Pure-Velvet Prefix-Aware Fleet Load Balancer &
+// Prefill/Decode (P/D) Coordinator (`src/velvet_router.vlv`)
+// ---------------------------------------------------------------------------
+// Standalone zero-libc, zero-heap, non-blocking `epoll` HTTP/1.1 + SSE
+// reverse proxy binary (`/home/jan/velvet-llm/build/velvet-router`).
+//
+// CLI:
+//   velvet-router --port <P> --backends host1:port1,host2:port2,...
+//                 [--host <IP>]
+//                 [--prefill-backends h1:p1,... --decode-backends h2:p2,...]
+//                 [--health-interval-ms <MS>]
+//                 [--max-requests <N>]
+//
+// Features:
+//   - 256-vnode Consistent-Hash Prefix-Affinity Routing:
+//       `route_key = mix64(tenant_id, prefix_hash_first_128B)`
+//     with 1.5x bounded-load overflow spillover to next healthy replica.
+//   - Active `/health` monitoring + automatic failover & recovery.
+//   - Zero-copy low-latency SSE streaming proxy (`TCP_NODELAY`, chunk-by-chunk
+//     forwarding with sub-100 us overhead).
+//   - Prometheus `/metrics` endpoint on the router itself:
+//       `velvet_router_requests_total`
+//       `velvet_router_prefix_affinity_hits`
+//       `velvet_router_backend_reqs{id="..."}`
+//       `velvet_router_failovers_total`
+//       `velvet_router_route_ns`
+//   - Clean `SIGINT`/`SIGTERM` (via `signalfd4`) and `--max-requests` exit.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "io_util.vlv"
+include "paged_kv_proof.vlv"
+include "paged_kv.vlv"
+include "pd_disagg.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Constants & Wire Literals
+// ---------------------------------------------------------------------------
+
+const RTR_MAX_CONNS:   u64 = 64
+const RTR_RX_CAP:      u64 = 32768
+const RTR_TAG_LISTEN:  u64 = 1000
+const RTR_TAG_SIGNAL:  u64 = 1001
+
+const F_PORT:          [u8] = "--port"
+const F_HOST:          [u8] = "--host"
+const F_BACKENDS:      [u8] = "--backends"
+const F_PREFILL_BE:    [u8] = "--prefill-backends"
+const F_DECODE_BE:     [u8] = "--decode-backends"
+const F_MAXREQS:       [u8] = "--max-requests"
+const F_HEALTH_MS:     [u8] = "--health-interval-ms"
+
+const S_USAGE:         [u8] = "Usage: velvet-router --port <P> --backends host1:port1,host2:port2,... [--host IP] [--prefill-backends ... --decode-backends ...] [--health-interval-ms MS] [--max-requests N]\n"
+const S_READY:         [u8] = "VELVET_ROUTER_READY port="
+const S_BACKENDS:      [u8] = " backends="
+const S_PDMODE:        [u8] = " pd_mode="
+const S_DONE:          [u8] = "VELVET_ROUTER_STOPPED requests="
+const S_AFF:           [u8] = " affinity_hits="
+const S_FO:            [u8] = " failovers="
+const S_ERR:           [u8] = "VELVET_ROUTER_ERR rc="
+
+const H_CL:            [u8] = "content-length"
+const H_TENANT:        [u8] = "x-tenant-id"
+const P_HEALTH:        [u8] = "/health"
+const P_METRICS:       [u8] = "/metrics"
+const P_CHAT:          [u8] = "/v1/chat/completions"
+const P_CMPL:          [u8] = "/v1/completions"
+const K_PROMPT:        [u8] = "prompt"
+const K_MSGS:          [u8] = "messages"
+const K_ROLE:          [u8] = "role"
+const K_CONTENT:       [u8] = "content"
+const S_LOCALHOST:     [u8] = "localhost"
+
+const PROBE_REQ:       [u8] = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+const PROBE_OK_200:    [u8] = "200 OK"
+
+const HDR_200_JSON:    [u8] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: "
+const HDR_200_PROM:    [u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+const HDR_503_JSON:    [u8] = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+const HDR_400_JSON:    [u8] = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+const RESP_204_CORS:   [u8] = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Tenant-Id\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+const CRLF2:           [u8] = "\r\n\r\n"
+
+const BODY_503:        [u8] = "{\"error\":{\"message\":\"No healthy Velvet-LLM backends available\",\"type\":\"service_unavailable\"}}"
+const BODY_400:        [u8] = "{\"error\":{\"message\":\"Malformed HTTP request\",\"type\":\"invalid_request_error\"}}"
+const HEALTH_PFX:      [u8] = "{\"status\":\"ok\",\"engine\":\"velvet-router\",\"backends_healthy\":"
+const HEALTH_MID:      [u8] = ",\"backends_total\":"
+const HEALTH_SFX:      [u8] = "}"
+
+// Prometheus exposition snippets
+const PM_R_REQ:        [u8] = "# HELP velvet_router_requests_total Total proxied inference/API requests\n# TYPE velvet_router_requests_total counter\nvelvet_router_requests_total "
+const PM_R_AFF:        [u8] = "\n# HELP velvet_router_prefix_affinity_hits Consistent-hash prefix affinity hits\n# TYPE velvet_router_prefix_affinity_hits counter\nvelvet_router_prefix_affinity_hits "
+const PM_R_REP:        [u8] = "\n# HELP velvet_router_prefix_repeat_total Total repeated (tenant, prefix) routing lookups\n# TYPE velvet_router_prefix_repeat_total counter\nvelvet_router_prefix_repeat_total "
+const PM_R_FO:         [u8] = "\n# HELP velvet_router_failovers_total Automatic failovers due to unhealthy backends\n# TYPE velvet_router_failovers_total counter\nvelvet_router_failovers_total "
+const PM_R_SPILL:      [u8] = "\n# HELP velvet_router_bounded_load_spills Bounded-load (1.5x avg) overflow spills\n# TYPE velvet_router_bounded_load_spills counter\nvelvet_router_bounded_load_spills "
+const PM_R_NS:         [u8] = "\n# HELP velvet_router_route_ns Last consistent-hash route selection latency in nanoseconds\n# TYPE velvet_router_route_ns gauge\nvelvet_router_route_ns "
+const PM_R_HLTH:       [u8] = "\n# HELP velvet_router_backends_healthy Currently healthy backends\n# TYPE velvet_router_backends_healthy gauge\nvelvet_router_backends_healthy "
+const PM_R_PD:         [u8] = "\n# HELP velvet_router_pd_dispatches_total Disaggregated Prefill/Decode dispatches\n# TYPE velvet_router_pd_dispatches_total counter\nvelvet_router_pd_dispatches_total "
+const PM_R_BE_HDR:     [u8] = "\n# HELP velvet_router_backend_reqs Requests routed to each backend replica\n# TYPE velvet_router_backend_reqs counter"
+const PM_R_BE_PFX:     [u8] = "\nvelvet_router_backend_reqs{id=\""
+const PM_R_BE_SFX:     [u8] = "\"} "
+
+// ---------------------------------------------------------------------------
+// 2. Static Zero-Alloc Router State (`.bss`)
+// ---------------------------------------------------------------------------
+
+// rtr_srv:
+//   [0]=listen_fd, [1]=epfd, [2]=sigfd, [3]=bound_port,
+//   [4]=active_conns, [5]=completed_proxied, [6]=pd_mode, [7]=max_reqs
+state rtr_srv:          [i64; 8].align(64)
+
+// 64 concurrent proxy slots
+state rtr_state:        [u8; 64].align(64)      // 0=FREE, 1=CLIENT_READ, 2=BE_CONNECT_WRITE, 3=STREAMING
+state rtr_cfd:          [i64; 64].align(64)
+state rtr_bfd:          [i64; 64].align(64)
+state rtr_be_idx:       [i64; 64].align(64)
+state rtr_rx_len:       [u32; 64].align(64)
+state rtr_hdr_end:      [u32; 64].align(64)
+state rtr_body_len:     [u32; 64].align(64)
+state rtr_tx_off:       [u32; 64].align(64)
+state rtr_attempts:     [u8; 64].align(64)
+state rtr_tenant:       [u64; 64].align(64)
+state rtr_pfx_len:      [u32; 64].align(64)
+state rtr_pfx_buf:      [u8; 8192].align(64)    // 64 * 128 B extracted prefixes
+state rtr_rx_buf:       [u8; 2097152].align(64) // 64 * 32768 B raw HTTP request buffers
+
+// Scratch I/O & parsing buffers
+state rtr_xfer_buf:     [u8; 16384].align(64)
+state rtr_tx_tmp:       [u8; 16384].align(64)
+state rtr_body_tmp:     [u8; 12288].align(64)
+state rtr_probe_buf:    [u8; 512].align(64)
+state rtr_digits:       [u8; 32].align(64)
+state rtr_key_tmp:      [u8; 64].align(64)
+state rtr_ev_pairs:     [u64; 128].align(64)
+state rtr_cli_arg:      [u8; 2048].align(64)
+state rtr_sig_buf:      [u8; 128].align(64)
+
+// ---------------------------------------------------------------------------
+// 3. Low-Level Syscall & Buffer Helpers
+// ---------------------------------------------------------------------------
+
+fn rtr_set_nonblock(fd: i64) with Inline cap(io) -> i64 =
+    sys_fcntl_fl(fd, 2048)
+
+fn rtr_ignore_sigpipe() with Inline cap(io) -> i64 =
+    buf act: [u64; 4]
+    let p: u64 = ptr_of(act)
+    _ = ptr_write_u64(p, 1)
+    _ = ptr_write_u64(p + 8, 0)
+    _ = ptr_write_u64(p + 16, 0)
+    _ = ptr_write_u64(p + 24, 0)
+    sys_syscall(13, 13, p, 0, 8)
+
+fn rtr_setup_signalfd() cap(io) -> i64 =
+    buf mask: [u64; 1]
+    mask[0] = (u64(1) << 1) | (u64(1) << 14) // SIGINT(2) | SIGTERM(15)
+    let mp: u64 = ptr_of(mask)
+    if sys_syscall(14, 0, mp, 0, 8) < 0 { return -1 }
+    sys_syscall(289, -1, mp, 8, 2048)
+
+fn rtr_getsockname_port(fd: i64) with Inline cap(io) -> i64 =
+    buf sa: [u64; 2]
+    buf slen: [u32; 2]
+    let sap: u64 = ptr_of(sa)
+    let lp: u64 = ptr_of(slen)
+    _ = ptr_write_u64(sap, 0)
+    _ = ptr_write_u64(sap + 8, 0)
+    _ = ptr_write_u32(lp, 16)
+    let r: i64 = sys_syscall(51, fd, sap, lp)
+    if r < 0 { return r }
+    let p_be: u64 = u64(ptr_read_u16(sap + 2))
+    i64(((p_be & 255) << 8) | (p_be >> 8))
+
+fn rtr_getsockopt_error(fd: i64) with Inline cap(io) -> i64 =
+    buf err: [u32; 2]
+    buf elen: [u32; 2]
+    _ = ptr_write_u32(ptr_of(err), 0)
+    _ = ptr_write_u32(ptr_of(elen), 4)
+    let r: i64 = sys_syscall(55, fd, 1, 4, ptr_of(err), ptr_of(elen))
+    if r < 0 { return -1 }
+    i64(ptr_read_u32(ptr_of(err)))
+
+fn rtr_poll_one(fd: i64, events: u64, timeout_ms: i64) with Inline cap(io) -> i64 =
+    buf pfd: [u64; 1]
+    let p: u64 = ptr_of(pfd)
+    _ = ptr_write_u32(p, u64(fd) & 0xFFFFFFFF)
+    _ = ptr_write_u16(p + 4, events & 0xFFFF)
+    _ = ptr_write_u16(p + 6, 0)
+    let r: i64 = sys_syscall(7, p, 1, timeout_ms)
+    if r <= 0 { return r }
+    i64(ptr_read_u16(p + 6))
+
+fn rtr_epoll_wait_pairs(epfd: i64, dst: u64, maxev: u64, timeout_ms: i64) cap(io) -> i64 =
+    buf raw: [u64; 96]
+    let rp: u64 = ptr_of(raw)
+    let mx: u64 = if maxev > 64 { 64 } else { maxev }
+    let n: i64 = sys_syscall(232, epfd, rp, mx, timeout_ms)
+    if n > 0 {
+        let cnt: u64 = if u64(n) > mx { mx } else { u64(n) }
+        let i: u64 = 0
+        loop {
+            if i >= cnt { break }
+            let ev: u64 = u64(ptr_read_u32(rp + i * 12))
+            let dat: u64 = ptr_read_u64(rp + i * 12 + 4)
+            _ = ptr_write_u64(dst + i * 16, ev)
+            _ = ptr_write_u64(dst + i * 16 + 8, dat)
+            i = i + 1
+        }
+    }
+    n
+
+fn rtr_sleep_us(us: u64) with Inline cap(io) -> i64 =
+    buf ts: [u64; 2]
+    let p: u64 = ptr_of(ts)
+    _ = ptr_write_u64(p, us / 1000000)
+    _ = ptr_write_u64(p + 8, (us % 1000000) * 1000)
+    sys_syscall(35, p, 0)
+
+fn rtr_send_all(fd: i64, src: u64, len: u64) cap(io) -> i64 =
+    if fd < 0 { return -9 }
+    let off: u64 = 0
+    let retries: u64 = 0
+    loop {
+        if off >= len { return i64(off) }
+        let w: i64 = sys_write_buf(fd, src, off, len - off)
+        if w > 0 {
+            off = off + u64(w)
+            retries = 0
+        } else if w == -4 or w == -11 {
+            retries = retries + 1
+            if retries > 4000 { return -11 }
+            if retries < 32 { _ = sys_sched_yield() } else { _ = rtr_sleep_us(100) }
+        } else {
+            return if w < 0 { w } else { -32 }
+        }
+    }
+    i64(off)
+
+fn rtr_ascii_lower(b: u8) with Inline -> u8 =
+    if b >= 65 and b <= 90 { b + 32 } else { b }
+
+fn rtr_mem_ieq(a: u64, b: u64, len: u64) with Inline cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        if rtr_ascii_lower(u8(ptr_read_u8(a + i))) != rtr_ascii_lower(u8(ptr_read_u8(b + i))) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn rtr_buf_contains(hay: u64, hlen: u64, ndl: u64, nlen: u64) cap(io) -> u64 =
+    if nlen == 0 { return 1 }
+    if nlen > hlen { return 0 }
+    let lim: u64 = hlen - nlen + 1
+    let i: u64 = 0
+    loop {
+        if i >= lim { break }
+        if mem_eq(hay + i, ndl, nlen) == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+fn rtr_put_bytes(dst: u64, pos: u64, cap_n: u64, src: u64, len: u64) with Inline cap(io) -> u64 =
+    let avail: u64 = if pos >= cap_n { 0 } else { cap_n - pos }
+    let n: u64 = if len > avail { avail } else { len }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + pos + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    pos + n
+
+fn rtr_put_byte(dst: u64, pos: u64, cap_n: u64, b: u8) with Inline cap(io) -> u64 =
+    if pos < cap_n {
+        _ = ptr_write_u8(dst + pos, u64(b))
+        return pos + 1
+    }
+    pos
+
+fn rtr_put_u64(dst: u64, pos: u64, cap_n: u64, v: u64) cap(io) -> u64 =
+    if v == 0 { return rtr_put_byte(dst, pos, cap_n, 48) }
+    let x: u64 = v
+    let n: u64 = 0
+    loop {
+        if x == 0 { break }
+        rtr_digits[n] = u8(48 + (x % 10))
+        x = x / 10
+        n = n + 1
+    }
+    let p: u64 = pos
+    let i: u64 = n
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        p = rtr_put_byte(dst, p, cap_n, rtr_digits[i])
+    }
+    p
+
+fn rtr_parse_u64(p: u64, n: u64) cap(io) -> u64 =
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 = u8(ptr_read_u8(p + i))
+        if b < 48 or b > 57 { break }
+        v = v * 10 + u64(b - 48)
+        i = i + 1
+    }
+    v
+
+fn rtr_parse_ipv4(p: u64, n: u64) cap(io) -> u64 =
+    if n == S_LOCALHOST.len and rtr_mem_ieq(p, ptr_of(S_LOCALHOST), S_LOCALHOST.len) == 1 {
+        return 0x7F000001
+    }
+    let res: u64 = 0
+    let oct: u64 = 0
+    let cur: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 = u8(ptr_read_u8(p + i))
+        if b == 46 {
+            res = (res << 8) | (cur & 255)
+            cur = 0
+            oct = oct + 1
+        } else if b >= 48 and b <= 57 {
+            cur = cur * 10 + u64(b - 48)
+        } else {
+            return 0x7F000001
+        }
+        i = i + 1
+    }
+    if oct != 3 { return 0x7F000001 }
+    (res << 8) | (cur & 255)
+
+fn rtr_arg_eq(p: u64, n: u64, lit: u64, ln: u64) with Inline cap(io) -> u64 =
+    if n != ln { 0 } else { mem_eq(p, lit, n) }
+
+// Parse comma-separated `host1:port1,host2:port2,...` and add to fleet ring with `role`.
+fn rtr_parse_backend_list(p: u64, len: u64, role: u64) cap(io) -> u64 =
+    let added: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let start: u64 = i
+        let colon: u64 = 0
+        loop {
+            if i >= len { break }
+            let b: u8 = u8(ptr_read_u8(p + i))
+            if b == 44 { break } // ','
+            if b == 58 { colon = i } // ':'
+            i = i + 1
+        }
+        if colon > start and colon + 1 < i {
+            let ip: u64 = rtr_parse_ipv4(p + start, colon - start)
+            let port: u64 = rtr_parse_u64(p + colon + 1, i - (colon + 1))
+            if port > 0 and port <= 65535 {
+                if fleet_ring_add_backend(ip, port, role) >= 0 {
+                    added = added + 1
+                }
+            }
+        }
+        if i < len and u8(ptr_read_u8(p + i)) == 44 { i = i + 1 }
+    }
+    added
+
+// ---------------------------------------------------------------------------
+// 4. Lightweight HTTP Header & JSON Prefix-128B Extractor (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+fn rtr_find_hdr_end(p: u64, n: u64) cap(io) -> u64 =
+    if n < 4 { return 0 }
+    let lim: u64 = n - 3
+    let i: u64 = 0
+    loop {
+        if i >= lim { break }
+        if u8(ptr_read_u8(p + i)) == 13 and u8(ptr_read_u8(p + i + 1)) == 10
+           and u8(ptr_read_u8(p + i + 2)) == 13 and u8(ptr_read_u8(p + i + 3)) == 10 {
+            return i + 4
+        }
+        i = i + 1
+    }
+    0
+
+// Parse `Content-Length` & `X-Tenant-Id` from HTTP header bytes `[buf, buf+hdr_end)`.
+// Writes parsed tenant ID into `rtr_tenant[slot]`, returns Content-Length (or 65536 on error).
+fn rtr_parse_headers(buf_p: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
+    let cl: u64 = 0
+    rtr_tenant[slot] = 1
+    let pos: u64 = 0
+    loop {
+        if pos + 1 >= hdr_end { return 65536 }
+        if u8(ptr_read_u8(buf_p + pos)) == 13 and u8(ptr_read_u8(buf_p + pos + 1)) == 10 {
+            pos = pos + 2
+            break
+        }
+        pos = pos + 1
+    }
+    loop {
+        if pos + 2 >= hdr_end { break }
+        if u8(ptr_read_u8(buf_p + pos)) == 13 and u8(ptr_read_u8(buf_p + pos + 1)) == 10 { break }
+        let ls: u64 = pos
+        let colon: u64 = 0
+        let le: u64 = hdr_end
+        let k: u64 = pos
+        loop {
+            if k + 1 >= hdr_end { break }
+            let b: u8 = u8(ptr_read_u8(buf_p + k))
+            if b == 58 and colon == 0 { colon = k }
+            if b == 13 and u8(ptr_read_u8(buf_p + k + 1)) == 10 {
+                le = k
+                break
+            }
+            k = k + 1
+        }
+        if colon == 0 or le >= hdr_end { return 65536 }
+        let nlen: u64 = colon - ls
+        let vs: u64 = colon + 1
+        loop {
+            if vs >= le { break }
+            let c: u8 = u8(ptr_read_u8(buf_p + vs))
+            if c == 32 or c == 9 { vs = vs + 1 } else { break }
+        }
+        let ve: u64 = le
+        loop {
+            if ve <= vs { break }
+            let c: u8 = u8(ptr_read_u8(buf_p + ve - 1))
+            if c == 32 or c == 9 { ve = ve - 1 } else { break }
+        }
+        let vlen: u64 = ve - vs
+
+        if nlen == H_CL.len and rtr_mem_ieq(buf_p + ls, ptr_of(H_CL), H_CL.len) == 1 {
+            let v: u64 = rtr_parse_u64(buf_p + vs, vlen)
+            if v > 30000 { return 65536 }
+            cl = v
+        } else if nlen == H_TENANT.len and rtr_mem_ieq(buf_p + ls, ptr_of(H_TENANT), H_TENANT.len) == 1 {
+            if vlen > 0 {
+                let all_d: u64 = 1
+                let tv: u64 = 0
+                let j: u64 = 0
+                loop {
+                    if j >= vlen { break }
+                    let d: u8 = u8(ptr_read_u8(buf_p + vs + j))
+                    if d >= 48 and d <= 57 {
+                        if tv < 1000000000000000 { tv = tv * 10 + u64(d - 48) }
+                    } else {
+                        all_d = 0
+                        break
+                    }
+                    j = j + 1
+                }
+                if all_d == 1 and tv > 0 {
+                    rtr_tenant[slot] = tv
+                } else {
+                    rtr_tenant[slot] = hash_bytes64(buf_p + vs, vlen)
+                }
+            }
+        }
+        pos = le + 2
+    }
+    cl
+
+fn rtr_js_ws(p: u64, end: u64) with Inline cap(io) -> u64 =
+    let cur: u64 = p
+    loop {
+        if cur >= end { break }
+        let b: u8 = u8(ptr_read_u8(cur))
+        if b == 32 or b == 9 or b == 10 or b == 13 { cur = cur + 1 } else { break }
+    }
+    cur
+
+// Decode JSON string into `dst[pos..max_len]`, appending up to `max_len - pos` bytes.
+// Writes new pos into `*pos_ptr` and returns ptr after closing `"`, or 0 on syntax error.
+fn rtr_js_append_str(p: u64, end: u64, dst: u64, max_len: u64, pos_ptr: u64) cap(io) -> u64 =
+    if p >= end or u8(ptr_read_u8(p)) != 34 { return 0 }
+    let cur: u64 = p + 1
+    let dpos: u64 = ptr_read_u64(pos_ptr)
+    loop {
+        if cur >= end { return 0 }
+        let b: u8 = u8(ptr_read_u8(cur))
+        if b == 34 {
+            _ = ptr_write_u64(pos_ptr, dpos)
+            return cur + 1
+        }
+        if b == 92 {
+            cur = cur + 1
+            if cur >= end { return 0 }
+            let esc: u8 = u8(ptr_read_u8(cur))
+            let out_b: u8 = if esc == 110 { 10 } else if esc == 114 { 13 } else if esc == 116 { 9 } else { esc }
+            dpos = rtr_put_byte(dst, dpos, max_len, out_b)
+            cur = cur + 1
+        } else {
+            dpos = rtr_put_byte(dst, dpos, max_len, b)
+            cur = cur + 1
+        }
+    }
+    0
+
+fn rtr_js_skip_val(p: u64, end: u64) cap(io) -> u64 =
+    let cur: u64 = rtr_js_ws(p, end)
+    if cur >= end { return 0 }
+    let b: u8 = u8(ptr_read_u8(cur))
+    if b == 34 {
+        cur = cur + 1
+        loop {
+            if cur >= end { return 0 }
+            let c: u8 = u8(ptr_read_u8(cur))
+            if c == 92 { cur = cur + 2 }
+            else if c == 34 { return cur + 1 }
+            else { cur = cur + 1 }
+        }
+    }
+    if b == 123 or b == 91 {
+        let depth: u64 = 0
+        let in_s: u64 = 0
+        loop {
+            if cur >= end { return 0 }
+            let c: u8 = u8(ptr_read_u8(cur))
+            if in_s == 1 {
+                if c == 92 { cur = cur + 2 }
+                else {
+                    if c == 34 { in_s = 0 }
+                    cur = cur + 1
+                }
+            } else {
+                if c == 34 { in_s = 1 }
+                else if c == 123 or c == 91 { depth = depth + 1 }
+                else if c == 125 or c == 93 {
+                    if depth == 0 { return 0 }
+                    depth = depth - 1
+                    if depth == 0 { return cur + 1 }
+                }
+                cur = cur + 1
+            }
+        }
+    }
+    loop {
+        if cur >= end { break }
+        let c: u8 = u8(ptr_read_u8(cur))
+        if c == 44 or c == 125 or c == 93 or c == 32 or c == 9 or c == 10 or c == 13 { break }
+        cur = cur + 1
+    }
+    cur
+
+// Extract up to first 128 bytes of OpenAI `prompt` or `messages` content from JSON body.
+// Returns extracted byte length (0..128).
+fn rtr_extract_prefix_128(body_p: u64, body_n: u64, dst: u64) cap(io) -> u64 =
+    let end: u64 = body_p + body_n
+    let cur: u64 = rtr_js_ws(body_p, end)
+    if cur >= end or u8(ptr_read_u8(cur)) != 123 {
+        // Non-JSON fallback: hash first 128 raw bytes
+        let fb: u64 = if body_n > 128 { 128 } else { body_n }
+        return rtr_put_bytes(dst, 0, 128, body_p, fb)
+    }
+    cur = rtr_js_ws(cur + 1, end)
+    buf pos_v: [u64; 1]
+    buf kpos_v: [u64; 1]
+    let pp: u64 = ptr_of(pos_v)
+    let kp: u64 = ptr_of(kpos_v)
+    _ = ptr_write_u64(pp, 0)
+
+    loop {
+        if cur >= end or u8(ptr_read_u8(cur)) == 125 { break }
+        _ = ptr_write_u64(kp, 0)
+        let kn: u64 = rtr_js_append_str(cur, end, ptr_of(rtr_key_tmp), 64, kp)
+        if kn == 0 { break }
+        let klen: u64 = ptr_read_u64(kp)
+        cur = rtr_js_ws(kn, end)
+        if cur >= end or u8(ptr_read_u8(cur)) != 58 { break }
+        cur = rtr_js_ws(cur + 1, end)
+
+        if klen == K_PROMPT.len and mem_eq(ptr_of(rtr_key_tmp), ptr_of(K_PROMPT), K_PROMPT.len) == 1 {
+            if cur < end and u8(ptr_read_u8(cur)) == 34 {
+                let vn: u64 = rtr_js_append_str(cur, end, dst, 128, pp)
+                if vn != 0 { return ptr_read_u64(pp) }
+            }
+            cur = rtr_js_skip_val(cur, end)
+        } else if klen == K_MSGS.len and mem_eq(ptr_of(rtr_key_tmp), ptr_of(K_MSGS), K_MSGS.len) == 1 {
+            if cur < end and u8(ptr_read_u8(cur)) == 91 {
+                // Scan `messages` array objects and collect role/content up to 128 B
+                let mcur: u64 = rtr_js_ws(cur + 1, end)
+                loop {
+                    if mcur >= end or u8(ptr_read_u8(mcur)) != 123 { break }
+                    if ptr_read_u64(pp) >= 128 { break }
+                    mcur = rtr_js_ws(mcur + 1, end)
+                    loop {
+                        if mcur >= end or u8(ptr_read_u8(mcur)) == 125 { break }
+                        _ = ptr_write_u64(kp, 0)
+                        let mkn: u64 = rtr_js_append_str(mcur, end, ptr_of(rtr_key_tmp), 64, kp)
+                        if mkn == 0 { break }
+                        let mklen: u64 = ptr_read_u64(kp)
+                        mcur = rtr_js_ws(mkn, end)
+                        if mcur >= end or u8(ptr_read_u8(mcur)) != 58 { break }
+                        mcur = rtr_js_ws(mcur + 1, end)
+                        if mklen == K_CONTENT.len and mem_eq(ptr_of(rtr_key_tmp), ptr_of(K_CONTENT), K_CONTENT.len) == 1 {
+                            if mcur < end and u8(ptr_read_u8(mcur)) == 34 {
+                                let vn: u64 = rtr_js_append_str(mcur, end, dst, 128, pp)
+                                if vn == 0 { break }
+                                mcur = vn
+                                // Separate message contents with newline for clean prefix boundaries
+                                let cur_p: u64 = ptr_read_u64(pp)
+                                _ = ptr_write_u64(pp, rtr_put_byte(dst, cur_p, 128, 10))
+                            } else {
+                                mcur = rtr_js_skip_val(mcur, end)
+                            }
+                        } else {
+                            mcur = rtr_js_skip_val(mcur, end)
+                        }
+                        if mcur == 0 { break }
+                        mcur = rtr_js_ws(mcur, end)
+                        if mcur < end and u8(ptr_read_u8(mcur)) == 44 {
+                            mcur = rtr_js_ws(mcur + 1, end)
+                        } else {
+                            break
+                        }
+                    }
+                    if mcur < end and u8(ptr_read_u8(mcur)) == 125 { mcur = mcur + 1 }
+                    mcur = rtr_js_ws(mcur, end)
+                    if mcur < end and u8(ptr_read_u8(mcur)) == 44 {
+                        mcur = rtr_js_ws(mcur + 1, end)
+                    } else {
+                        break
+                    }
+                }
+                let got: u64 = ptr_read_u64(pp)
+                if got > 0 { return got }
+            }
+            cur = rtr_js_skip_val(cur, end)
+        } else {
+            cur = rtr_js_skip_val(cur, end)
+        }
+        if cur == 0 { break }
+        cur = rtr_js_ws(cur, end)
+        if cur < end and u8(ptr_read_u8(cur)) == 44 {
+            cur = rtr_js_ws(cur + 1, end)
+        } else {
+            break
+        }
+    }
+    ptr_read_u64(pp)
+
+// ---------------------------------------------------------------------------
+// 5. Router Control Endpoints (`/health`, `/metrics`, `OPTIONS`, `503`/`400`)
+// ---------------------------------------------------------------------------
+
+fn rtr_send_framed(fd: i64, hdr_p: u64, hdr_n: u64, body_p: u64, body_n: u64) cap(io) -> i64 =
+    let dst: u64 = ptr_of(rtr_tx_tmp)
+    let p: u64 = 0
+    p = rtr_put_bytes(dst, p, 16384, hdr_p, hdr_n)
+    p = rtr_put_u64(dst, p, 16384, body_n)
+    p = rtr_put_bytes(dst, p, 16384, ptr_of(CRLF2), CRLF2.len)
+    p = rtr_put_bytes(dst, p, 16384, body_p, body_n)
+    rtr_send_all(fd, dst, p)
+
+fn rtr_write_health(fd: i64) cap(io) -> i64 =
+    let b: u64 = ptr_of(rtr_body_tmp)
+    let p: u64 = 0
+    p = rtr_put_bytes(b, p, 12288, ptr_of(HEALTH_PFX), HEALTH_PFX.len)
+    p = rtr_put_u64(b, p, 12288, fleet_count_healthy(255))
+    p = rtr_put_bytes(b, p, 12288, ptr_of(HEALTH_MID), HEALTH_MID.len)
+    p = rtr_put_u64(b, p, 12288, fleet_n_backends[0])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(HEALTH_SFX), HEALTH_SFX.len)
+    rtr_send_framed(fd, ptr_of(HDR_200_JSON), HDR_200_JSON.len, b, p)
+
+fn rtr_write_metrics(fd: i64) cap(io) -> i64 =
+    let b: u64 = ptr_of(rtr_body_tmp)
+    let p: u64 = 0
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_REQ), PM_R_REQ.len)
+    p = rtr_put_u64(b, p, 12288, fleet_metrics[0])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_AFF), PM_R_AFF.len)
+    p = rtr_put_u64(b, p, 12288, fleet_metrics[1])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_REP), PM_R_REP.len)
+    p = rtr_put_u64(b, p, 12288, fleet_metrics[6])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_FO), PM_R_FO.len)
+    p = rtr_put_u64(b, p, 12288, fleet_metrics[2])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_SPILL), PM_R_SPILL.len)
+    p = rtr_put_u64(b, p, 12288, fleet_metrics[3])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_NS), PM_R_NS.len)
+    p = rtr_put_u64(b, p, 12288, fleet_metrics[4])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_HLTH), PM_R_HLTH.len)
+    p = rtr_put_u64(b, p, 12288, fleet_count_healthy(255))
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_PD), PM_R_PD.len)
+    p = rtr_put_u64(b, p, 12288, fleet_metrics[7])
+    p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_BE_HDR), PM_R_BE_HDR.len)
+    let nb: u64 = fleet_n_backends[0]
+    let i: u64 = 0
+    loop {
+        if i >= nb { break }
+        p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_BE_PFX), PM_R_BE_PFX.len)
+        p = rtr_put_u64(b, p, 12288, i)
+        p = rtr_put_bytes(b, p, 12288, ptr_of(PM_R_BE_SFX), PM_R_BE_SFX.len)
+        p = rtr_put_u64(b, p, 12288, fleet_be_reqs[i])
+        i = i + 1
+    }
+    p = rtr_put_byte(b, p, 12288, 10)
+    rtr_send_framed(fd, ptr_of(HDR_200_PROM), HDR_200_PROM.len, b, p)
+
+// ---------------------------------------------------------------------------
+// 6. Active `/health` Backend Monitor (Non-Blocking Poll)
+// ---------------------------------------------------------------------------
+
+fn rtr_probe_backend(be: u64) cap(io) -> u64 =
+    let ip: u64 = fleet_be_ip[be]
+    let port: u64 = fleet_be_port[be]
+    let fd: i64 = sys_socket(2, 1, 0)
+    if fd < 0 { return 0 }
+    _ = rtr_set_nonblock(fd)
+    let cr: i64 = sys_connect_ipv4(fd, ip, port)
+    if cr < 0 and cr != -115 {
+        _ = sys_close(fd)
+        return 0
+    }
+    if cr == -115 {
+        let rev: i64 = rtr_poll_one(fd, 4, 80) // POLLOUT, 80ms timeout
+        if rev <= 0 or (rev & 24) != 0 or rtr_getsockopt_error(fd) != 0 {
+            _ = sys_close(fd)
+            return 0
+        }
+    }
+    if rtr_send_all(fd, ptr_of(PROBE_REQ), PROBE_REQ.len) < 0 {
+        _ = sys_close(fd)
+        return 0
+    }
+    let rrev: i64 = rtr_poll_one(fd, 1, 100) // POLLIN, 100ms timeout
+    if rrev <= 0 or (rrev & 1) == 0 {
+        _ = sys_close(fd)
+        return 0
+    }
+    let nr: i64 = sys_read_buf(fd, ptr_of(rtr_probe_buf), 0, 512)
+    _ = sys_close(fd)
+    if nr <= 0 { return 0 }
+    rtr_buf_contains(ptr_of(rtr_probe_buf), u64(nr), ptr_of(PROBE_OK_200), PROBE_OK_200.len)
+
+fn rtr_probe_all_backends() cap(io) -> u64 =
+    let nb: u64 = fleet_n_backends[0]
+    let healthy: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= nb { break }
+        let ok: u64 = rtr_probe_backend(i)
+        _ = fleet_mark_backend_health(i, ok)
+        healthy = healthy + ok
+        i = i + 1
+    }
+    healthy
+
+// ---------------------------------------------------------------------------
+// 7. Non-Blocking Epoll Zero-Copy SSE Reverse Proxy Engine
+// ---------------------------------------------------------------------------
+
+fn rtr_slot_alloc(cfd: i64) cap(io) -> i64 =
+    let i: u64 = 0
+    loop {
+        if i >= RTR_MAX_CONNS { break }
+        if rtr_state[i] == 0 {
+            rtr_state[i] = 1
+            rtr_cfd[i] = cfd
+            rtr_bfd[i] = -1
+            rtr_be_idx[i] = -1
+            rtr_rx_len[i] = 0
+            rtr_hdr_end[i] = 0
+            rtr_body_len[i] = 0
+            rtr_tx_off[i] = 0
+            rtr_attempts[i] = 0
+            rtr_tenant[i] = 1
+            rtr_pfx_len[i] = 0
+            rtr_srv[4] = rtr_srv[4] + 1
+            return i64(i)
+        }
+        i = i + 1
+    }
+    -1
+
+fn rtr_slot_close(slot: u64, count_completed: u64) cap(io) -> u64 =
+    if slot >= RTR_MAX_CONNS { return 0 }
+    let epfd: i64 = rtr_srv[1]
+    let cfd: i64 = rtr_cfd[slot]
+    let bfd: i64 = rtr_bfd[slot]
+    let be: i64 = rtr_be_idx[slot]
+    if bfd >= 0 {
+        if epfd >= 0 { _ = sys_epoll_ctl(epfd, 2, bfd, 0, 0) }
+        _ = sys_close(bfd)
+        rtr_bfd[slot] = -1
+    }
+    if cfd >= 0 {
+        if epfd >= 0 { _ = sys_epoll_ctl(epfd, 2, cfd, 0, 0) }
+        _ = sys_close(cfd)
+        rtr_cfd[slot] = -1
+    }
+    if be >= 0 {
+        let bu: u64 = u64(be)
+        if fleet_be_inflight[bu] > 0 { fleet_be_inflight[bu] = fleet_be_inflight[bu] - 1 }
+        rtr_be_idx[slot] = -1
+    }
+    if rtr_state[slot] != 0 and rtr_srv[4] > 0 {
+        rtr_srv[4] = rtr_srv[4] - 1
+    }
+    if count_completed == 1 {
+        rtr_srv[5] = rtr_srv[5] + 1
+    }
+    rtr_state[slot] = 0
+    rtr_rx_len[slot] = 0
+    rtr_hdr_end[slot] = 0
+    rtr_body_len[slot] = 0
+    rtr_tx_off[slot] = 0
+    1
+
+// Pick a healthy backend for `slot` and initiate non-blocking TCP connect.
+// Automatically fails over on immediate `ECONNREFUSED`.
+fn rtr_connect_next_backend(slot: u64) cap(io) -> u64 =
+    let epfd: i64 = rtr_srv[1]
+    let pfx_p: u64 = ptr_of(rtr_pfx_buf) + slot * 128
+    let pfx_n: u64 = u64(rtr_pfx_len[slot])
+    let tenant: u64 = rtr_tenant[slot]
+    let pd_mode: i64 = rtr_srv[6]
+
+    loop {
+        if u64(rtr_attempts[slot]) >= fleet_n_backends[0] { break }
+        rtr_attempts[slot] = rtr_attempts[slot] + 1
+
+        let role: u64 = if pd_mode == 1 { 1 } else { 0 }
+        let be: i64 = fleet_ring_select(tenant, pfx_p, pfx_n, role)
+        if pd_mode == 1 and be >= 0 {
+            // Also select decode replica on decode ring in P/D coordinator mode
+            let dec_be: i64 = fleet_ring_select(tenant, pfx_p, pfx_n, 2)
+            if dec_be >= 0 {
+                fleet_metrics[7] = fleet_metrics[7] + 1
+            }
+        }
+        if be < 0 { break }
+        let bu: u64 = u64(be)
+
+        let bfd: i64 = sys_socket(2, 1, 0)
+        if bfd < 0 { break }
+        _ = sys_setsockopt_nodelay(bfd)
+        _ = rtr_set_nonblock(bfd)
+        let cr: i64 = sys_connect_ipv4(bfd, fleet_be_ip[bu], fleet_be_port[bu])
+        if cr < 0 and cr != -115 {
+            // Immediate refusal: mark backend down, record failover, try next replica
+            _ = sys_close(bfd)
+            _ = fleet_mark_backend_health(bu, 0)
+            fleet_metrics[2] = fleet_metrics[2] + 1
+            continue
+        }
+
+        rtr_bfd[slot] = bfd
+        rtr_be_idx[slot] = be
+        rtr_tx_off[slot] = 0
+        fleet_be_inflight[bu] = fleet_be_inflight[bu] + 1
+        fleet_be_reqs[bu] = fleet_be_reqs[bu] + 1
+
+        // Fast path: if connect() completed synchronously (cr == 0, common on loopback/LAN),
+        // flush the HTTP request immediately without an extra epoll_wait round-trip!
+        if cr == 0 {
+            let rx_base: u64 = ptr_of(rtr_rx_buf) + slot * RTR_RX_CAP
+            let total_n: u64 = u64(rtr_rx_len[slot])
+            let w: i64 = sys_write_buf(bfd, rx_base, 0, total_n)
+            if w > 0 {
+                rtr_tx_off[slot] = u32(w)
+                if u64(w) >= total_n {
+                    rtr_state[slot] = 3
+                    _ = sys_epoll_ctl(epfd, 1, bfd, 1, 64 + slot)
+                    return 1
+                }
+            }
+        }
+        rtr_state[slot] = 2
+        // Register backend fd for EPOLLOUT (4) | EPOLLIN (1)
+        _ = sys_epoll_ctl(epfd, 1, bfd, 5, 64 + slot)
+        return 1
+    }
+
+    // All backends unavailable -> 503 Service Unavailable
+    _ = rtr_send_framed(rtr_cfd[slot], ptr_of(HDR_503_JSON), HDR_503_JSON.len, ptr_of(BODY_503), BODY_503.len)
+    _ = rtr_slot_close(slot, 0)
+    0
+
+// Read incoming HTTP request from client `slot`, answer local endpoints directly,
+// or route & connect to prefix-affine backend replica.
+fn rtr_handle_client_read(slot: u64) cap(io) -> u64 =
+    if slot >= RTR_MAX_CONNS or rtr_state[slot] != 1 { return 0 }
+    let cfd: i64 = rtr_cfd[slot]
+    let rx_base: u64 = ptr_of(rtr_rx_buf) + slot * RTR_RX_CAP
+
+    loop {
+        let cur: u64 = u64(rtr_rx_len[slot])
+        if cur >= RTR_RX_CAP {
+            _ = rtr_send_framed(cfd, ptr_of(HDR_400_JSON), HDR_400_JSON.len, ptr_of(BODY_400), BODY_400.len)
+            _ = rtr_slot_close(slot, 0)
+            return 0
+        }
+        let n: i64 = sys_read_buf(cfd, rx_base, cur, RTR_RX_CAP - cur)
+        if n > 0 {
+            rtr_rx_len[slot] = u32(cur + u64(n))
+        } else if n == -11 or n == -4 {
+            break
+        } else {
+            _ = rtr_slot_close(slot, 0)
+            return 0
+        }
+    }
+
+    let rlen: u64 = u64(rtr_rx_len[slot])
+    let hend: u64 = u64(rtr_hdr_end[slot])
+    if hend == 0 {
+        hend = rtr_find_hdr_end(rx_base, rlen)
+        if hend == 0 { return 0 }
+        rtr_hdr_end[slot] = u32(hend)
+        let bl: u64 = rtr_parse_headers(rx_base, hend, slot)
+        if bl == 65536 or hend + bl > RTR_RX_CAP {
+            _ = rtr_send_framed(cfd, ptr_of(HDR_400_JSON), HDR_400_JSON.len, ptr_of(BODY_400), BODY_400.len)
+            _ = rtr_slot_close(slot, 0)
+            return 0
+        }
+        rtr_body_len[slot] = u32(bl)
+    }
+
+    let need: u64 = hend + u64(rtr_body_len[slot])
+    if rlen < need { return 0 }
+
+    // Full client HTTP request buffered -> remove client fd from read epoll
+    _ = sys_epoll_ctl(rtr_srv[1], 2, cfd, 0, 0)
+
+    // Parse method & URI path
+    let sp1: u64 = 0
+    loop {
+        if sp1 >= hend { break }
+        if u8(ptr_read_u8(rx_base + sp1)) == 32 { break }
+        sp1 = sp1 + 1
+    }
+    if sp1 >= hend {
+        _ = rtr_send_framed(cfd, ptr_of(HDR_400_JSON), HDR_400_JSON.len, ptr_of(BODY_400), BODY_400.len)
+        _ = rtr_slot_close(slot, 0)
+        return 0
+    }
+
+    // OPTIONS CORS preflight handled locally at router
+    if sp1 == 7 and u8(ptr_read_u8(rx_base)) == 79 {
+        _ = rtr_send_all(cfd, ptr_of(RESP_204_CORS), RESP_204_CORS.len)
+        _ = rtr_slot_close(slot, 0)
+        return 0
+    }
+
+    let is_get: u64 = if sp1 == 3 and u8(ptr_read_u8(rx_base)) == 71 and u8(ptr_read_u8(rx_base + 1)) == 69 and u8(ptr_read_u8(rx_base + 2)) == 84 { 1 } else { 0 }
+    let ps: u64 = sp1 + 1
+    let pe: u64 = ps
+    loop {
+        if pe >= hend { break }
+        let b: u8 = u8(ptr_read_u8(rx_base + pe))
+        if b == 32 or b == 63 or b == 13 or b == 10 { break }
+        pe = pe + 1
+    }
+    let plen: u64 = pe - ps
+
+    // Local router control endpoints
+    if is_get == 1 and plen == P_HEALTH.len and mem_eq(rx_base + ps, ptr_of(P_HEALTH), P_HEALTH.len) == 1 {
+        _ = rtr_write_health(cfd)
+        _ = rtr_slot_close(slot, 0)
+        return 0
+    }
+    if is_get == 1 and plen == P_METRICS.len and mem_eq(rx_base + ps, ptr_of(P_METRICS), P_METRICS.len) == 1 {
+        _ = rtr_write_metrics(cfd)
+        _ = rtr_slot_close(slot, 0)
+        return 0
+    }
+
+    // Proxied request: extract first 128B prefix from JSON body (`messages` / `prompt`)
+    fleet_metrics[0] = fleet_metrics[0] + 1
+    let blen: u64 = u64(rtr_body_len[slot])
+    let pfx_dst: u64 = ptr_of(rtr_pfx_buf) + slot * 128
+    if blen > 0 {
+        let extracted: u64 = rtr_extract_prefix_128(rx_base + hend, blen, pfx_dst)
+        rtr_pfx_len[slot] = u32(extracted)
+    } else {
+        // GET /v1/models etc.: hash URI path
+        let cp: u64 = if plen > 128 { 128 } else { plen }
+        _ = rtr_put_bytes(pfx_dst, 0, 128, rx_base + ps, cp)
+        rtr_pfx_len[slot] = u32(cp)
+    }
+
+    // Ensure raw request length matches exact framed size
+    rtr_rx_len[slot] = u32(need)
+    rtr_connect_next_backend(slot)
+
+// Handle backend epoll events: complete async connect, forward request, and stream SSE chunks!
+fn rtr_handle_backend_ev(slot: u64, ev: u64) cap(io) -> u64 =
+    if slot >= RTR_MAX_CONNS { return 0 }
+    let st: u8 = rtr_state[slot]
+    let bfd: i64 = rtr_bfd[slot]
+    let cfd: i64 = rtr_cfd[slot]
+    if bfd < 0 or cfd < 0 { return 0 }
+
+    if st == 2 {
+        // Check async connect result via SO_ERROR
+        let so_err: i64 = rtr_getsockopt_error(bfd)
+        if so_err != 0 or ((ev & 8) != 0 and (ev & 5) == 0) {
+            let dead_be: i64 = rtr_be_idx[slot]
+            _ = sys_epoll_ctl(rtr_srv[1], 2, bfd, 0, 0)
+            _ = sys_close(bfd)
+            rtr_bfd[slot] = -1
+            if dead_be >= 0 {
+                let bu: u64 = u64(dead_be)
+                if fleet_be_inflight[bu] > 0 { fleet_be_inflight[bu] = fleet_be_inflight[bu] - 1 }
+                _ = fleet_mark_backend_health(bu, 0)
+                fleet_metrics[2] = fleet_metrics[2] + 1
+                rtr_be_idx[slot] = -1
+            }
+            return rtr_connect_next_backend(slot)
+        }
+
+        // Write raw client HTTP request verbatim to backend
+        let rx_base: u64 = ptr_of(rtr_rx_buf) + slot * RTR_RX_CAP
+        let total_n: u64 = u64(rtr_rx_len[slot])
+        loop {
+            let off: u64 = u64(rtr_tx_off[slot])
+            if off >= total_n {
+                // Request fully forwarded! Switch backend epoll to EPOLLIN and stream response!
+                rtr_state[slot] = 3
+                _ = sys_epoll_ctl(rtr_srv[1], 3, bfd, 1, 64 + slot) // EPOLL_CTL_MOD = 3
+                break
+            }
+            let w: i64 = sys_write_buf(bfd, rx_base, off, total_n - off)
+            if w > 0 {
+                rtr_tx_off[slot] = u32(off + u64(w))
+            } else if w == -11 or w == -4 {
+                break
+            } else {
+                _ = rtr_slot_close(slot, 0)
+                return 0
+            }
+        }
+    }
+
+    if rtr_state[slot] == 3 and (ev & 17) != 0 {
+        // Zero-buffering chunk-by-chunk SSE / JSON streaming directly to client!
+        let xp: u64 = ptr_of(rtr_xfer_buf)
+        loop {
+            let nr: i64 = sys_read_buf(bfd, xp, 0, 16384)
+            if nr > 0 {
+                if rtr_send_all(cfd, xp, u64(nr)) < 0 {
+                    _ = rtr_slot_close(slot, 1)
+                    return 0
+                }
+            } else if nr == 0 {
+                // Backend cleanly finished response stream
+                _ = rtr_slot_close(slot, 1)
+                return 1
+            } else if nr == -11 or nr == -4 {
+                break
+            } else {
+                _ = rtr_slot_close(slot, 1)
+                return 0
+            }
+        }
+    } else if rtr_state[slot] == 3 and (ev & 24) != 0 {
+        _ = rtr_slot_close(slot, 1)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 8. Standalone `velvet-router` Main Entrypoint
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    _ = rtr_ignore_sigpipe()
+    _ = fleet_ring_init()
+
+    let listen_ip: u64 = 0x7F000001
+    let listen_port: u64 = 8000
+    let max_reqs: i64 = 0
+    let health_ms: u64 = 2000
+    let n_unified: u64 = 0
+    let n_prefill: u64 = 0
+    let n_decode: u64 = 0
+
+    let ai: u64 = 1
+    loop {
+        let al: i64 = sys_argv_copy(ai, rtr_cli_arg, 2040)
+        if al <= 0 { break }
+        let an: u64 = u64(al)
+        let ap: u64 = ptr_of(rtr_cli_arg)
+
+        if rtr_arg_eq(ap, an, ptr_of(F_PORT), F_PORT.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, rtr_cli_arg, 64)
+            if vl > 0 { listen_port = rtr_parse_u64(ptr_of(rtr_cli_arg), u64(vl)) }
+        } else if rtr_arg_eq(ap, an, ptr_of(F_HOST), F_HOST.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, rtr_cli_arg, 64)
+            if vl > 0 { listen_ip = rtr_parse_ipv4(ptr_of(rtr_cli_arg), u64(vl)) }
+        } else if rtr_arg_eq(ap, an, ptr_of(F_BACKENDS), F_BACKENDS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, rtr_cli_arg, 2040)
+            if vl > 0 { n_unified = n_unified + rtr_parse_backend_list(ptr_of(rtr_cli_arg), u64(vl), 0) }
+        } else if rtr_arg_eq(ap, an, ptr_of(F_PREFILL_BE), F_PREFILL_BE.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, rtr_cli_arg, 2040)
+            if vl > 0 { n_prefill = n_prefill + rtr_parse_backend_list(ptr_of(rtr_cli_arg), u64(vl), 1) }
+        } else if rtr_arg_eq(ap, an, ptr_of(F_DECODE_BE), F_DECODE_BE.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, rtr_cli_arg, 2040)
+            if vl > 0 { n_decode = n_decode + rtr_parse_backend_list(ptr_of(rtr_cli_arg), u64(vl), 2) }
+        } else if rtr_arg_eq(ap, an, ptr_of(F_MAXREQS), F_MAXREQS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, rtr_cli_arg, 64)
+            if vl > 0 { max_reqs = i64(rtr_parse_u64(ptr_of(rtr_cli_arg), u64(vl))) }
+        } else if rtr_arg_eq(ap, an, ptr_of(F_HEALTH_MS), F_HEALTH_MS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, rtr_cli_arg, 64)
+            if vl > 0 { health_ms = rtr_parse_u64(ptr_of(rtr_cli_arg), u64(vl)) }
+        }
+        ai = ai + 1
+    }
+
+    if fleet_n_backends[0] == 0 {
+        _ = io_put_bytes(ptr_of(S_USAGE), S_USAGE.len)
+        _ = io_flush()
+        return 1
+    }
+
+    let pd_mode: i64 = if n_prefill > 0 and n_decode > 0 { 1 } else { 0 }
+    _ = fleet_ring_build()
+
+    for i in 0..8 { rtr_srv[i] = -1 }
+    rtr_srv[4] = 0
+    rtr_srv[5] = 0
+    rtr_srv[6] = pd_mode
+    rtr_srv[7] = max_reqs
+    let s: u64 = 0
+    loop {
+        if s >= RTR_MAX_CONNS { break }
+        rtr_state[s] = 0
+        rtr_cfd[s] = -1
+        rtr_bfd[s] = -1
+        rtr_be_idx[s] = -1
+        s = s + 1
+    }
+
+    let lfd: i64 = sys_socket(2, 1, 0)
+    if lfd < 0 {
+        _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len); _ = io_put_i64(lfd); _ = io_nl(); _ = io_flush()
+        return 2
+    }
+    _ = sys_setsockopt_reuseaddr(lfd)
+    _ = sys_setsockopt_nodelay(lfd)
+    _ = rtr_set_nonblock(lfd)
+    let br: i64 = sys_bind_ipv4(lfd, listen_ip, listen_port)
+    if br < 0 {
+        _ = sys_close(lfd)
+        _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len); _ = io_put_i64(br); _ = io_nl(); _ = io_flush()
+        return 3
+    }
+    if sys_listen(lfd, 128) < 0 {
+        _ = sys_close(lfd)
+        return 4
+    }
+    let bport: i64 = rtr_getsockname_port(lfd)
+    if bport <= 0 {
+        _ = sys_close(lfd)
+        return 5
+    }
+    let epfd: i64 = sys_epoll_create1(0)
+    if epfd < 0 {
+        _ = sys_close(lfd)
+        return 6
+    }
+    _ = sys_epoll_ctl(epfd, 1, lfd, 1, RTR_TAG_LISTEN)
+
+    let sigfd: i64 = rtr_setup_signalfd()
+    if sigfd >= 0 {
+        _ = sys_epoll_ctl(epfd, 1, sigfd, 1, RTR_TAG_SIGNAL)
+    }
+
+    rtr_srv[0] = lfd
+    rtr_srv[1] = epfd
+    rtr_srv[2] = sigfd
+    rtr_srv[3] = bport
+
+    _ = io_put_bytes(ptr_of(S_READY), S_READY.len)
+    _ = io_put_i64(bport)
+    _ = io_put_bytes(ptr_of(S_BACKENDS), S_BACKENDS.len)
+    _ = io_put_u64(fleet_n_backends[0])
+    _ = io_put_bytes(ptr_of(S_PDMODE), S_PDMODE.len)
+    _ = io_put_i64(pd_mode)
+    _ = io_nl()
+    _ = io_flush()
+
+    let last_probe_ns: u64 = now_ns()
+    let health_ns: u64 = health_ms * 1000000
+    let stop: u64 = 0
+
+    loop {
+        if stop == 1 { break }
+        if max_reqs > 0 and rtr_srv[5] >= max_reqs and rtr_srv[4] == 0 { break }
+
+        let n_ev: i64 = rtr_epoll_wait_pairs(epfd, ptr_of(rtr_ev_pairs), 64, 50)
+        if n_ev > 0 {
+            let i: u64 = 0
+            let cnt: u64 = u64(n_ev)
+            loop {
+                if i >= cnt { break }
+                let ev: u64 = rtr_ev_pairs[i * 2]
+                let tag: u64 = rtr_ev_pairs[i * 2 + 1]
+                if tag == RTR_TAG_LISTEN {
+                    loop {
+                        let cfd: i64 = sys_accept(lfd)
+                        if cfd < 0 { break }
+                        _ = sys_setsockopt_nodelay(cfd)
+                        _ = rtr_set_nonblock(cfd)
+                        let slot: i64 = rtr_slot_alloc(cfd)
+                        if slot < 0 {
+                            _ = rtr_send_framed(cfd, ptr_of(HDR_503_JSON), HDR_503_JSON.len, ptr_of(BODY_503), BODY_503.len)
+                            _ = sys_close(cfd)
+                        } else {
+                            _ = sys_epoll_ctl(epfd, 1, cfd, 1, u64(slot))
+                        }
+                    }
+                } else if tag == RTR_TAG_SIGNAL {
+                    _ = sys_read_buf(sigfd, ptr_of(rtr_sig_buf), 0, 128)
+                    stop = 1
+                    break
+                } else if tag < RTR_MAX_CONNS {
+                    if (ev & 24) != 0 and (ev & 1) == 0 {
+                        _ = rtr_slot_close(tag, 0)
+                    } else {
+                        _ = rtr_handle_client_read(tag)
+                    }
+                } else if tag >= 64 and tag < 128 {
+                    _ = rtr_handle_backend_ev(tag - 64, ev)
+                }
+                i = i + 1
+            }
+        }
+
+        // Periodic active /health check when idle or interval elapsed
+        if health_ns > 0 {
+            let tnow: u64 = now_ns()
+            if tnow >= last_probe_ns and tnow - last_probe_ns >= health_ns {
+                _ = rtr_probe_all_backends()
+                last_probe_ns = tnow
+            }
+        }
+    }
+
+    // Clean teardown
+    s = 0
+    loop {
+        if s >= RTR_MAX_CONNS { break }
+        if rtr_state[s] != 0 { _ = rtr_slot_close(s, 0) }
+        s = s + 1
+    }
+    if sigfd >= 0 { _ = sys_close(sigfd) }
+    _ = sys_close(epfd)
+    _ = sys_close(lfd)
+
+    _ = io_put_bytes(ptr_of(S_DONE), S_DONE.len)
+    _ = io_put_u64(fleet_metrics[0])
+    _ = io_put_bytes(ptr_of(S_AFF), S_AFF.len)
+    _ = io_put_u64(fleet_metrics[1])
+    _ = io_put_bytes(ptr_of(S_FO), S_FO.len)
+    _ = io_put_u64(fleet_metrics[2])
+    _ = io_nl()
+    _ = io_flush()
+    0

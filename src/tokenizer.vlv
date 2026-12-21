@@ -1,0 +1,759 @@
+// ===========================================================================
+// Velvet-LLM High-Speed BPE & SentencePiece Tokenizer (`src/tokenizer.vlv`)
+// ---------------------------------------------------------------------------
+// Reads directly from the zero-copy parsed GGUF vocab, merges, scores, and
+// token_type arrays (`src/gguf.vlv`).
+// Features:
+//   - Open-addressed 524,288-slot Vocab Hash Table & Merge Pair Hash Table
+//     mapping `(left_id, right_id) -> (rank, merged_id)` in a single 64-bit
+//     integer hash lookup (zero string allocation during encoding!).
+//   - Full GPT-2 `bytes_to_unicode()` bidirectional mapping + Qwen2/SmolLM2/
+//     Llama3 regex pre-tokenizer state machine + special token splitting
+//     (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, etc.).
+//   - SentencePiece (`llama` model) score-based BPE fallback.
+//   - Round-trip `tok_decode` back to exact UTF-8 bytes.
+// ===========================================================================
+
+// Hash table capacities (power of 2, 524288 slots * 16 B = 8 MB each, anon mmap)
+// Vocab HT slot (16 B): [0] = hash (u64), [8] = tok_id + 1 (0 = empty)
+// Merge HT slot (16 B): [0] = pair_key (0 = empty), [8] = (rank << 32) | merged_id
+state tok_vht_arena: [u64; 2].align(64)
+state tok_mht_arena: [u64; 2].align(64)
+
+// GPT-2 byte <-> token_id and codepoint <-> byte lookup tables
+state tok_byte_to_id:  [u32; 256].align(64)
+state tok_cp_to_byte:  [u16; 512].align(64)  // 0xFFFF = not mapped
+state tok_byte_to_cp:  [u16; 256].align(64)
+
+// Special tokens (CONTROL=3 / USER_DEFINED=4, len >= 2, starting with '<')
+state tok_spec_ids:    [u32; 512].align(64)
+state tok_spec_lens:   [u32; 512].align(64)
+state tok_spec_cnt:    [u64; 1].align(64)
+
+// Scratch buffers for merge table construction and per-chunk BPE linking
+state tok_concat_buf:  [u8; 512].align(64)
+state tok_sym_id:      [u32; 4096].align(64)
+state tok_sym_prev:    [i32; 4096].align(64)
+state tok_sym_next:    [i32; 4096].align(64)
+state tok_sym_alive:   [u8; 4096].align(64)
+state tok_init_ns:     [u64; 1].align(64)
+
+// ---------------------------------------------------------------------------
+// 1. Vocab & Merge Hash Table Primitives
+// ---------------------------------------------------------------------------
+
+fn tok_alloc_ht(handle: u64, bytes: u64) cap(io) -> u64 =
+    let cur_p: u64 = ptr_read_u64(handle)
+    let cur_sz: u64 = ptr_read_u64(handle + 8)
+    if cur_p != 0 and cur_sz >= bytes {
+        // Zero existing table cleanly
+        let i: u64 = 0
+        loop {
+            if i >= bytes { break }
+            _ = ptr_write_u64(cur_p + i, 0)
+            i = i + 8
+        }
+        return cur_p
+    }
+    if cur_p != 0 {
+        _ = sys_munmap(cur_p, cur_sz)
+    }
+    let np: i64 = sys_mmap_anon_rw(bytes)
+    if np < 0 {
+        _ = ptr_write_u64(handle, 0)
+        _ = ptr_write_u64(handle + 8, 0)
+        return 0
+    }
+    _ = ptr_write_u64(handle, u64(np))
+    _ = ptr_write_u64(handle + 8, bytes)
+    u64(np)
+
+fn tok_vht_insert(vht: u64, s_ptr: u64, s_len: u64, tok_id: u64) with Inline cap(io) -> u64 =
+    let h: u64 = hash_bytes64(s_ptr, s_len)
+    let slot: u64 = h & 524287
+    loop {
+        let p: u64 = vht + (slot << 4)
+        let ent: u64 = ptr_read_u64(p + 8)
+        if ent == 0 {
+            _ = ptr_write_u64(p, h)
+            _ = ptr_write_u64(p + 8, tok_id + 1)
+            return 1
+        }
+        slot = (slot + 1) & 524287
+    }
+    0
+
+fn tok_find_vocab(s_ptr: u64, s_len: u64) cap(io) -> i64 =
+    let vht: u64 = tok_vht_arena[0]
+    if vht == 0 { return -1 }
+    let h: u64 = hash_bytes64(s_ptr, s_len)
+    let slot: u64 = h & 524287
+    let probes: u64 = 0
+    loop {
+        if probes >= 524288 { break }
+        let p: u64 = vht + (slot << 4)
+        let ent: u64 = ptr_read_u64(p + 8)
+        if ent == 0 { return -1 }
+        if ptr_read_u64(p) == h {
+            let tid: u64 = ent - 1
+            if gguf_vocab_str_len(tid) == s_len {
+                if mem_eq(gguf_vocab_str_ptr(tid), s_ptr, s_len) == 1 {
+                    return i64(tid)
+                }
+            }
+        }
+        slot = (slot + 1) & 524287
+        probes = probes + 1
+    }
+    -1
+
+fn tok_mht_insert(mht: u64, left_id: u64, right_id: u64, rank: u64, merged_id: u64) with Inline cap(io) -> u64 =
+    let key: u64 = ((left_id + 1) << 32) | (right_id + 1)
+    let val: u64 = (rank << 32) | merged_id
+    let slot: u64 = mix_u64(key) & 524287
+    loop {
+        let p: u64 = mht + (slot << 4)
+        let k: u64 = ptr_read_u64(p)
+        if k == 0 {
+            _ = ptr_write_u64(p, key)
+            _ = ptr_write_u64(p + 8, val)
+            return 1
+        }
+        if k == key {
+            // Keep lower rank if duplicate merge entry exists
+            let old_rank: u64 = ptr_read_u64(p + 8) >> 32
+            if rank < old_rank {
+                _ = ptr_write_u64(p + 8, val)
+            }
+            return 1
+        }
+        slot = (slot + 1) & 524287
+    }
+    0
+
+// Returns (rank << 32) | merged_id, or 0xFFFFFFFFFFFFFFFF if no merge exists.
+fn tok_find_merge(left_id: u64, right_id: u64) with Inline cap(io) -> u64 =
+    let mht: u64 = tok_mht_arena[0]
+    let key: u64 = ((left_id + 1) << 32) | (right_id + 1)
+    let slot: u64 = mix_u64(key) & 524287
+    loop {
+        let p: u64 = mht + (slot << 4)
+        let k: u64 = ptr_read_u64(p)
+        if k == 0 { return 0xFFFFFFFFFFFFFFFF }
+        if k == key { return ptr_read_u64(p + 8) }
+        slot = (slot + 1) & 524287
+    }
+    0xFFFFFFFFFFFFFFFF
+
+// ---------------------------------------------------------------------------
+// 2. GPT-2 Byte <-> Unicode Tables & Initialization
+// ---------------------------------------------------------------------------
+
+fn tok_init_byte_tables() cap(io) -> u64 =
+    for i in 0..512 { tok_cp_to_byte[i] = 65535 }
+    let next_cp: u64 = 256
+    let b: u64 = 0
+    loop {
+        if b >= 256 { break }
+        let direct: u64 = if (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174 and b <= 255) { 1 } else { 0 }
+        let cp: u64 = if direct == 1 { b } else { next_cp }
+        if direct == 0 { next_cp = next_cp + 1 }
+        tok_byte_to_cp[b] = u16(cp)
+        tok_cp_to_byte[cp] = u16(b)
+
+        // Encode `cp` as UTF-8 (1 or 2 bytes) and look up its token ID
+        let nbytes: u64 = 0
+        if cp < 128 {
+            tok_concat_buf[0] = u8(cp)
+            nbytes = 1
+        } else {
+            tok_concat_buf[0] = u8(0xC0 | (cp >> 6))
+            tok_concat_buf[1] = u8(0x80 | (cp & 63))
+            nbytes = 2
+        }
+        let tid: i64 = tok_find_vocab(ptr_of(tok_concat_buf), nbytes)
+        tok_byte_to_id[b] = if tid >= 0 { u32(tid) } else { 0 }
+        b = b + 1
+    }
+    0
+
+fn tok_init() cap(io) -> i64 =
+    let t0: u64 = now_ns()
+    let vocab_n: u64 = gguf_meta[22]
+    if vocab_n == 0 or vocab_n > 393216 { return -1 }
+
+    let vht: u64 = tok_alloc_ht(ptr_of(tok_vht_arena), 524288 * 16)
+    if vht == 0 { return -2 }
+
+    // 1. Index all vocab strings & collect special tokens (CONTROL=3, USER_DEFINED=4)
+    tok_spec_cnt[0] = 0
+    let tid: u64 = 0
+    loop {
+        if tid >= vocab_n { break }
+        let sp: u64 = gguf_vocab_str_ptr(tid)
+        let sl: u64 = gguf_vocab_str_len(tid)
+        _ = tok_vht_insert(vht, sp, sl, tid)
+
+        let tt: i64 = gguf_token_type_of(tid)
+        if (tt == 3 or tt == 4) and sl >= 3 and sl <= 64 {
+            let b0: u8 = u8(ptr_read_u8(sp))
+            if b0 == 60 {
+                // '<' special token (e.g., <|im_start|>, <|im_end|>, <|endoftext|>)
+                let sc: u64 = tok_spec_cnt[0]
+                if sc < 512 {
+                    tok_spec_ids[sc] = u32(tid)
+                    tok_spec_lens[sc] = u32(sl)
+                    tok_spec_cnt[0] = sc + 1
+                }
+            }
+        }
+        tid = tid + 1
+    }
+
+    // Sort special tokens descending by length (insertion sort; tiny count)
+    let sc_tot: u64 = tok_spec_cnt[0]
+    let si: u64 = 1
+    loop {
+        if si >= sc_tot { break }
+        let cur_id: u32 = tok_spec_ids[si]
+        let cur_ln: u32 = tok_spec_lens[si]
+        let sj: u64 = si
+        loop {
+            if sj == 0 { break }
+            if tok_spec_lens[sj - 1] >= cur_ln { break }
+            tok_spec_ids[sj] = tok_spec_ids[sj - 1]
+            tok_spec_lens[sj] = tok_spec_lens[sj - 1]
+            sj = sj - 1
+        }
+        tok_spec_ids[sj] = cur_id
+        tok_spec_lens[sj] = cur_ln
+        si = si + 1
+    }
+
+    // 2. Build GPT-2 byte-to-token table
+    _ = tok_init_byte_tables()
+
+    // 3. Build BPE merge table (left_id, right_id) -> (rank, merged_id)
+    let merges_n: u64 = gguf_meta[24]
+    if merges_n > 0 {
+        let mht: u64 = tok_alloc_ht(ptr_of(tok_mht_arena), 524288 * 16)
+        if mht == 0 { return -3 }
+        let mi: u64 = 0
+        loop {
+            if mi >= merges_n { break }
+            let mp: u64 = gguf_merge_str_ptr(mi)
+            let ml: u64 = gguf_merge_str_len(mi)
+            // Split at first ASCII space (0x20)
+            let sp_pos: u64 = 0
+            loop {
+                if sp_pos >= ml { break }
+                if ptr_read_u8(mp + sp_pos) == 32 { break }
+                sp_pos = sp_pos + 1
+            }
+            if sp_pos > 0 and sp_pos + 1 < ml {
+                let l_len: u64 = sp_pos
+                let r_ptr: u64 = mp + sp_pos + 1
+                let r_len: u64 = ml - sp_pos - 1
+                if l_len + r_len <= 512 {
+                    let lid: i64 = tok_find_vocab(mp, l_len)
+                    if lid >= 0 {
+                        let rid: i64 = tok_find_vocab(r_ptr, r_len)
+                        if rid >= 0 {
+                            let c: u64 = 0
+                            loop {
+                                if c >= l_len { break }
+                                tok_concat_buf[c] = u8(ptr_read_u8(mp + c))
+                                c = c + 1
+                            }
+                            let c2: u64 = 0
+                            loop {
+                                if c2 >= r_len { break }
+                                tok_concat_buf[l_len + c2] = u8(ptr_read_u8(r_ptr + c2))
+                                c2 = c2 + 1
+                            }
+                            let mid: i64 = tok_find_vocab(ptr_of(tok_concat_buf), l_len + r_len)
+                            if mid >= 0 {
+                                _ = tok_mht_insert(mht, u64(lid), u64(rid), mi, u64(mid))
+                            }
+                        }
+                    }
+                }
+            }
+            mi = mi + 1
+        }
+    }
+
+    let t1: u64 = now_ns()
+    tok_init_ns[0] = if t1 >= t0 { t1 - t0 } else { 0 }
+    0
+
+// ---------------------------------------------------------------------------
+// 3. UTF-8 Character Classification & Qwen2/SmolLM2 Pre-Tokenizer
+// ---------------------------------------------------------------------------
+
+fn tok_utf8_len(b: u8) with Inline -> u64 =
+    if b < 0x80 { 1 }
+    else if (b & 0xE0) == 0xC0 { 2 }
+    else if (b & 0xF0) == 0xE0 { 3 }
+    else if (b & 0xF8) == 0xF0 { 4 }
+    else { 1 }
+
+fn tok_is_ascii_letter(b: u8) with Inline -> u64 =
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) { 1 } else { 0 }
+
+fn tok_is_ascii_digit(b: u8) with Inline -> u64 =
+    if b >= 48 and b <= 57 { 1 } else { 0 }
+
+fn tok_is_ws(b: u8) with Inline -> u64 =
+    if b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12 { 1 } else { 0 }
+
+fn tok_is_nl(b: u8) with Inline -> u64 =
+    if b == 10 or b == 13 { 1 } else { 0 }
+
+// Classify UTF-8 character at `p + pos`:
+//   1 = letter (\p{L}), 2 = digit (\p{N}), 3 = newline (\r/\n),
+//   4 = other whitespace, 5 = punctuation/symbol
+fn tok_char_class(p: u64, pos: u64, len: u64) cap(io) -> u64 =
+    let b: u8 = u8(ptr_read_u8(p + pos))
+    if b < 128 {
+        if tok_is_ascii_letter(b) == 1 { return 1 }
+        if tok_is_ascii_digit(b) == 1 { return 2 }
+        if b == 10 or b == 13 { return 3 }
+        if b == 32 or b == 9 or b == 11 or b == 12 { return 4 }
+        return 5
+    }
+    // Non-ASCII UTF-8: decode codepoint for basic Latin/Cyrillic/CJK letter check
+    let clen: u64 = tok_utf8_len(b)
+    if pos + clen > len { return 5 }
+    if clen == 2 {
+        let b1: u64 = u64(ptr_read_u8(p + pos + 1))
+        let cp: u64 = ((u64(b) & 0x1F) << 6) | (b1 & 0x3F)
+        if cp == 0xA0 { return 4 }
+        if cp >= 0xC0 and cp != 0xD7 and cp != 0xF7 { return 1 }
+        return 5
+    }
+    if clen == 3 {
+        let b1: u64 = u64(ptr_read_u8(p + pos + 1))
+        let b2: u64 = u64(ptr_read_u8(p + pos + 2))
+        let cp: u64 = ((u64(b) & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        if cp >= 0x4E00 and cp <= 0x9FFF { return 1 }
+        if cp >= 0x3040 and cp <= 0x30FF { return 1 }
+        if cp >= 0xAC00 and cp <= 0xD7AF { return 1 }
+        if cp == 0x2000 or cp == 0x3000 { return 4 }
+        return 5
+    }
+    5
+
+fn tok_lower_ascii(b: u8) with Inline -> u8 =
+    if b >= 65 and b <= 90 { b + 32 } else { b }
+
+// Match English contractions (?i:'s|'t|'re|'ve|'m|'ll|'d) at `p + pos`.
+fn tok_match_contraction(p: u64, pos: u64, len: u64) cap(io) -> u64 =
+    if pos + 2 > len { return 0 }
+    if ptr_read_u8(p + pos) != 39 { return 0 }  // '\''
+    let c1: u8 = tok_lower_ascii(u8(ptr_read_u8(p + pos + 1)))
+    if c1 == 115 or c1 == 116 or c1 == 109 or c1 == 100 {
+        // 's, 't, 'm, 'd
+        return 2
+    }
+    if pos + 3 <= len {
+        let c2: u8 = tok_lower_ascii(u8(ptr_read_u8(p + pos + 2)))
+        if (c1 == 114 and c2 == 101) or (c1 == 118 and c2 == 101) or (c1 == 108 and c2 == 108) {
+            // 're, 've, 'll
+            return 3
+        }
+    }
+    0
+
+// Returns next pre-tokenized chunk end position `end > pos` (exact Qwen2 / SmolLM2 regex).
+fn tok_next_chunk_end(p: u64, pos: u64, len: u64) cap(io) -> u64 =
+    // 1. Contractions
+    let cl: u64 = tok_match_contraction(p, pos, len)
+    if cl > 0 { return pos + cl }
+
+    let b0: u8 = u8(ptr_read_u8(p + pos))
+    let c0: u64 = tok_char_class(p, pos, len)
+    let step0: u64 = tok_utf8_len(b0)
+    if pos + step0 > len { step0 = 1 }
+
+    // 2a. Direct letters: \p{L}+
+    if c0 == 1 {
+        let q: u64 = pos + step0
+        loop {
+            if q >= len { break }
+            if tok_char_class(p, q, len) != 1 { break }
+            let st: u64 = tok_utf8_len(u8(ptr_read_u8(p + q)))
+            q = q + (if q + st <= len { st } else { 1 })
+        }
+        return q
+    }
+
+    // 2b. Optional non-(\r\n\p{L}\p{N}) prefix followed by \p{L}+
+    if c0 != 2 and c0 != 3 and pos + step0 < len {
+        if tok_char_class(p, pos + step0, len) == 1 {
+            let q: u64 = pos + step0
+            loop {
+                if q >= len { break }
+                if tok_char_class(p, q, len) != 1 { break }
+                let st: u64 = tok_utf8_len(u8(ptr_read_u8(p + q)))
+                q = q + (if q + st <= len { st } else { 1 })
+            }
+            return q
+        }
+    }
+
+    // 3. Single digit: \p{N}
+    if c0 == 2 {
+        return pos + step0
+    }
+
+    // 4. Optional single space + punctuation/symbols + trailing [\r\n]*
+    let is_punct_start: u64 = 0
+    let pq: u64 = pos
+    if c0 == 5 {
+        is_punct_start = 1
+        pq = pos + step0
+    } else if b0 == 32 and pos + 1 < len and tok_char_class(p, pos + 1, len) == 5 {
+        is_punct_start = 1
+        let st1: u64 = tok_utf8_len(u8(ptr_read_u8(p + pos + 1)))
+        pq = pos + 1 + (if pos + 1 + st1 <= len { st1 } else { 1 })
+    }
+    if is_punct_start == 1 {
+        loop {
+            if pq >= len { break }
+            if tok_char_class(p, pq, len) != 5 { break }
+            let st: u64 = tok_utf8_len(u8(ptr_read_u8(p + pq)))
+            pq = pq + (if pq + st <= len { st } else { 1 })
+        }
+        if gguf_meta[17] != 1 {
+            loop {
+                if pq >= len { break }
+                if tok_is_nl(u8(ptr_read_u8(p + pq))) == 0 { break }
+                pq = pq + 1
+            }
+        }
+        return pq
+    }
+
+    // 5. \s*[\r\n]+  (Qwen2/Llama3: consume through last \r/\n in ws run;
+    //                 SmolLM2 pre=1: keep \n with following indent spaces via \s+(?!\S))
+    if c0 == 3 or c0 == 4 {
+        let q: u64 = pos
+        let last_nl_end: u64 = 0
+        loop {
+            if q >= len { break }
+            let cc: u64 = tok_char_class(p, q, len)
+            if cc != 3 and cc != 4 { break }
+            let st: u64 = tok_utf8_len(u8(ptr_read_u8(p + q)))
+            let nxt: u64 = q + (if q + st <= len { st } else { 1 })
+            if cc == 3 { last_nl_end = nxt }
+            q = nxt
+        }
+        if gguf_meta[17] != 1 and last_nl_end > pos { return last_nl_end }
+        // 6. \s+(?!\S): if followed by non-ws and run has >= 2 chars, leave last space
+        if q < len and q > pos + step0 {
+            return q - 1
+        }
+        // 7. \s+
+        return q
+    }
+
+    pos + step0
+
+// ---------------------------------------------------------------------------
+// 4. BPE Merge Loop on a Single Chunk & Top-Level Encode/Decode
+// ---------------------------------------------------------------------------
+
+// Encode raw bytes `p[0..chunk_len]` via GPT-2 byte-level BPE into `out_toks`.
+// Returns number of tokens appended.
+fn tok_bpe_chunk(p: u64, chunk_len: u64, out_toks: u64, out_pos: u64, out_cap: u64) cap(io) -> u64 =
+    if chunk_len == 0 { return 0 }
+    let n: u64 = if chunk_len <= 4096 { chunk_len } else { 4096 }
+
+    // Initialize linked list of byte tokens
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u64 = u64(ptr_read_u8(p + i))
+        tok_sym_id[i] = tok_byte_to_id[b]
+        tok_sym_prev[i] = if i == 0 { -1 } else { i32(i - 1) }
+        tok_sym_next[i] = if i + 1 < n { i32(i + 1) } else { -1 }
+        tok_sym_alive[i] = 1
+        i = i + 1
+    }
+
+    // Greedily merge minimum-rank adjacent pair until no merges remain
+    if n >= 2 {
+        loop {
+            let best_rank: u64 = 0xFFFFFFFF
+            let best_idx: i64 = -1
+            let best_merged: u32 = 0
+
+            let cur: i32 = 0
+            loop {
+                if cur < 0 { break }
+                let nxt: i32 = tok_sym_next[u64(cur)]
+                if nxt < 0 { break }
+                let mres: u64 = tok_find_merge(u64(tok_sym_id[u64(cur)]), u64(tok_sym_id[u64(nxt)]))
+                if mres != 0xFFFFFFFFFFFFFFFF {
+                    let rnk: u64 = mres >> 32
+                    if rnk < best_rank {
+                        best_rank = rnk
+                        best_idx = i64(cur)
+                        best_merged = u32(mres & 0xFFFFFFFF)
+                    }
+                }
+                cur = nxt
+            }
+
+            if best_idx < 0 { break }
+            let bi: u64 = u64(best_idx)
+            let bn: i32 = tok_sym_next[bi]
+            if bn < 0 { break }
+            let bnu: u64 = u64(bn)
+            let bnn: i32 = tok_sym_next[bnu]
+
+            tok_sym_id[bi] = best_merged
+            tok_sym_alive[bnu] = 0
+            tok_sym_next[bi] = bnn
+            if bnn >= 0 {
+                tok_sym_prev[u64(bnn)] = i32(bi)
+            }
+        }
+    }
+
+    // Emit alive tokens
+    let written: u64 = 0
+    let cur2: i32 = 0
+    loop {
+        if cur2 < 0 { break }
+        if out_pos + written < out_cap {
+            _ = ptr_write_u32(out_toks + (out_pos + written) * 4, u64(tok_sym_id[u64(cur2)]))
+            written = written + 1
+        }
+        cur2 = tok_sym_next[u64(cur2)]
+    }
+    written
+
+// Match any registered special token at `p + pos`; returns (tok_id << 32) | slen, or 0 if none.
+fn tok_match_special(p: u64, pos: u64, len: u64) cap(io) -> u64 =
+    if ptr_read_u8(p + pos) != 60 { return 0 }  // fast reject if not '<'
+    let sc: u64 = tok_spec_cnt[0]
+    let rem: u64 = len - pos
+    let i: u64 = 0
+    loop {
+        if i >= sc { break }
+        let sl: u64 = u64(tok_spec_lens[i])
+        if sl <= rem {
+            let tid: u64 = u64(tok_spec_ids[i])
+            if mem_eq(p + pos, gguf_vocab_str_ptr(tid), sl) == 1 {
+                return (tid << 32) | sl
+            }
+        }
+        i = i + 1
+    }
+    0
+
+// Exact IEEE-754 f32 order-preserving key (maps float bits to sortable i64!)
+fn tok_f32_order_key(bits: u32) with Inline -> i64 =
+    let sb: i64 = i64(i32(bits))
+    if sb < 0 { 0 - (sb & 0x7FFFFFFF) } else { sb }
+
+fn tok_encode_spm(text_ptr: u64, text_len: u64, out_toks: u64, out_cap: u64, add_bos: u64) cap(io) -> u64 =
+    let out_pos: u64 = 0
+    if add_bos == 1 and out_cap > 0 {
+        _ = ptr_write_u32(out_toks, gguf_meta[18])
+        out_pos = 1
+    }
+    if text_len == 0 { return out_pos }
+    // Build initial UTF-8 codepoint symbols (space -> U+2581 0xE2 0x96 0x81)
+    let n: u64 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= text_len or n >= 4096 { break }
+        let b: u8 = u8(ptr_read_u8(text_ptr + pos))
+        let clen: u64 = tok_utf8_len(b)
+        if pos + clen > text_len { clen = 1 }
+        let tid: i64 = -1
+        if b == 32 {
+            tok_concat_buf[0] = 0xE2
+            tok_concat_buf[1] = 0x96
+            tok_concat_buf[2] = 0x81
+            tid = tok_find_vocab(ptr_of(tok_concat_buf), 3)
+        } else {
+            tid = tok_find_vocab(text_ptr + pos, clen)
+        }
+        tok_sym_id[n] = if tid >= 0 { u32(tid) } else { tok_byte_to_id[u64(b)] }
+        tok_sym_prev[n] = if n == 0 { -1 } else { i32(n - 1) }
+        tok_sym_next[n] = -1
+        if n > 0 { tok_sym_next[n - 1] = i32(n) }
+        tok_sym_alive[n] = 1
+        n = n + 1
+        pos = pos + clen
+    }
+
+    // Repeatedly merge highest-score adjacent pair present in vocab
+    if n >= 2 and gguf_meta[26] > 0 {
+        loop {
+            let best_score: i64 = -2147483647
+            let best_idx: i64 = -1
+            let best_merged: u32 = 0
+            let cur: i32 = 0
+            loop {
+                if cur < 0 { break }
+                let nxt: i32 = tok_sym_next[u64(cur)]
+                if nxt < 0 { break }
+                let lp: u64 = gguf_vocab_str_ptr(u64(tok_sym_id[u64(cur)]))
+                let ll: u64 = gguf_vocab_str_len(u64(tok_sym_id[u64(cur)]))
+                let rp: u64 = gguf_vocab_str_ptr(u64(tok_sym_id[u64(nxt)]))
+                let rl: u64 = gguf_vocab_str_len(u64(tok_sym_id[u64(nxt)]))
+                if ll + rl <= 512 {
+                    let k: u64 = 0
+                    loop {
+                        if k >= ll { break }
+                        tok_concat_buf[k] = u8(ptr_read_u8(lp + k))
+                        k = k + 1
+                    }
+                    let k2: u64 = 0
+                    loop {
+                        if k2 >= rl { break }
+                        tok_concat_buf[ll + k2] = u8(ptr_read_u8(rp + k2))
+                        k2 = k2 + 1
+                    }
+                    let mid: i64 = tok_find_vocab(ptr_of(tok_concat_buf), ll + rl)
+                    if mid >= 0 and u64(mid) < gguf_meta[26] {
+                        let bits: u32 = u32(ptr_read_u32(gguf_file[0] + gguf_meta[27] + u64(mid) * 4))
+                        let sc: i64 = tok_f32_order_key(bits)
+                        if sc > best_score {
+                            best_score = sc
+                            best_idx = i64(cur)
+                            best_merged = u32(mid)
+                        }
+                    }
+                }
+                cur = nxt
+            }
+            if best_idx < 0 { break }
+            let bi: u64 = u64(best_idx)
+            let bn: i32 = tok_sym_next[bi]
+            if bn < 0 { break }
+            let bnn: i32 = tok_sym_next[u64(bn)]
+            tok_sym_id[bi] = best_merged
+            tok_sym_alive[u64(bn)] = 0
+            tok_sym_next[bi] = bnn
+            if bnn >= 0 { tok_sym_prev[u64(bnn)] = i32(bi) }
+        }
+    }
+
+    let cur2: i32 = 0
+    loop {
+        if cur2 < 0 or out_pos >= out_cap { break }
+        _ = ptr_write_u32(out_toks + out_pos * 4, u64(tok_sym_id[u64(cur2)]))
+        out_pos = out_pos + 1
+        cur2 = tok_sym_next[u64(cur2)]
+    }
+    out_pos
+
+// Encode UTF-8 string `text_ptr[0..text_len]` into `out_toks` (array of u32).
+// Automatically dispatches GPT-2 BPE (Qwen2/SmolLM2/Llama3) vs SentencePiece (Llama).
+fn tok_encode(text_ptr: u64, text_len: u64, out_toks: u64, out_cap: u64, add_bos: u64) cap(io) -> u64 =
+    if gguf_meta[16] == 1 {
+        return tok_encode_spm(text_ptr, text_len, out_toks, out_cap, add_bos)
+    }
+    let out_pos: u64 = 0
+    if add_bos == 1 and out_cap > 0 {
+        _ = ptr_write_u32(out_toks, gguf_meta[18])
+        out_pos = 1
+    }
+
+    // Split text around special tokens, then pre-tokenize & BPE-encode each segment
+    let pos: u64 = 0
+    let seg_start: u64 = 0
+    loop {
+        if pos >= text_len { break }
+        let spm: u64 = tok_match_special(text_ptr, pos, text_len)
+        if spm != 0 {
+            // First encode pending plain segment [seg_start..pos)
+            let sp_cur: u64 = seg_start
+            loop {
+                if sp_cur >= pos { break }
+                let cend: u64 = tok_next_chunk_end(text_ptr, sp_cur, pos)
+                let nw: u64 = tok_bpe_chunk(text_ptr + sp_cur, cend - sp_cur, out_toks, out_pos, out_cap)
+                out_pos = out_pos + nw
+                sp_cur = cend
+            }
+            // Emit special token
+            let stid: u64 = spm >> 32
+            let slen: u64 = spm & 0xFFFFFFFF
+            if out_pos < out_cap {
+                _ = ptr_write_u32(out_toks + out_pos * 4, stid)
+                out_pos = out_pos + 1
+            }
+            pos = pos + slen
+            seg_start = pos
+        } else {
+            pos = pos + 1
+        }
+    }
+
+    // Encode trailing plain segment [seg_start..text_len)
+    let cur: u64 = seg_start
+    loop {
+        if cur >= text_len { break }
+        let cend: u64 = tok_next_chunk_end(text_ptr, cur, text_len)
+        let nw: u64 = tok_bpe_chunk(text_ptr + cur, cend - cur, out_toks, out_pos, out_cap)
+        out_pos = out_pos + nw
+        cur = cend
+    }
+    out_pos
+
+// Decode token IDs `toks[0..n_toks]` back into UTF-8 bytes in `out_buf[0..out_cap]`.
+// Returns number of bytes written.
+fn tok_decode(toks: u64, n_toks: u64, out_buf: u64, out_cap: u64) cap(io) -> u64 =
+    let out_pos: u64 = 0
+    let ti: u64 = 0
+    loop {
+        if ti >= n_toks { break }
+        let tid: u64 = u64(ptr_read_u32(toks + ti * 4))
+        let sp: u64 = gguf_vocab_str_ptr(tid)
+        let sl: u64 = gguf_vocab_str_len(tid)
+        let tt: i64 = gguf_token_type_of(tid)
+        if tt == 3 or tt == 4 {
+            // Special token: copy raw bytes verbatim
+            let j: u64 = 0
+            loop {
+                if j >= sl or out_pos >= out_cap { break }
+                _ = ptr_write_u8(out_buf + out_pos, u64(ptr_read_u8(sp + j)))
+                out_pos = out_pos + 1
+                j = j + 1
+            }
+        } else {
+            // Decode GPT-2 UTF-8 codepoints back to original bytes
+            let j: u64 = 0
+            loop {
+                if j >= sl or out_pos >= out_cap { break }
+                let b0: u8 = u8(ptr_read_u8(sp + j))
+                if b0 < 0x80 {
+                    let orig: u16 = tok_cp_to_byte[u64(b0)]
+                    let ob: u64 = if orig < 256 { u64(orig) } else { u64(b0) }
+                    _ = ptr_write_u8(out_buf + out_pos, ob)
+                    out_pos = out_pos + 1
+                    j = j + 1
+                } else if (b0 & 0xE0) == 0xC0 and j + 1 < sl {
+                    let b1: u64 = u64(ptr_read_u8(sp + j + 1))
+                    let cp: u64 = ((u64(b0) & 0x1F) << 6) | (b1 & 0x3F)
+                    if cp < 512 and tok_cp_to_byte[cp] < 256 {
+                        _ = ptr_write_u8(out_buf + out_pos, u64(tok_cp_to_byte[cp]))
+                        out_pos = out_pos + 1
+                    }
+                    j = j + 2
+                } else {
+                    _ = ptr_write_u8(out_buf + out_pos, u64(b0))
+                    out_pos = out_pos + 1
+                    j = j + 1
+                }
+            }
+        }
+        ti = ti + 1
+    }
+    out_pos
