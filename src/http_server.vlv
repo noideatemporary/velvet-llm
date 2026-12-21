@@ -32,6 +32,8 @@
 //   - `http_conn_close(slot)`, `http_conn_finish_req(slot)`, `http_server_close()`
 // ===========================================================================
 
+include "http_frame_proof.vlv"
+
 // ---------------------------------------------------------------------------
 // 1. Constants & Route IDs
 // ---------------------------------------------------------------------------
@@ -290,51 +292,64 @@ state http_body_tmp:       [u8; 98304].align(64)
 state http_key_tmp:        [u8; 64].align(64)
 state http_val_tmp:        [u8; 128].align(64)
 state http_role_tmp:       [u8; 64].align(64)
-state http_content_tmp:    [u8; 16384].align(64)
-state http_prompt_scratch: [u8; 16384].align(64)
+state http_content_tmp:    [u8; 131072].align(64)
+state http_prompt_scratch: [u8; 131072].align(64)
 state http_tc_name_tmp:    [u8; 128].align(64)
 state http_tc_args_tmp:    [u8; 4096].align(64)
 state http_digits_tmp:     [u8; 32].align(64)
 state http_ev_pairs:       [u64; 512].align(64)    // up to 256 epoll events per wait
+// Header scan telemetry for certified `http_proof_validate_frame`:
+//   [0]=cl_seen, [1]=has_te, [2]=hdr_syntax_err
+state http_hdr_meta:       [u64; 4].align(64)
 
 // ---------------------------------------------------------------------------
-// 2b. 4,096-Connection `mmap` Arena Lifecycle & Extended Slot Accessors
+// 2b. 4,096-Connection `mmap` Arena Lifecycle & Typed `HttpExtHdr` Accessors
 // ---------------------------------------------------------------------------
-// Extended slot layout (8192 B at `ext_base + slot * 8192`):
-//   +0   seed (u64)
-//   +8   flags (u64): bit0=has_seed, bit1=logprobs, bit2=include_usage, bit3=has_tools
-//   +16  top_logprobs (u32, 0..20)
-//   +20  n_choices (u32, 1..8)
-//   +24  presence_penalty_milli (i32, -2000..2000)
-//   +28  frequency_penalty_milli (i32, -2000..2000)
-//   +32  resp_fmt_type (u32: 0=text, 1=json_object, 2=json_schema)
-//   +36  schema_len (u32, up to 2048)
-//   +40  stop_count (u32, 0..4)
-//   +44  stop_lens[0..3] (4 * u32 = 16 B)
-//   +60  lora_len (u32, up to 128)
-//   +64  tool_choice_mode (u32: 0=auto, 1=none, 2=required, 3=function)
-//   +68  tool_count (u32, 0..16)
-//   +72  tools_prompt_len (u32, up to 4096)
-//   +76  embed_item_count (u32, 0..16; also rerank doc count)
-//   +80  rerank_top_n (u32)
-//   +84  rerank_query_len (u32, stored at +512)
-//   +88  tool_choice_name_len (u32, stored at +448)
-//   +92  consumed_len (u32, exact HTTP frame length for keep-alive pipelining)
-//   +96  embed_item_offs[16] (16 * u16 = 32 B)
-//   +128 embed_item_lens[16] (16 * u16 = 32 B)
-//   +160 stop_seqs[4 * 32] (128 B)
-//   +320 lora_name[128]
-//   +448 tool_choice_name[64]
-//   +512 schema_buf[2048] (also rerank_query on route 10)
-//   +2560 tools_buf[4096] (also packed embed inputs / rerank docs on routes 9 & 10)
+// Stage 23 Typed Struct View matching the exact 96-byte extended-slot header:
+struct HttpExtHdr {
+    seed: u64,                  // +0
+    flags: u64,                 // +8  bit0=has_seed, bit1=logprobs, bit2=include_usage, bit3=has_tools
+    top_logprobs: u32,          // +16 (0..20)
+    n_choices: u32,             // +20 (1..8)
+    pres_pen: i32,              // +24 (-2000..2000)
+    freq_pen: i32,              // +28 (-2000..2000)
+    resp_fmt_type: u32,         // +32 (0=text, 1=json_object, 2=json_schema)
+    schema_len: u32,            // +36 (up to 2048)
+    stop_count: u32,            // +40 (0..4)
+    stop_len0: u32,             // +44 (stop_lens[0..3] = 16 B)
+    stop_len1: u32,             // +48
+    stop_len2: u32,             // +52
+    stop_len3: u32,             // +56
+    lora_len: u32,              // +60 (up to 128)
+    tool_choice_mode: u32,      // +64 (0=auto, 1=none, 2=required, 3=function)
+    tool_count: u32,            // +68 (0..16)
+    tools_prompt_len: u32,      // +72 (up to 4096)
+    embed_item_count: u32,      // +76 (0..16; also rerank doc count)
+    rerank_top_n: u32,          // +80
+    rerank_query_len: u32,      // +84 (stored at +512)
+    tool_choice_name_len: u32,  // +88 (stored at +448)
+    consumed_len: u32           // +92 (exact HTTP frame length for keep-alive pipelining)
+}
+
+const HTTP_EXT_HDR_BYTES:       u64 = @sizeof(HttpExtHdr)
+const HTTP_EXT_OFF_STOP_LENS:   u64 = @offset(HttpExtHdr, stop_len0)
+const HTTP_EXT_OFF_TOOL_CNT:    u64 = @offset(HttpExtHdr, tool_count)
+const HTTP_EXT_OFF_CONSUMED:    u64 = @offset(HttpExtHdr, consumed_len)
+const HTTP_EXT_OFF_EMBED_OFFS:  u64 = @sizeof(HttpExtHdr)
+const HTTP_EXT_OFF_EMBED_LENS:  u64 = 128
+const HTTP_EXT_OFF_STOP_SEQS:   u64 = 160
+const HTTP_EXT_OFF_LORA_NAME:   u64 = 320
+const HTTP_EXT_OFF_TC_NAME:     u64 = 448
+const HTTP_EXT_OFF_SCHEMA_BUF:  u64 = 512
+const HTTP_EXT_OFF_TOOLS_BUF:   u64 = 2560
 
 fn http_arena_init() cap(io) -> i64 =
     if http_arena[0] != 0 { return 0 }
-    let rx_sz: u64 = 4096 * 16384       // 67,108,864 B
-    let pr_sz: u64 = 4096 * 16384       // 67,108,864 B
+    let rx_sz: u64 = 4096 * 131072      // 536,870,912 B (lazy-paged)
+    let pr_sz: u64 = 4096 * 131072      // 536,870,912 B (lazy-paged)
     let md_sz: u64 = 4096 * 128         //    524,288 B
     let ex_sz: u64 = 4096 * 8192        // 33,554,432 B
-    let total: u64 = rx_sz + pr_sz + md_sz + ex_sz // 168,296,448 B
+    let total: u64 = rx_sz + pr_sz + md_sz + ex_sz
     let base_i: i64 = sys_mmap_anon_rw(total)
     if base_i < 0 { return base_i }
     let base: u64 = u64(base_i)
@@ -354,10 +369,10 @@ fn http_arena_free() cap(io) -> u64 =
     1
 
 fn http_conn_rx_ptr(slot: u64) with Inline cap(io) -> u64 =
-    http_arena[2] + slot * 16384
+    http_arena[2] + slot * 131072
 
 fn http_req_prompt_ptr(slot: u64) with Inline cap(io) -> u64 =
-    http_arena[3] + slot * 16384
+    http_arena[3] + slot * 131072
 
 fn http_req_model_ptr(slot: u64) with Inline cap(io) -> u64 =
     http_arena[4] + slot * 128
@@ -370,45 +385,45 @@ fn http_ext_reset(slot: u64) cap(io) -> u64 =
     // Zero the 160-byte header + stop_lens + offsets (160 B = 20 u64s)
     let i: u64 = 0
     loop {
-        if i >= 160 { break }
+        if i >= HTTP_EXT_OFF_STOP_SEQS { break }
         _ = ptr_write_u64(ep + i, 0)
         i = i + 8
     }
-    _ = ptr_write_u32(ep + 20, 1) // default n = 1
+    _ = ptr_set_field(ep, HttpExtHdr, n_choices, 1) // default n = 1
     1
 
-// Public extended-request accessors (valid for all 4,096 slots!)
-fn http_req_seed(slot: u64) with Inline cap(io) -> u64 = ptr_read_u64(http_req_ext_ptr(slot))
-fn http_req_has_seed(slot: u64) with Inline cap(io) -> u64 = ptr_read_u64(http_req_ext_ptr(slot) + 8) & 1
-fn http_req_logprobs(slot: u64) with Inline cap(io) -> u64 = (ptr_read_u64(http_req_ext_ptr(slot) + 8) >> 1) & 1
-fn http_req_include_usage(slot: u64) with Inline cap(io) -> u64 = (ptr_read_u64(http_req_ext_ptr(slot) + 8) >> 2) & 1
-fn http_req_top_logprobs(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 16))
-fn http_req_n(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 20))
-fn http_req_presence_penalty_milli(slot: u64) with Inline cap(io) -> i64 = i64(i32(ptr_read_u32(http_req_ext_ptr(slot) + 24)))
-fn http_req_frequency_penalty_milli(slot: u64) with Inline cap(io) -> i64 = i64(i32(ptr_read_u32(http_req_ext_ptr(slot) + 28)))
-fn http_req_resp_fmt(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 32))
-fn http_req_schema_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + 512
-fn http_req_schema_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 36))
-fn http_req_stop_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 40))
-fn http_req_stop_ptr(slot: u64, idx: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + 160 + (idx & 3) * 32
-fn http_req_stop_len(slot: u64, idx: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 44 + (idx & 3) * 4))
-fn http_req_lora_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + 320
-fn http_req_lora_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 60))
-fn http_req_tool_choice_mode(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 64))
-fn http_req_tool_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 68))
-fn http_req_tool_choice_name_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + 448
-fn http_req_tool_choice_name_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 88))
-fn http_req_embed_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 76))
+// Public extended-request accessors (zero-cost Stage 23 typed struct views, valid for all 4,096 slots!)
+fn http_req_seed(slot: u64) with Inline cap(io) -> u64 = ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, seed)
+fn http_req_has_seed(slot: u64) with Inline cap(io) -> u64 = ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, flags) & 1
+fn http_req_logprobs(slot: u64) with Inline cap(io) -> u64 = (ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, flags) >> 1) & 1
+fn http_req_include_usage(slot: u64) with Inline cap(io) -> u64 = (ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, flags) >> 2) & 1
+fn http_req_top_logprobs(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, top_logprobs))
+fn http_req_n(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, n_choices))
+fn http_req_presence_penalty_milli(slot: u64) with Inline cap(io) -> i64 = i64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, pres_pen))
+fn http_req_frequency_penalty_milli(slot: u64) with Inline cap(io) -> i64 = i64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, freq_pen))
+fn http_req_resp_fmt(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, resp_fmt_type))
+fn http_req_schema_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + HTTP_EXT_OFF_SCHEMA_BUF
+fn http_req_schema_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, schema_len))
+fn http_req_stop_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, stop_count))
+fn http_req_stop_ptr(slot: u64, idx: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + HTTP_EXT_OFF_STOP_SEQS + (idx & 3) * 32
+fn http_req_stop_len(slot: u64, idx: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + HTTP_EXT_OFF_STOP_LENS + (idx & 3) * 4))
+fn http_req_lora_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + HTTP_EXT_OFF_LORA_NAME
+fn http_req_lora_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, lora_len))
+fn http_req_tool_choice_mode(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, tool_choice_mode))
+fn http_req_tool_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, tool_count))
+fn http_req_tool_choice_name_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + HTTP_EXT_OFF_TC_NAME
+fn http_req_tool_choice_name_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, tool_choice_name_len))
+fn http_req_embed_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, embed_item_count))
 fn http_req_embed_ptr(slot: u64, idx: u64) with Inline cap(io) -> u64 =
-    http_req_ext_ptr(slot) + 2560 + u64(ptr_read_u16(http_req_ext_ptr(slot) + 96 + (idx & 15) * 2))
+    http_req_ext_ptr(slot) + HTTP_EXT_OFF_TOOLS_BUF + u64(ptr_read_u16(http_req_ext_ptr(slot) + HTTP_EXT_OFF_EMBED_OFFS + (idx & 15) * 2))
 fn http_req_embed_len(slot: u64, idx: u64) with Inline cap(io) -> u64 =
-    u64(ptr_read_u16(http_req_ext_ptr(slot) + 128 + (idx & 15) * 2))
-fn http_req_rerank_query_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + 512
-fn http_req_rerank_query_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 84))
-fn http_req_rerank_doc_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 76))
+    u64(ptr_read_u16(http_req_ext_ptr(slot) + HTTP_EXT_OFF_EMBED_LENS + (idx & 15) * 2))
+fn http_req_rerank_query_ptr(slot: u64) with Inline cap(io) -> u64 = http_req_ext_ptr(slot) + HTTP_EXT_OFF_SCHEMA_BUF
+fn http_req_rerank_query_len(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, rerank_query_len))
+fn http_req_rerank_doc_count(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, embed_item_count))
 fn http_req_rerank_doc_ptr(slot: u64, idx: u64) with Inline cap(io) -> u64 = http_req_embed_ptr(slot, idx)
 fn http_req_rerank_doc_len(slot: u64, idx: u64) with Inline cap(io) -> u64 = http_req_embed_len(slot, idx)
-fn http_req_rerank_top_n(slot: u64) with Inline cap(io) -> u64 = u64(ptr_read_u32(http_req_ext_ptr(slot) + 80))
+fn http_req_rerank_top_n(slot: u64) with Inline cap(io) -> u64 = u64(ptr_get_field(http_req_ext_ptr(slot), HttpExtHdr, rerank_top_n))
 
 // Check if `text_ptr[0..text_len]` contains any stop sequence of `slot`.
 // Returns earliest match start offset (>= 0), or -1 if no stop sequence matched.
@@ -946,12 +961,12 @@ fn json_parse_stop(p: u64, end: u64, slot: u64) cap(io) -> u64 =
     if cur >= end { return 0 }
     let b: u8 = u8(ptr_read_u8(cur))
     if b == 34 {
-        let vn: u64 = json_parse_string(cur, end, ep + 160, 32, tlp)
+        let vn: u64 = json_parse_string(cur, end, ep + HTTP_EXT_OFF_STOP_SEQS, 32, tlp)
         if vn == 0 { return 0 }
         let sl: u64 = ptr_read_u64(tlp)
         if sl > 0 {
-            _ = ptr_write_u32(ep + 40, 1)
-            _ = ptr_write_u32(ep + 44, sl)
+            _ = ptr_set_field(ep, HttpExtHdr, stop_count, 1)
+            _ = ptr_set_field(ep, HttpExtHdr, stop_len0, u32(sl))
         }
         return vn
     }
@@ -963,11 +978,11 @@ fn json_parse_stop(p: u64, end: u64, slot: u64) cap(io) -> u64 =
             cur = json_skip_ws(cur, end)
             if cur >= end { return 0 }
             if cnt < 4 {
-                let vn: u64 = json_parse_string(cur, end, ep + 160 + cnt * 32, 32, tlp)
+                let vn: u64 = json_parse_string(cur, end, ep + HTTP_EXT_OFF_STOP_SEQS + cnt * 32, 32, tlp)
                 if vn == 0 { return 0 }
                 let sl: u64 = ptr_read_u64(tlp)
                 if sl > 0 {
-                    _ = ptr_write_u32(ep + 44 + cnt * 4, sl)
+                    _ = ptr_write_u32(ep + HTTP_EXT_OFF_STOP_LENS + cnt * 4, sl)
                     cnt = cnt + 1
                 }
                 cur = vn
@@ -980,7 +995,7 @@ fn json_parse_stop(p: u64, end: u64, slot: u64) cap(io) -> u64 =
             if cur >= end { return 0 }
             let sep: u8 = u8(ptr_read_u8(cur))
             if sep == 44 { cur = cur + 1 }
-            else if sep == 93 { _ = ptr_write_u32(ep + 40, cnt); return cur + 1 }
+            else if sep == 93 { _ = ptr_set_field(ep, HttpExtHdr, stop_count, u32(cnt)); return cur + 1 }
             else { return 0 }
         }
     }
@@ -1006,9 +1021,9 @@ fn json_parse_stream_options(p: u64, end: u64, slot: u64) cap(io) -> u64 =
         if kl == K_INC_USAGE.len and mem_eq(ptr_of(http_key_tmp), ptr_of(K_INC_USAGE), K_INC_USAGE.len) == 1 {
             let vn: u64 = json_parse_bool(cur, end, tvp)
             if vn == 0 { return 0 }
-            let fl: u64 = ptr_read_u64(ep + 8)
-            if ptr_read_u64(tvp) == 1 { _ = ptr_write_u64(ep + 8, fl | 4) }
-            else { _ = ptr_write_u64(ep + 8, fl & (u64(4) ^ 0xFFFFFFFFFFFFFFFF)) }
+            let fl: u64 = ptr_get_field(ep, HttpExtHdr, flags)
+            if ptr_read_u64(tvp) == 1 { _ = ptr_set_field(ep, HttpExtHdr, flags, fl | 4) }
+            else { _ = ptr_set_field(ep, HttpExtHdr, flags, fl & (u64(4) ^ 0xFFFFFFFFFFFFFFFF)) }
             cur = vn
         } else {
             let vn: u64 = json_skip_value(cur, end)
@@ -1091,14 +1106,14 @@ fn json_parse_response_format(p: u64, end: u64, slot: u64) cap(io) -> u64 =
             let vs: u64 = cur
             let ve: u64 = json_skip_value(cur, end)
             if ve == 0 { return 0 }
-            let extracted: u64 = json_extract_inner_schema(vs, ve, ep + 512, 2048)
+            let extracted: u64 = json_extract_inner_schema(vs, ve, ep + HTTP_EXT_OFF_SCHEMA_BUF, 2048)
             if extracted > 0 { slen = extracted; rfmt = 2 }
             cur = ve
         } else if kl == K_SCHEMA.len and mem_eq(kp, ptr_of(K_SCHEMA), K_SCHEMA.len) == 1 {
             let vs: u64 = cur
             let ve: u64 = json_skip_value(cur, end)
             if ve == 0 { return 0 }
-            slen = buf_put_bytes(ep + 512, 0, 2048, vs, ve - vs)
+            slen = buf_put_bytes(ep + HTTP_EXT_OFF_SCHEMA_BUF, 0, 2048, vs, ve - vs)
             if rfmt == 0 { rfmt = 2 }
             cur = ve
         } else {
@@ -1112,10 +1127,10 @@ fn json_parse_response_format(p: u64, end: u64, slot: u64) cap(io) -> u64 =
         if sep == 44 { cur = cur + 1 }
         else if sep == 125 {
             if rfmt == 1 and slen == 0 {
-                slen = buf_put_bytes(ep + 512, 0, 2048, ptr_of(DEF_JSON_OBJ), DEF_JSON_OBJ.len)
+                slen = buf_put_bytes(ep + HTTP_EXT_OFF_SCHEMA_BUF, 0, 2048, ptr_of(DEF_JSON_OBJ), DEF_JSON_OBJ.len)
             }
-            _ = ptr_write_u32(ep + 32, rfmt)
-            _ = ptr_write_u32(ep + 36, slen)
+            _ = ptr_set_field(ep, HttpExtHdr, resp_fmt_type, u32(rfmt))
+            _ = ptr_set_field(ep, HttpExtHdr, schema_len, u32(slen))
             return cur + 1
         } else { return 0 }
     }
@@ -1129,7 +1144,7 @@ fn json_parse_tools(p: u64, end: u64, slot: u64) cap(io) -> u64 =
     if cur < end and u8(ptr_read_u8(cur)) == 93 { return cur + 1 }
 
     let ep: u64 = http_req_ext_ptr(slot)
-    let dst: u64 = ep + 2560
+    let dst: u64 = ep + HTTP_EXT_OFF_TOOLS_BUF
     let pos: u64 = 0
     pos = buf_put_bytes(dst, pos, 4096, ptr_of(TOOL_SYS_PFX), TOOL_SYS_PFX.len)
     let cnt: u64 = 0
@@ -1150,10 +1165,10 @@ fn json_parse_tools(p: u64, end: u64, slot: u64) cap(io) -> u64 =
         if sep == 44 { cur = cur + 1 }
         else if sep == 93 {
             pos = buf_put_bytes(dst, pos, 4096, ptr_of(TOOL_SYS_SFX), TOOL_SYS_SFX.len)
-            _ = ptr_write_u32(ep + 68, cnt)
-            _ = ptr_write_u32(ep + 72, pos)
+            _ = ptr_set_field(ep, HttpExtHdr, tool_count, u32(cnt))
+            _ = ptr_set_field(ep, HttpExtHdr, tools_prompt_len, u32(pos))
             if cnt > 0 {
-                _ = ptr_write_u64(ep + 8, ptr_read_u64(ep + 8) | 8)
+                _ = ptr_set_field(ep, HttpExtHdr, flags, ptr_get_field(ep, HttpExtHdr, flags) | 8)
             }
             return cur + 1
         } else { return 0 }
@@ -1174,18 +1189,18 @@ fn json_parse_tool_choice(p: u64, end: u64, slot: u64) cap(io) -> u64 =
         let vl: u64 = ptr_read_u64(tvp)
         let vp: u64 = ptr_of(http_val_tmp)
         if vl == V_NONE.len and mem_eq(vp, ptr_of(V_NONE), V_NONE.len) == 1 {
-            _ = ptr_write_u32(ep + 64, 1)
+            _ = ptr_set_field(ep, HttpExtHdr, tool_choice_mode, 1)
         } else if vl == V_REQUIRED.len and mem_eq(vp, ptr_of(V_REQUIRED), V_REQUIRED.len) == 1 {
-            _ = ptr_write_u32(ep + 64, 2)
+            _ = ptr_set_field(ep, HttpExtHdr, tool_choice_mode, 2)
         } else {
-            _ = ptr_write_u32(ep + 64, 0)
+            _ = ptr_set_field(ep, HttpExtHdr, tool_choice_mode, 0)
         }
         return vn
     }
     if b == 123 {
         let ve: u64 = json_skip_value(cur, end)
         if ve == 0 { return 0 }
-        _ = ptr_write_u32(ep + 64, 3)
+        _ = ptr_set_field(ep, HttpExtHdr, tool_choice_mode, 3)
         // Scan inside object for `"name":"..."`
         let sc: u64 = cur + 1
         loop {
@@ -1194,9 +1209,9 @@ fn json_parse_tool_choice(p: u64, end: u64, slot: u64) cap(io) -> u64 =
                 let c2: u64 = json_skip_ws(sc + 6, ve)
                 if c2 < ve and u8(ptr_read_u8(c2)) == 58 {
                     let c3: u64 = json_skip_ws(c2 + 1, ve)
-                    let nn: u64 = json_parse_string(c3, ve, ep + 448, 64, tvp)
+                    let nn: u64 = json_parse_string(c3, ve, ep + HTTP_EXT_OFF_TC_NAME, 64, tvp)
                     if nn != 0 {
-                        _ = ptr_write_u32(ep + 88, ptr_read_u64(tvp))
+                        _ = ptr_set_field(ep, HttpExtHdr, tool_choice_name_len, u32(ptr_read_u64(tvp)))
                         break
                     }
                 }
@@ -1247,10 +1262,36 @@ fn json_parse_messages_chatml(p: u64, end: u64, dst: u64, max_len: u64, out_len_
                     cur = vn
                 } else if klen == K_CONTENT.len and mem_eq(ptr_of(http_key_tmp), ptr_of(K_CONTENT), K_CONTENT.len) == 1 {
                     if cur < end and u8(ptr_read_u8(cur)) == 34 {
-                        let vn: u64 = json_parse_string(cur, end, ptr_of(http_content_tmp), 16384, tlp)
+                        let vn: u64 = json_parse_string(cur, end, ptr_of(http_content_tmp), 131072, tlp)
                         if vn == 0 { return 0 }
                         content_len = ptr_read_u64(tlp)
                         cur = vn
+                    } else if cur < end and u8(ptr_read_u8(cur)) == 91 {
+                        // OpenAI multimodal/parts array: [{"type":"text","text":"..."}, ...]
+                        let ve: u64 = json_skip_value(cur, end)
+                        if ve == 0 { return 0 }
+                        let sc: u64 = cur + 1
+                        let cpos: u64 = 0
+                        loop {
+                            if sc + 7 >= ve { break }
+                            if u8(ptr_read_u8(sc)) == 34 and mem_eq(sc + 1, ptr_of(K_TEXT), K_TEXT.len) == 1 and u8(ptr_read_u8(sc + 5)) == 34 {
+                                let c2: u64 = json_skip_ws(sc + 6, ve)
+                                if c2 < ve and u8(ptr_read_u8(c2)) == 58 {
+                                    let c3: u64 = json_skip_ws(c2 + 1, ve)
+                                    if c3 < ve and u8(ptr_read_u8(c3)) == 34 and cpos < 131070 {
+                                        let vn: u64 = json_parse_string(c3, ve, ptr_of(http_content_tmp) + cpos, 131072 - cpos, tlp)
+                                        if vn != 0 {
+                                            cpos = cpos + ptr_read_u64(tlp)
+                                            sc = vn
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                            sc = sc + 1
+                        }
+                        content_len = cpos
+                        cur = ve
                     } else {
                         let vn: u64 = json_skip_value(cur, end)
                         if vn == 0 { return 0 }
@@ -1327,12 +1368,12 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
             http_req_model_len[slot] = u32(ptr_read_u64(tvp))
             cur = vn
         } else if is_chat == 0 and klen == K_PROMPT.len and mem_eq(kp, ptr_of(K_PROMPT), K_PROMPT.len) == 1 {
-            let vn: u64 = json_parse_string(cur, end, prompt_dst, 16384, tvp)
+            let vn: u64 = json_parse_string(cur, end, prompt_dst, 131072, tvp)
             if vn == 0 { return 0 }
             http_req_prompt_len[slot] = u32(ptr_read_u64(tvp))
             cur = vn
         } else if is_chat == 1 and klen == K_MSGS.len and mem_eq(kp, ptr_of(K_MSGS), K_MSGS.len) == 1 {
-            let vn: u64 = json_parse_messages_chatml(cur, end, prompt_dst, 16384, tvp)
+            let vn: u64 = json_parse_messages_chatml(cur, end, prompt_dst, 131072, tvp)
             if vn == 0 { return 0 }
             http_req_prompt_len[slot] = u32(ptr_read_u64(tvp))
             cur = vn
@@ -1391,7 +1432,7 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
             else {
                 let vb: u64 = json_parse_bool(cur, end, tvp)
                 if vb != 0 {
-                    if ptr_read_u64(tvp) == 1 { _ = ptr_write_u64(ep + 8, ptr_read_u64(ep + 8) | 2) }
+                    if ptr_read_u64(tvp) == 1 { _ = ptr_set_field(ep, HttpExtHdr, flags, ptr_get_field(ep, HttpExtHdr, flags) | 2) }
                     cur = vb
                 } else {
                     // Legacy completions API allows integer logprobs (0..20)
@@ -1399,8 +1440,8 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
                     if vi == 0 { return 0 }
                     let lv: u64 = ptr_read_u64(tvp)
                     if lv > 0 {
-                        _ = ptr_write_u64(ep + 8, ptr_read_u64(ep + 8) | 2)
-                        _ = ptr_write_u32(ep + 16, if lv > 20 { 20 } else { lv })
+                        _ = ptr_set_field(ep, HttpExtHdr, flags, ptr_get_field(ep, HttpExtHdr, flags) | 2)
+                        _ = ptr_set_field(ep, HttpExtHdr, top_logprobs, u32(if lv > 20 { 20 } else { lv }))
                     }
                     cur = vi
                 }
@@ -1412,7 +1453,7 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
                 let vn: u64 = json_parse_u64(cur, end, tvp)
                 if vn == 0 { return 0 }
                 let tl: u64 = ptr_read_u64(tvp)
-                _ = ptr_write_u32(ep + 16, if tl > 20 { 20 } else { tl })
+                _ = ptr_set_field(ep, HttpExtHdr, top_logprobs, u32(if tl > 20 { 20 } else { tl }))
                 cur = vn
             }
         } else if klen == K_N.len and mem_eq(kp, ptr_of(K_N), K_N.len) == 1 {
@@ -1423,7 +1464,7 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
                 if vn == 0 { return 0 }
                 let nv: u64 = ptr_read_u64(tvp)
                 let cn: u64 = if nv == 0 { 1 } else if nv > 8 { 8 } else { nv }
-                _ = ptr_write_u32(ep + 20, cn)
+                _ = ptr_set_field(ep, HttpExtHdr, n_choices, u32(cn))
                 cur = vn
             }
         } else if klen == K_SEED.len and mem_eq(kp, ptr_of(K_SEED), K_SEED.len) == 1 {
@@ -1432,8 +1473,8 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
             else {
                 let vn: u64 = json_parse_u64(cur, end, tvp)
                 if vn == 0 { return 0 }
-                _ = ptr_write_u64(ep, ptr_read_u64(tvp))
-                _ = ptr_write_u64(ep + 8, ptr_read_u64(ep + 8) | 1)
+                _ = ptr_set_field(ep, HttpExtHdr, seed, ptr_read_u64(tvp))
+                _ = ptr_set_field(ep, HttpExtHdr, flags, ptr_get_field(ep, HttpExtHdr, flags) | 1)
                 cur = vn
             }
         } else if klen == K_PRES_PEN.len and mem_eq(kp, ptr_of(K_PRES_PEN), K_PRES_PEN.len) == 1 {
@@ -1444,7 +1485,7 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
                 if vn == 0 { return 0 }
                 let sv: i64 = i64(ptr_read_u64(tvp))
                 let cl: i64 = if sv < -2000 { -2000 } else if sv > 2000 { 2000 } else { sv }
-                _ = ptr_write_u32(ep + 24, u64(u32(i32(cl))))
+                _ = ptr_set_field(ep, HttpExtHdr, pres_pen, i32(cl))
                 cur = vn
             }
         } else if klen == K_FREQ_PEN.len and mem_eq(kp, ptr_of(K_FREQ_PEN), K_FREQ_PEN.len) == 1 {
@@ -1455,7 +1496,7 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
                 if vn == 0 { return 0 }
                 let sv: i64 = i64(ptr_read_u64(tvp))
                 let cl: i64 = if sv < -2000 { -2000 } else if sv > 2000 { 2000 } else { sv }
-                _ = ptr_write_u32(ep + 28, u64(u32(i32(cl))))
+                _ = ptr_set_field(ep, HttpExtHdr, freq_pen, i32(cl))
                 cur = vn
             }
         } else if klen == K_STREAM_OPT.len and mem_eq(kp, ptr_of(K_STREAM_OPT), K_STREAM_OPT.len) == 1 {
@@ -1494,9 +1535,9 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
             let nl: u64 = json_is_null(cur, end)
             if nl != 0 { cur = nl }
             else {
-                let vn: u64 = json_parse_string(cur, end, ep + 320, 128, tvp)
+                let vn: u64 = json_parse_string(cur, end, ep + HTTP_EXT_OFF_LORA_NAME, 128, tvp)
                 if vn == 0 { return 0 }
-                _ = ptr_write_u32(ep + 60, ptr_read_u64(tvp))
+                _ = ptr_set_field(ep, HttpExtHdr, lora_len, u32(ptr_read_u64(tvp)))
                 cur = vn
             }
         } else {
@@ -1514,16 +1555,16 @@ fn http_parse_openai_json(body_ptr: u64, body_len: u64, slot: u64, is_chat: u64)
     }
 
     // Inject Hermes/Qwen2.5 tool-calling system prompt into ChatML prompt if tools present
-    if is_chat == 1 and u64(ptr_read_u32(ep + 68)) > 0 and u64(ptr_read_u32(ep + 64)) != 1 {
-        let tplen: u64 = u64(ptr_read_u32(ep + 72))
+    if is_chat == 1 and u64(ptr_get_field(ep, HttpExtHdr, tool_count)) > 0 and u64(ptr_get_field(ep, HttpExtHdr, tool_choice_mode)) != 1 {
+        let tplen: u64 = u64(ptr_get_field(ep, HttpExtHdr, tools_prompt_len))
         let old_plen: u64 = u64(http_req_prompt_len[slot])
         let sc: u64 = ptr_of(http_prompt_scratch)
         let sp: u64 = 0
-        sp = buf_put_bytes(sc, sp, 16384, ptr_of(CML_SYS_HDR), CML_SYS_HDR.len)
-        sp = buf_put_bytes(sc, sp, 16384, ep + 2560, tplen)
-        sp = buf_put_bytes(sc, sp, 16384, ptr_of(CML_END), CML_END.len)
-        sp = buf_put_bytes(sc, sp, 16384, prompt_dst, old_plen)
-        _ = buf_put_bytes(prompt_dst, 0, 16384, sc, sp)
+        sp = buf_put_bytes(sc, sp, 131072, ptr_of(CML_SYS_HDR), CML_SYS_HDR.len)
+        sp = buf_put_bytes(sc, sp, 131072, ep + HTTP_EXT_OFF_TOOLS_BUF, tplen)
+        sp = buf_put_bytes(sc, sp, 131072, ptr_of(CML_END), CML_END.len)
+        sp = buf_put_bytes(sc, sp, 131072, prompt_dst, old_plen)
+        _ = buf_put_bytes(prompt_dst, 0, 131072, sc, sp)
         http_req_prompt_len[slot] = u32(sp)
     }
 
@@ -1538,7 +1579,7 @@ fn http_parse_embeddings_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -
 
     let model_dst: u64 = http_req_model_ptr(slot)
     let ep: u64 = http_req_ext_ptr(slot)
-    let ibuf: u64 = ep + 2560
+    let ibuf: u64 = ep + HTTP_EXT_OFF_TOOLS_BUF
     buf tv: [u64; 1]
     let tvp: u64 = ptr_of(tv)
     if cur < end and u8(ptr_read_u8(cur)) == 125 { return 0 }
@@ -1565,9 +1606,9 @@ fn http_parse_embeddings_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -
                 let vn: u64 = json_parse_string(cur, end, ibuf, 4096, tvp)
                 if vn == 0 { return 0 }
                 let sl: u64 = ptr_read_u64(tvp)
-                _ = ptr_write_u16(ep + 96, 0)
-                _ = ptr_write_u16(ep + 128, sl)
-                _ = ptr_write_u32(ep + 76, 1)
+                _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_OFFS, 0)
+                _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_LENS, sl)
+                _ = ptr_set_field(ep, HttpExtHdr, embed_item_count, 1)
                 cur = vn
             } else if b == 91 {
                 cur = json_skip_ws(cur + 1, end)
@@ -1582,8 +1623,8 @@ fn http_parse_embeddings_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -
                             let vn: u64 = json_parse_string(cur, end, ibuf + pos, 4096 - pos, tvp)
                             if vn == 0 { return 0 }
                             let sl: u64 = ptr_read_u64(tvp)
-                            _ = ptr_write_u16(ep + 96 + cnt * 2, pos)
-                            _ = ptr_write_u16(ep + 128 + cnt * 2, sl)
+                            _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_OFFS + cnt * 2, pos)
+                            _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_LENS + cnt * 2, sl)
                             pos = pos + sl
                             cnt = cnt + 1
                             cur = vn
@@ -1600,7 +1641,7 @@ fn http_parse_embeddings_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -
                         else { return 0 }
                     }
                 }
-                _ = ptr_write_u32(ep + 76, cnt)
+                _ = ptr_set_field(ep, HttpExtHdr, embed_item_count, u32(cnt))
             } else { return 0 }
         } else {
             let vn: u64 = json_skip_value(cur, end)
@@ -1612,7 +1653,7 @@ fn http_parse_embeddings_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -
         if cur >= end { return 0 }
         let sep: u8 = u8(ptr_read_u8(cur))
         if sep == 44 { cur = cur + 1 }
-        else if sep == 125 { return if u64(ptr_read_u32(ep + 76)) > 0 { 1 } else { 0 } }
+        else if sep == 125 { return if u64(ptr_get_field(ep, HttpExtHdr, embed_item_count)) > 0 { 1 } else { 0 } }
         else { return 0 }
     }
     0
@@ -1626,7 +1667,7 @@ fn http_parse_rerank_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -> u6
 
     let model_dst: u64 = http_req_model_ptr(slot)
     let ep: u64 = http_req_ext_ptr(slot)
-    let dbuf: u64 = ep + 2560
+    let dbuf: u64 = ep + HTTP_EXT_OFF_TOOLS_BUF
     buf tv: [u64; 1]
     let tvp: u64 = ptr_of(tv)
     if cur < end and u8(ptr_read_u8(cur)) == 125 { return 0 }
@@ -1647,14 +1688,14 @@ fn http_parse_rerank_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -> u6
             http_req_model_len[slot] = u32(ptr_read_u64(tvp))
             cur = vn
         } else if kl == K_QUERY.len and mem_eq(kp, ptr_of(K_QUERY), K_QUERY.len) == 1 {
-            let vn: u64 = json_parse_string(cur, end, ep + 512, 2048, tvp)
+            let vn: u64 = json_parse_string(cur, end, ep + HTTP_EXT_OFF_SCHEMA_BUF, 2048, tvp)
             if vn == 0 { return 0 }
-            _ = ptr_write_u32(ep + 84, ptr_read_u64(tvp))
+            _ = ptr_set_field(ep, HttpExtHdr, rerank_query_len, u32(ptr_read_u64(tvp)))
             cur = vn
         } else if kl == K_TOP_N.len and mem_eq(kp, ptr_of(K_TOP_N), K_TOP_N.len) == 1 {
             let vn: u64 = json_parse_u64(cur, end, tvp)
             if vn == 0 { return 0 }
-            _ = ptr_write_u32(ep + 80, ptr_read_u64(tvp))
+            _ = ptr_set_field(ep, HttpExtHdr, rerank_top_n, u32(ptr_read_u64(tvp)))
             cur = vn
         } else if kl == K_DOCS.len and mem_eq(kp, ptr_of(K_DOCS), K_DOCS.len) == 1 {
             if cur >= end or u8(ptr_read_u8(cur)) != 91 { return 0 }
@@ -1672,8 +1713,8 @@ fn http_parse_rerank_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -> u6
                         let vn: u64 = json_parse_string(cur, end, dbuf + pos, 4096 - pos, tvp)
                         if vn == 0 { return 0 }
                         let sl: u64 = ptr_read_u64(tvp)
-                        _ = ptr_write_u16(ep + 96 + cnt * 2, pos)
-                        _ = ptr_write_u16(ep + 128 + cnt * 2, sl)
+                        _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_OFFS + cnt * 2, pos)
+                        _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_LENS + cnt * 2, sl)
                         pos = pos + sl
                         cnt = cnt + 1
                         cur = vn
@@ -1695,8 +1736,8 @@ fn http_parse_rerank_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -> u6
                             }
                             sc = sc + 1
                         }
-                        _ = ptr_write_u16(ep + 96 + cnt * 2, pos)
-                        _ = ptr_write_u16(ep + 128 + cnt * 2, sl)
+                        _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_OFFS + cnt * 2, pos)
+                        _ = ptr_write_u16(ep + HTTP_EXT_OFF_EMBED_LENS + cnt * 2, sl)
                         pos = pos + sl
                         cnt = cnt + 1
                         cur = ve
@@ -1713,7 +1754,7 @@ fn http_parse_rerank_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -> u6
                     else { return 0 }
                 }
             }
-            _ = ptr_write_u32(ep + 76, cnt)
+            _ = ptr_set_field(ep, HttpExtHdr, embed_item_count, u32(cnt))
         } else {
             let vn: u64 = json_skip_value(cur, end)
             if vn == 0 { return 0 }
@@ -1725,7 +1766,7 @@ fn http_parse_rerank_json(body_ptr: u64, body_len: u64, slot: u64) cap(io) -> u6
         let sep: u8 = u8(ptr_read_u8(cur))
         if sep == 44 { cur = cur + 1 }
         else if sep == 125 {
-            return if u64(ptr_read_u32(ep + 84)) > 0 and u64(ptr_read_u32(ep + 76)) > 0 { 1 } else { 0 }
+            return if u64(ptr_get_field(ep, HttpExtHdr, rerank_query_len)) > 0 and u64(ptr_get_field(ep, HttpExtHdr, embed_item_count)) > 0 { 1 } else { 0 }
         } else { return 0 }
     }
     0
@@ -1860,16 +1901,21 @@ fn http_find_hdr_end(buf_ptr: u64, buf_len: u64) cap(io) -> u64 =
     0
 
 // Scan headers `[buf_ptr, buf_ptr + hdr_end)` for Content-Length, Transfer-Encoding,
-// X-Tenant-Id, X-Lora-Adapter, and Connection. Returns Content-Length (`0..16384`), or `65536` on error.
+// X-Tenant-Id, X-Lora-Adapter, and Connection. Records `(cl_seen, has_te, syntax_err)`
+// in `http_hdr_meta` for certified `http_proof_validate_frame`.
+// Returns Content-Length (`0..131072`), or `1048576` on error.
 fn http_parse_headers(buf_ptr: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
     let cl: u64 = 0
     let cl_seen: u64 = 0
+    http_hdr_meta[0] = 0
+    http_hdr_meta[1] = 0
+    http_hdr_meta[2] = 0
     http_req_tenant[slot] = 1
     http_req_keepalive[slot] = 0
 
     let pos: u64 = 0
     loop {
-        if pos + 1 >= hdr_end { return 65536 }
+        if pos + 1 >= hdr_end { http_hdr_meta[2] = 1; return 1048576 }
         if u8(ptr_read_u8(buf_ptr + pos)) == 13 and u8(ptr_read_u8(buf_ptr + pos + 1)) == 10 {
             pos = pos + 2
             break
@@ -1892,7 +1938,7 @@ fn http_parse_headers(buf_ptr: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
             if b == 13 and u8(ptr_read_u8(buf_ptr + k + 1)) == 10 { line_end = k; break }
             k = k + 1
         }
-        if colon == 0 or line_end >= hdr_end { return 65536 }
+        if colon == 0 or line_end >= hdr_end { http_hdr_meta[2] = 1; return 1048576 }
 
         let name_len: u64 = colon - line_start
         let vs: u64 = colon + 1
@@ -1910,21 +1956,23 @@ fn http_parse_headers(buf_ptr: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
         let vlen: u64 = ve - vs
 
         if name_len == H_TE.len and http_mem_ieq(buf_ptr + line_start, ptr_of(H_TE), H_TE.len) == 1 {
-            return 65536
+            http_hdr_meta[1] = 1
+            return 1048576
         } else if name_len == H_CL.len and http_mem_ieq(buf_ptr + line_start, ptr_of(H_CL), H_CL.len) == 1 {
-            if cl_seen == 1 or vlen == 0 { return 65536 }
+            cl_seen = cl_seen + 1
+            http_hdr_meta[0] = cl_seen
+            if cl_seen > 1 or vlen == 0 { http_hdr_meta[2] = 1; return 1048576 }
             let v: u64 = 0
             let j: u64 = 0
             loop {
                 if j >= vlen { break }
                 let d: u8 = u8(ptr_read_u8(buf_ptr + vs + j))
-                if d < 48 or d > 57 { return 65536 }
+                if d < 48 or d > 57 { http_hdr_meta[2] = 1; return 1048576 }
                 v = v * 10 + u64(d - 48)
-                if v > 16384 { return 65536 }
+                if v > HTTP_PROOF_MAX_FRAME { http_hdr_meta[2] = 1; return 1048576 }
                 j = j + 1
             }
             cl = v
-            cl_seen = 1
         } else if name_len == H_TENANT.len and http_mem_ieq(buf_ptr + line_start, ptr_of(H_TENANT), H_TENANT.len) == 1 {
             if vlen > 0 {
                 let all_dig: u64 = 1
@@ -1944,8 +1992,8 @@ fn http_parse_headers(buf_ptr: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
         } else if name_len == H_LORA.len and http_mem_ieq(buf_ptr + line_start, ptr_of(H_LORA), H_LORA.len) == 1 {
             if vlen > 0 and http_arena[0] != 0 {
                 let ep: u64 = http_req_ext_ptr(slot)
-                let ln: u64 = buf_put_bytes(ep + 320, 0, 128, buf_ptr + vs, vlen)
-                _ = ptr_write_u32(ep + 60, ln)
+                let ln: u64 = buf_put_bytes(ep + HTTP_EXT_OFF_LORA_NAME, 0, 128, buf_ptr + vs, vlen)
+                _ = ptr_set_field(ep, HttpExtHdr, lora_len, u32(ln))
             }
         } else if name_len == H_CONN.len and http_mem_ieq(buf_ptr + line_start, ptr_of(H_CONN), H_CONN.len) == 1 {
             if http_mem_icontains(buf_ptr + vs, vlen, ptr_of(V_KA), V_KA.len) == 1 {
@@ -1962,7 +2010,7 @@ fn http_parse_headers(buf_ptr: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
 // Parse a complete HTTP/1.1 request in `buf_ptr[0..buf_len]` into `slot` (`0..4095`).
 // Populates `http_req_*[slot]` + arena ext record and returns route code (`0..10`).
 fn http_parse_req(buf_ptr: u64, buf_len: u64, slot: u64) cap(io) -> u64 =
-    if slot >= 4096 { return 7 }
+    if http_proof_slot_in_bounds(slot, HTTP_PROOF_MAX_SLOTS) == 0 { return 7 }
     if http_arena_init() < 0 { return 7 }
     _ = http_ensure_model_name()
 
@@ -1986,7 +2034,11 @@ fn http_parse_req(buf_ptr: u64, buf_len: u64, slot: u64) cap(io) -> u64 =
     let hdr_end: u64 = http_find_hdr_end(buf_ptr, buf_len)
     if hdr_end == 0 { http_req_route[slot] = 7; return 7 }
     let cl: u64 = http_parse_headers(buf_ptr, hdr_end, slot)
-    if cl == 65536 or hdr_end + cl > buf_len { http_req_route[slot] = 7; return 7 }
+    if http_hdr_meta[2] != 0
+       or http_proof_validate_frame(hdr_end, cl, buf_len, HTTP_PROOF_MAX_FRAME, http_hdr_meta[0], http_hdr_meta[1]) == 0 {
+        http_req_route[slot] = 7
+        return 7
+    }
 
     // Parse method (up to first space)
     let sp1: u64 = 0
@@ -2660,7 +2712,7 @@ fn http_conn_alloc(fd: i64) cap(io) -> i64 =
     -1
 
 fn http_conn_close(slot: u64) cap(io) -> u64 =
-    if slot >= 4096 { return 0 }
+    if http_proof_slot_in_bounds(slot, HTTP_PROOF_MAX_SLOTS) == 0 { return 0 }
     let fd: i64 = http_conn_fd[slot]
     if fd >= 0 {
         let epfd: i64 = http_srv[1]
@@ -2677,13 +2729,13 @@ fn http_conn_close(slot: u64) cap(io) -> u64 =
 
 // Reuse a keep-alive TCP socket after completing a response, preserving any pipelined bytes!
 fn http_conn_reuse(slot: u64) cap(io) -> u64 =
-    if slot >= 4096 { return 0 }
+    if http_proof_slot_in_bounds(slot, HTTP_PROOF_MAX_SLOTS) == 0 { return 0 }
     let fd: i64 = http_conn_fd[slot]
     if fd < 0 { return http_conn_close(slot) }
     let rx_base: u64 = http_conn_rx_ptr(slot)
     let ep: u64 = http_req_ext_ptr(slot)
     let rlen: u64 = u64(http_conn_rx_len[slot])
-    let consumed: u64 = u64(ptr_read_u32(ep + 92))
+    let consumed: u64 = u64(ptr_get_field(ep, HttpExtHdr, consumed_len))
     let rem: u64 = if rlen > consumed { rlen - consumed } else { 0 }
     if rem > 0 {
         let i: u64 = 0
@@ -2712,7 +2764,7 @@ fn http_conn_reuse(slot: u64) cap(io) -> u64 =
 // Returns: 0 = waiting for more bytes / closed, 1 = control request completed & reused (may have pipelined),
 //          2 = inference/embedding/rerank request enqueued into `http_ready_q`.
 fn http_try_process_rx(slot: u64) cap(io) -> u64 =
-    if slot >= 4096 or http_conn_state[slot] != 1 { return 0 }
+    if http_proof_slot_in_bounds(slot, HTTP_PROOF_MAX_SLOTS) == 0 or http_conn_state[slot] != 1 { return 0 }
     let fd: i64 = http_conn_fd[slot]
     let rx_base: u64 = http_conn_rx_ptr(slot)
     let rlen: u64 = u64(http_conn_rx_len[slot])
@@ -2724,7 +2776,8 @@ fn http_try_process_rx(slot: u64) cap(io) -> u64 =
         if hend == 0 { return 0 }
         http_conn_hdr_end[slot] = u32(hend)
         let bl: u64 = http_parse_headers(rx_base, hend, slot)
-        if bl == 65536 or hend + bl > 16384 {
+        if http_hdr_meta[2] != 0
+           or http_proof_validate_frame(hend, bl, HTTP_PROOF_MAX_FRAME, HTTP_PROOF_MAX_FRAME, http_hdr_meta[0], http_hdr_meta[1]) == 0 {
             _ = http_write_error(fd, 400, ptr_of(HTTP_MSG_BAD), HTTP_MSG_BAD.len)
             _ = http_conn_close(slot)
             return 0
@@ -2742,7 +2795,7 @@ fn http_try_process_rx(slot: u64) cap(io) -> u64 =
 
     let route: u64 = http_parse_req(rx_base, need, slot)
     // Record exact consumed length AFTER http_parse_req (which resets ext header)
-    _ = ptr_write_u32(http_req_ext_ptr(slot) + 92, need)
+    _ = ptr_set_field(http_req_ext_ptr(slot), HttpExtHdr, consumed_len, u32(need))
     let ka: u64 = u64(http_req_keepalive[slot])
 
     if route == 1 {
@@ -2794,7 +2847,7 @@ fn http_try_process_rx(slot: u64) cap(io) -> u64 =
 
 // Complete an inference/embeddings/rerank request: reuse socket if Keep-Alive, else close!
 fn http_conn_finish_req(slot: u64) cap(io) -> u64 =
-    if slot >= 4096 { return 0 }
+    if http_proof_slot_in_bounds(slot, HTTP_PROOF_MAX_SLOTS) == 0 { return 0 }
     if http_req_keepalive[slot] == 1 and http_req_stream[slot] == 0 {
         _ = http_conn_reuse(slot)
         // Drain any already-buffered pipelined requests immediately
@@ -2870,18 +2923,18 @@ fn http_server_close() cap(io) -> u64 =
     1
 
 fn http_handle_conn_read(slot: u64) cap(io) -> u64 =
-    if slot >= 4096 or http_conn_state[slot] != 1 { return 0 }
+    if http_proof_slot_in_bounds(slot, HTTP_PROOF_MAX_SLOTS) == 0 or http_conn_state[slot] != 1 { return 0 }
     let fd: i64 = http_conn_fd[slot]
     let rx_base: u64 = http_conn_rx_ptr(slot)
 
     loop {
         let cur_len: u64 = u64(http_conn_rx_len[slot])
-        if cur_len >= 16384 {
+        if cur_len >= 131072 {
             _ = http_write_error(fd, 400, ptr_of(HTTP_MSG_BAD), HTTP_MSG_BAD.len)
             _ = http_conn_close(slot)
             return 0
         }
-        let n: i64 = sys_read_buf(fd, rx_base, cur_len, 16384 - cur_len)
+        let n: i64 = sys_read_buf(fd, rx_base, cur_len, 131072 - cur_len)
         if n > 0 {
             http_conn_rx_len[slot] = u32(cur_len + u64(n))
         } else if n == -11 or n == -4 {

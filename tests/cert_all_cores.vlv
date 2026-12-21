@@ -1,0 +1,100 @@
+// ===========================================================================
+// Velvet-LLM Wall-1 + Wall-2 + Wall-3 (`--cert`) Master Certification Driver
+// (`tests/cert_all_cores.vlv`) — 100% Pure Velvet, ZERO `cap(io)`, ZERO `--allow-cap`!
+// ---------------------------------------------------------------------------
+// Jointly certifies ALL 4 Security & Correctness Proof Cores in one ELF64:
+//   - Core 1: `src/paged_kv_proof.vlv`   (PagedKV bounds, conservation, tenant iso, Wall-2 CT)
+//   - Core 2: `src/http_frame_proof.vlv` (HTTP/1.1 anti-smuggling TE/CL.CL, no u64 wrap, slots)
+//   - Core 3: `src/wal_merkle_proof.vlv` (WAL 64B align, strict monotonic chain, CRC/magic match)
+//   - Core 4: `src/router_proof.vlv`     (Tenant-isolated affinity key, healthy backend bounds)
+//
+// Build & Certify:
+//   velvetc --cert --allow-syscalls 231 tests/cert_all_cores.vlv -o /tmp/cert_all_cores
+// ===========================================================================
+
+include "../src/paged_kv_proof.vlv"
+include "../src/http_frame_proof.vlv"
+include "../src/wal_merkle_proof.vlv"
+include "../src/router_proof.vlv"
+
+fn verify_core1_paged_kv() with Summary -> u64
+    ensures result == 1
+=
+    let ok_id: u64 = kv_block_id_valid(42, 4096)
+    let bad_id: u64 = kv_block_id_valid(4096, 4096)
+    let h_ok: PhysBlock = kv_mint_phys_block(7, 4096)
+    let h_bad: PhysBlock = kv_mint_phys_block(9999, 4096)
+    let off: u64 = kv_block_byte_offset(3, 5)
+    let rc1: u64 = kv_refcnt_inc(1)
+    let rc0: u64 = kv_refcnt_dec(1)
+    let rd_ok: u64 = kv_can_read_block(7, rc1, 4096)
+    let rd_no: u64 = kv_can_read_block(7, rc0, 4096)
+    let tot_a: u64 = kv_alloc_total_after(10, 4086, 4096)
+    let tot_f: u64 = kv_free_total_after(11, 4085, 4096, 1)
+    let m_hit: u64 = kv_prefix_match_ok(101, 101, 0x12345678, 0x12345678, 1)
+    let m_iso: u64 = kv_prefix_match_ok(101, 202, 0x12345678, 0x12345678, 1)
+    let t: u64.secret = ct_tenant_tag(0xABCDEF, 0x12345678)
+    let d: u64.secret = ct_secret_diff(t, t)
+    let _s: u64.secret = ct_secret_select(0, t, d)
+    if ok_id == 1 and bad_id == 0
+       and kv_is_valid_handle(h_ok, 4096) == 1
+       and kv_is_valid_handle(h_bad, 4096) == 0
+       and off == 54272
+       and rc1 == 2 and rc0 == 0 and rd_ok == 1 and rd_no == 0
+       and tot_a == 4096 and tot_f == 4096
+       and m_hit == 1 and m_iso == 0 { 1 } else { 0 }
+
+fn verify_core2_http_frame() with Summary -> u64
+    ensures result == 1
+=
+    let ok_f: u64 = http_proof_validate_frame(128, 256, 512, 131072, 1, 0)
+    let bad_te: u64 = http_proof_validate_frame(128, 256, 512, 131072, 1, 1)
+    let bad_cl2: u64 = http_proof_validate_frame(128, 256, 512, 131072, 2, 0)
+    let bad_wrap: u64 = http_proof_validate_frame(128, 0xFFFFFFFFFFFFFFF0, 512, 131072, 1, 0)
+    let bad_hdr0: u64 = http_proof_validate_frame(0, 0, 512, 131072, 0, 0)
+    let ok_slot: u64 = http_proof_slot_in_bounds(4095, 4096)
+    let bad_slot: u64 = http_proof_slot_in_bounds(4096, 4096)
+    if ok_f == 1 and bad_te == 0 and bad_cl2 == 0 and bad_wrap == 0
+       and bad_hdr0 == 0 and ok_slot == 1 and bad_slot == 0 { 1 } else { 0 }
+
+fn verify_core3_wal_merkle() with Summary -> u64
+    ensures result == 1
+=
+    let off0: u64 = wal_proof_frame_offset(0, 1024)
+    let off7: u64 = wal_proof_frame_offset(7, 1024)
+    let off_oob: u64 = wal_proof_frame_offset(1024, 1024)
+    let ch_ok: u64 = wal_proof_chain_step(3, 4, 0x564C564D, 0xCAFEBABE)
+    let ch_gap: u64 = wal_proof_chain_step(3, 5, 0x564C564D, 0xCAFEBABE)
+    let ch_zero: u64 = wal_proof_chain_step(3, 4, 0, 0xCAFEBABE)
+    let crc_ok: u64 = wal_proof_crc_match(0xDEADBEEF, 0xDEADBEEF, 0x4C415756, 0x4C415756)
+    let crc_bad: u64 = wal_proof_crc_match(0xDEADBEEF, 0xDEADBEED, 0x4C415756, 0x4C415756)
+    let mag_bad: u64 = wal_proof_crc_match(0xDEADBEEF, 0xDEADBEEF, 0x1234, 0x4C415756)
+    let lnk_ok: u64 = wal_proof_merkle_link(0x1111, 0x1111, 0x2222, 0x2222)
+    let lnk_bad: u64 = wal_proof_merkle_link(0x1111, 0x1112, 0x2222, 0x2222)
+    if off0 == 0 and off7 == 448 and off_oob == 0xFFFFFFFFFFFFFFC0
+       and ch_ok == 1 and ch_gap == 0 and ch_zero == 0
+       and crc_ok == 1 and crc_bad == 0 and mag_bad == 0
+       and lnk_ok == 1 and lnk_bad == 0 { 1 } else { 0 }
+
+fn verify_core4_router() with Summary -> u64
+    ensures result == 1
+=
+    let k_a: u64 = router_proof_affinity_key(0x12345678, 101)
+    let m_ok: u64 = router_proof_key_matches_tenant(k_a, 101)
+    let m_no: u64 = router_proof_key_matches_tenant(k_a, 202)
+    let tr_no: u64 = router_proof_tenant_route_match(101, 202, 0x1234, 0x1234)
+    let be_ok: u64 = router_proof_select_backend(0x12345678, 101, 4, 15)
+    let be_fo: u64 = router_proof_select_backend(0x12345678, 101, 4, 4)
+    let be_none: u64 = router_proof_select_backend(0x12345678, 101, 4, 0)
+    let g_ok: u64 = router_proof_backend_ok(be_ok, 4, 15)
+    let g_no: u64 = router_proof_backend_ok(4, 4, 15)
+    if m_ok == 1 and m_no == 0 and tr_no == 0
+       and be_ok < 4 and be_fo == 2 and be_none == 4
+       and g_ok == 1 and g_no == 0 { 1 } else { 0 }
+
+fn main() -> i64 =
+    let c1: u64 = verify_core1_paged_kv()
+    let c2: u64 = verify_core2_http_frame()
+    let c3: u64 = verify_core3_wal_merkle()
+    let c4: u64 = verify_core4_router()
+    if c1 == 1 and c2 == 1 and c3 == 1 and c4 == 1 { 0 } else { 1 }

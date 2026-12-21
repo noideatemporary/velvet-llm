@@ -86,8 +86,6 @@ fn gelu_tanh_scalar(x: f32) with Inline -> f32 =
 // Pure-VEX AVX2 8-wide vectorized `out[i] = tanh(in[i])` (< 2e-7 error everywhere)
 fn tanh_vec_f32(out_ptr: u64, in_ptr: u64, n: u64) cap(io) -> u64 =
     let pc: u64 = ptr_of(arch_c)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vx: f32x8 = 0
     let vsign: f32x8 = 0
     let vz: f32x8 = 0
@@ -143,8 +141,6 @@ fn tanh_vec_f32(out_ptr: u64, in_ptr: u64, n: u64) cap(io) -> u64 =
 fn gemma_softcap_f32(ptr: u64, n: u64, softcap: f32) cap(io) -> u64 =
     if softcap <= 0.0 { return 0 }
     let inv_cap: f32 = 1.0 / softcap
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vx: f32x8 = 0
     let vs: f32x8 = 0
     _ = simd_splat_f32(vs, inv_cap)
@@ -185,8 +181,6 @@ fn gelu_tanh_inplace_f32(ptr: u64, n: u64) cap(io) -> u64 =
     buf tbuf: [f32; 8]
     let pt: u64 = ptr_of(tbuf)
     let pc: u64 = ptr_of(arch_c)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vx: f32x8 = 0
     let vx2: f32x8 = 0
     let vin: f32x8 = 0
@@ -232,8 +226,6 @@ fn gelu_tanh_inplace_f32(ptr: u64, n: u64) cap(io) -> u64 =
 // Gemma 2/3 GeGLU: `gate[i] = gelu_tanh(gate[i]) * up[i]`
 fn gemma_geglu_f32(gate_ptr: u64, up_ptr: u64, n: u64) cap(io) -> u64 =
     _ = gelu_tanh_inplace_f32(gate_ptr, n)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vg: f32x8 = 0
     let vu: f32x8 = 0
     let pg: u64 = gate_ptr
@@ -261,8 +253,6 @@ fn gemma_geglu_f32(gate_ptr: u64, up_ptr: u64, n: u64) cap(io) -> u64 =
 fn gemma_sliding_window_attn_head(q_ptr: u64, k_cache: u64, v_cache: u64, out_ptr: u64,
                                   query_pos: u64, seq_len: u64, head_dim: u64,
                                   window_size: u64, attn_softcap: f32) cap(io) -> u64 =
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vs: f32x8 = 0
     let vv: f32x8 = 0
     let vo: f32x8 = 0
@@ -487,8 +477,6 @@ fn arch_linear_f32(w_ptr: u64, bias_ptr: u64, x_ptr: u64, out_ptr: u64, N: u64, 
 
 // Helper: AVX2 scaled residual accumulate `dst[i] += alpha * src[i]`
 fn arch_axpy_f32(dst: u64, src: u64, alpha: f32, n: u64) cap(io) -> u64 =
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let va: f32x8 = 0
     let vd: f32x8 = 0
     let vs: f32x8 = 0

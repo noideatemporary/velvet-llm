@@ -25,6 +25,8 @@
 // 1. Wall-1 Proved Bounds & Structural Pairing Laws (100% Pure Velvet)
 // ---------------------------------------------------------------------------
 
+import "gpu_kernels_unified.vlv" as gku_ptx
+
 fn sm90_pos_in_bounds(pos: u32 in 0..262144) -> u32
     ensures result <= 1
 =
@@ -947,3 +949,89 @@ fn cug_shutdown() cap(io) -> u32 =
     if cug_h[6] != 0 and cug_fp[7] != 0 { _ = ffi_invoke(cug_fp[7], cug_h[6]); cug_h[6] = 0 }
     if cug_h[5] != 0 and cug_fp[4] != 0 { _ = ffi_invoke(cug_fp[4], cug_h[5]); cug_h[5] = 0 }
     0
+
+// ---------------------------------------------------------------------------
+// 5. Stage 25 Unified Single-Source `with GPU(ptx, sm_90a)` Blob Accessors
+//    Compiler-emitted `.rodata` PTX 8.4 (`sm_90a`) blobs from
+//    `src/gpu_kernels_unified.vlv` — ready for `cuModuleLoadData` on NVIDIA!
+// ---------------------------------------------------------------------------
+
+fn sm90_unified_kernel_count() -> u32 =
+    gku_ptx.ptx_kernel_count()
+
+fn sm90_unified_ptx_ptr(idx: u32) cap(io) -> u64 =
+    gku_ptx.ptx_blob_ptr(idx)
+
+fn sm90_unified_ptx_len(idx: u32) cap(io) -> u64 =
+    gku_ptx.ptx_blob_len(idx)
+
+fn sm90_unified_ptx_name(idx: u32) cap(io) -> u64 =
+    gku_ptx.ptx_kernel_name(idx)
+
+fn sm90_unified_ptx_total_bytes() cap(io) -> u64 =
+    gku_ptx.ptx_total_bytes()
+
+fn sm90_blob_has(hay: u64, hlen: u64, needle: u64) cap(io) -> u32 =
+    let nlen: u64 = 0
+    loop {
+        if ptr_read_u8(needle + nlen) == 0 or nlen >= 128 { break }
+        nlen = nlen + 1
+    }
+    if nlen == 0 or nlen > hlen { return 0 }
+    let i: u64 = 0
+    loop {
+        if i + nlen > hlen { break }
+        let ok: u32 = 1
+        let j: u64 = 0
+        loop {
+            if j >= nlen { break }
+            if ptr_read_u8(hay + i + j) != ptr_read_u8(needle + j) { ok = 0; break }
+            j = j + 1
+        }
+        if ok == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+// Structurally validate all 6 compiler-emitted `with GPU(ptx, sm_90a)` blobs
+// (headers `.version 8.4`, `.target sm_90a`, `.address_size 64`, `.visible .entry`,
+// `ret;`, and balanced braces). Returns 0 on PASS.
+fn sm90_validate_unified_blobs() cap(io) -> u32 =
+    let cnt: u32 = gku_ptx.ptx_kernel_count()
+    let idx: u32 = 0
+    loop {
+        if idx >= cnt { break }
+        let p: u64 = gku_ptx.ptx_blob_ptr(idx)
+        let n: u64 = gku_ptx.ptx_blob_len(idx)
+        if p == 0 or n < 120 { return 10 + idx }
+        if sm90_blob_has(p, n, ".version 8.4") == 0 { return 20 + idx }
+        if sm90_blob_has(p, n, ".target sm_90a") == 0 { return 30 + idx }
+        if sm90_blob_has(p, n, ".address_size 64") == 0 { return 40 + idx }
+        if sm90_blob_has(p, n, ".visible .entry ") == 0 { return 50 + idx }
+        if sm90_blob_has(p, n, "ret;") == 0 { return 60 + idx }
+        let depth: i32 = 0
+        let bi: u64 = 0
+        loop {
+            if bi >= n { break }
+            let ch: u8 = ptr_read_u8(p + bi)
+            if ch == 123 { depth = depth + 1 }
+            else if ch == 125 {
+                depth = depth - 1
+                if depth < 0 { return 70 + idx }
+            }
+            bi = bi + 1
+        }
+        if depth != 0 { return 80 + idx }
+        idx = idx + 1
+    }
+    0
+
+// Load any compiler-compiled `with GPU(ptx, sm_90a)` blob directly into the
+// active NVIDIA CUDA context via `cuModuleLoadData`. Cleanly returns 0 on CPU/iGPU.
+fn cug_load_unified_module(idx: u32) cap(io) -> u64 =
+    if cug_h[5] == 0 or cug_fp[8] == 0 { return 0 }
+    let p: u64 = gku_ptx.ptx_blob_ptr(idx)
+    if p == 0 { return 0 }
+    cug_sc[0] = 0
+    if sm90_cu_ok(ffi_invoke(cug_fp[8], ptr_of(cug_sc), p)) == 0 { return 0 }
+    cug_sc[0]

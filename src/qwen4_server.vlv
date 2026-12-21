@@ -1,0 +1,711 @@
+// ===========================================================================
+// Velvet-LLM Qwen4-35B-A3B OpenAI HTTP/SSE Server + Merkle WAL Metrics
+// (`src/qwen4_server.vlv` -> `build/velvet-qwen4`)
+// ---------------------------------------------------------------------------
+// Serves Qwen4-35B-A3B (40 hybrid layers: 30x Gated DeltaNet + 10x QSA +
+// 256-expert MoE + 4-stream Hyper-Connections + 20.5B N-gram Engram) over
+// OpenAI-compatible HTTP/1.1 + SSE streaming with live Prometheus `/metrics`
+// and crash-safe Merkle WAL audit logging (`--db-dir`).
+//
+// Usage:
+//   velvet-qwen4 <shard1.gguf> <shard2.gguf> [--serve] [--host 127.0.0.1]
+//                [--port 18080] [--threads 14] [--max-ctx 8192]
+//                [--db-dir /tmp/velvet_opencode_db] [--thinking]
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "src/io_util.vlv"
+include "src/gguf.vlv"
+include "src/tokenizer.vlv"
+include "src/paged_kv_proof.vlv"
+include "src/paged_kv.vlv"
+include "src/threadpool.vlv"
+include "src/kernels_cpu.vlv"
+include "src/quant_ext.vlv"
+include "src/qwen4_moe.vlv"
+include "src/qwen4_fused.vlv"
+include "src/http_server.vlv"
+include "src/kv_store_db.vlv"
+
+state qs_s1:          [u8; 512].align(64)
+state qs_s2:          [u8; 512].align(64)
+state qs_host:        [u8; 64].align(64)
+state qs_db_dir:      [u8; 512].align(64)
+state qs_arg:         [u8; 512].align(64)
+state qs_prompt_buf:  [u8; 131072].align(64)
+state qs_ptoks:       [u32; 32768].align(64)
+state qs_gtoks:       [u32; 2048].align(64)
+state qs_fed_toks:    [u32; 32768].align(64)
+state qs_fed_meta:    [u64; 4].align(64)    // [0]=fed_len, [1]=fed_tenant, [2]=prefix_hits_total
+state qs_snap0_toks:  [u32; 32768].align(64) // Slot 0: prompt-end exact snapshot tokens
+state qs_snap1_toks:  [u32; 32768].align(64) // Slot 1: shared system-prefix snapshot tokens
+state qs_snap_info:   [u64; 8].align(64)     // [0]=s0_len,[1]=s0_ten,[2]=s0_tok,[3]=s1_len,[4]=s1_ten,[5]=snap_hits,[6]=spec_acc,[7]=spec_dr
+state qs_prev_h:      [f32; 8192].align(64)  // Saved trunk h for MTP KV sync on N-gram steps
+state qs_tok_dec:     [u8; 512].align(64)
+state qs_full_out:    [u8; 65536].align(64)
+state qs_proc:        [u8; 4096].align(64)
+
+const QS_MODEL_ID:    [u8] = "Qwen4-35B-A3B"
+const QS_THINK_OFF:   [u8] = "<think></think>"
+const QS_THINK_ON:    [u8] = "<think>"
+const QS_PROC_STATUS: [u8] = "/proc/self/status\0"
+const QS_K_HWM:       [u8] = "VmHWM:"
+
+const QS_F_SERVE:     [u8] = "--serve"
+const QS_F_HOST:      [u8] = "--host"
+const QS_F_PORT:      [u8] = "--port"
+const QS_F_THREADS:   [u8] = "--threads"
+const QS_F_MAXCTX:    [u8] = "--max-ctx"
+const QS_F_DBDIR:     [u8] = "--db-dir"
+const QS_F_THINKING:  [u8] = "--thinking"
+const QS_F_SPEC:      [u8] = "--speculate"
+const QS_F_NOSPEC:    [u8] = "--no-speculate"
+const QS_F_MAXREQS:   [u8] = "--max-requests"
+
+const QS_READY_1:     [u8] = "VELVET_QWEN4_SERVER_READY model=Qwen4-35B-A3B port="
+const QS_READY_2:     [u8] = " threads="
+const QS_READY_3:     [u8] = " max_ctx="
+const QS_READY_4:     [u8] = " cold_start_ms="
+const QS_READY_5:     [u8] = " rss_mb="
+const QS_READY_6:     [u8] = " wal_frames="
+const QS_READY_7:     [u8] = " speculate="
+
+const QS_LOG_REQ:     [u8] = "[QWEN4 REQ #"
+const QS_LOG_START:   [u8] = "[QWEN4 START #"
+const QS_LOG_PFPROG:  [u8] = "  prefill "
+const QS_LOG_SLASH:   [u8] = "/"
+const QS_LOG_TEN:     [u8] = "] tenant="
+const QS_LOG_STR:     [u8] = " stream="
+const QS_LOG_PTOK:    [u8] = " prompt_toks="
+const QS_LOG_REU:     [u8] = " reused="
+const QS_LOG_GEN:     [u8] = " gen="
+const QS_LOG_PFMS:    [u8] = " pf_ms="
+const QS_LOG_DTPS:    [u8] = " dec_tps="
+const QS_LOG_SPEC:    [u8] = " spec_acc="
+const QS_LOG_RSS:     [u8] = " rss_mb="
+const QS_LOG_DOT:     [u8] = "."
+const QS_ERR_LOAD:    [u8] = "QWEN4_SERVER_LOAD_ERR rc="
+const QS_ERR_BIND:    [u8] = "QWEN4_SERVER_BIND_ERR rc="
+
+fn qs_parse_u64(p: u64, n: u64) cap(io) -> u64 =
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 = u8(ptr_read_u8(p + i))
+        if b < 48 or b > 57 { break }
+        v = v * 10 + u64(b - 48)
+        i = i + 1
+    }
+    v
+
+fn qs_parse_ipv4(p: u64, n: u64) cap(io) -> u32 =
+    let res: u32 = 0
+    let oct: u32 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 = u8(ptr_read_u8(p + i))
+        if b == 46 {
+            res = (res << 8) | (oct & 255)
+            oct = 0
+        } else if b >= 48 and b <= 57 {
+            oct = oct * 10 + u32(b - 48)
+        }
+        i = i + 1
+    }
+    (res << 8) | (oct & 255)
+
+fn qs_copy(dst: u64, src: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    n
+
+fn qs_rss_mb() cap(io) -> u64 =
+    let fd: i64 = sys_open_file(ptr_of(QS_PROC_STATUS), 0, 0)
+    if fd < 0 { return 0 }
+    let nr: i64 = sys_read_buf(fd, ptr_of(qs_proc), 0, 4095)
+    _ = sys_close(fd)
+    if nr <= 0 { return 0 }
+    let n: u64 = u64(nr)
+    let p: u64 = ptr_of(qs_proc)
+    let i: u64 = 0
+    loop {
+        if i + 6 >= n { break }
+        if mem_eq(p + i, ptr_of(QS_K_HWM), 6) == 1 {
+            let j: u64 = i + 6
+            loop {
+                if j >= n { break }
+                let b: u8 = u8(ptr_read_u8(p + j))
+                if b >= 48 and b <= 57 { break }
+                j = j + 1
+            }
+            return qs_parse_u64(p + j, n - j) / 1024
+        }
+        i = i + 1
+    }
+    0
+
+fn qs_put_fixed2(val_x100: u64) cap(io) -> u64 =
+    _ = io_put_u64(val_x100 / 100)
+    _ = io_put_bytes(ptr_of(QS_LOG_DOT), 1)
+    let fr: u64 = val_x100 % 100
+    if fr < 10 { _ = io_putc(48) }
+    _ = io_put_u64(fr)
+    0
+
+fn qs_tok_prefix_eq(a_ptr: u64, b_ptr: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u32(a_ptr + (i << 2)) != ptr_read_u32(b_ptr + (i << 2)) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn qs_copy_u32s(dst: u64, src: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u32(dst + (i << 2), u64(ptr_read_u32(src + (i << 2))))
+        i = i + 1
+    }
+    n
+
+// Find end of first system/prefix block (`<|im_end|>` = 248046 + optional `\n` = 198) for Slot 1 snapshot
+fn qs_find_sys_boundary(ptoks: u64, n_ptoks: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i + 8 >= n_ptoks { break }
+        if u64(ptr_read_u32(ptoks + (i << 2))) == 248046 {
+            let bnd: u64 = i + 1
+            if bnd + 8 < n_ptoks and u64(ptr_read_u32(ptoks + (bnd << 2))) == 198 {
+                bnd = bnd + 1
+            }
+            if bnd >= 16 and bnd + 8 < n_ptoks { return bnd }
+            return 0
+        }
+        i = i + 1
+    }
+    0
+
+fn qs_prefill_range(start_pi: u64, end_pi: u64, total_n: u64, want_logits: u64, speculate: u64) cap(io) -> u64 =
+    let logits_p: u64 = 0
+    let pi: u64 = start_pi
+    loop {
+        if pi >= end_pi { break }
+        let rem: u64 = end_pi - pi
+        let b: u64 = if rem > 512 { 512 } else { rem }
+        let is_last: u64 = if want_logits == 1 and pi + b == end_pi { 1 } else { 0 }
+        let pos0: u64 = q4_seq_pos[0]
+        if speculate == 1 and q4_mtp_w[9] == 1 and pos0 >= 1 {
+            _ = q4_mtp_kv_only(u64(qs_ptoks[pi]), ptr_of(q4_mtp_h), pos0 - 1)
+        }
+        logits_p = q4_forward_batch(ptr_of(qs_ptoks) + (pi << 2), b, is_last)
+        if speculate == 1 and q4_mtp_w[9] == 1 and b >= 2 {
+            _ = q4_mtp_prefill_kv_from_batch(ptr_of(qs_ptoks) + (pi << 2), pos0, b, 0)
+        }
+        let k: u64 = 0
+        loop {
+            if k >= b { break }
+            if qs_fed_meta[0] < 32768 {
+                qs_fed_toks[qs_fed_meta[0]] = qs_ptoks[pi + k]
+                qs_fed_meta[0] = qs_fed_meta[0] + 1
+            }
+            k = k + 1
+        }
+        if pi + b < total_n {
+            _ = io_put_bytes(ptr_of(QS_LOG_PFPROG), QS_LOG_PFPROG.len)
+            _ = io_put_u64(pi + b)
+            _ = io_put_bytes(ptr_of(QS_LOG_SLASH), 1)
+            _ = io_put_u64(total_n)
+            _ = io_nl()
+            _ = io_flush()
+        }
+        _ = http_listen_and_step(0)
+        pi = pi + b
+    }
+    logits_p
+
+fn qs_serve_one_conn(hs: u64, max_ctx: u64, thinking: u64, has_db: u64, speculate: u64) cap(io) -> u64 =
+    let fd: i64 = http_conn_fd[hs]
+    let req_id: u64 = http_req_id[hs]
+    let route: u64 = u64(http_req_route[hs])
+    let is_chat: u64 = if route == 5 { 1 } else { 0 }
+    let is_stream: u64 = u64(http_req_stream[hs])
+    let tenant: u64 = http_req_tenant[hs]
+    let max_toks_req: u64 = u64(http_req_max_tokens[hs])
+    let max_gen: u64 = if max_toks_req == 0 { 512 } else if max_toks_req > 2048 { 2048 } else { max_toks_req }
+
+    let p_src: u64 = http_req_prompt_ptr(hs)
+    let p_len: u64 = u64(http_req_prompt_len[hs])
+    let pb: u64 = ptr_of(qs_prompt_buf)
+    let clen: u64 = if p_len > 130000 { 130000 } else { p_len }
+    _ = qs_copy(pb, p_src, clen)
+    if is_chat == 1 {
+        if thinking == 1 {
+            clen = clen + qs_copy(pb + clen, ptr_of(QS_THINK_ON), QS_THINK_ON.len)
+        } else {
+            clen = clen + qs_copy(pb + clen, ptr_of(QS_THINK_OFF), QS_THINK_OFF.len)
+        }
+    }
+
+    let n_ptoks: u64 = tok_encode(pb, clen, ptr_of(qs_ptoks), max_ctx - 2, 0)
+    if n_ptoks == 0 {
+        _ = http_write_json_resp(fd, req_id, is_chat, ptr_of(QS_MODEL_ID), QS_MODEL_ID.len, ptr_of(qs_full_out), 0, 0, 0, 0)
+        _ = http_conn_finish_req(hs)
+        return 0
+    }
+
+    // Tenant-isolated 2-Slot Prompt Snapshot & Longest-Prefix State Reuse!
+    //   1. Exact match on Slot 0 (prompt-end snapshot): 100% reuse, ~4 ms warm TTFT!
+    //   2. Live strict extension (`qs_fed_toks`): 0 restore cost!
+    //   3. Strict extension of Slot 0 (prompt-end): restore Slot 0, prefill suffix!
+    //   4. Strict extension of Slot 1 (shared system prompt): restore Slot 1, prefill user turn!
+    //   5. Cold/divergent or different tenant: full reset + invalidate snapshots!
+    let t_pf0: u64 = now_ns()
+    let start_pi: u64 = 0
+    let exact_hit: u64 = 0
+    let snap_next_tok: u64 = 0
+    let fed_n: u64 = qs_fed_meta[0]
+    let s0_len: u64 = qs_snap_info[0]
+    let s1_len: u64 = qs_snap_info[3]
+
+    if tenant == qs_snap_info[1] and s0_len > 0 and n_ptoks == s0_len and n_ptoks < max_ctx - 8 {
+        if qs_tok_prefix_eq(ptr_of(qs_ptoks), ptr_of(qs_snap0_toks), s0_len) == 1 {
+            snap_next_tok = q4_snap_restore(0)
+            _ = qs_copy_u32s(ptr_of(qs_fed_toks), ptr_of(qs_ptoks), s0_len)
+            qs_fed_meta[0] = s0_len
+            qs_fed_meta[1] = tenant
+            start_pi = n_ptoks
+            exact_hit = 1
+            qs_snap_info[5] = qs_snap_info[5] + 1
+        }
+    }
+    if exact_hit == 0 and tenant == qs_fed_meta[1] and fed_n > 0 and n_ptoks > fed_n and n_ptoks < max_ctx - 8 {
+        if qs_tok_prefix_eq(ptr_of(qs_ptoks), ptr_of(qs_fed_toks), fed_n) == 1 {
+            start_pi = fed_n
+        }
+    }
+    if exact_hit == 0 and start_pi == 0 and tenant == qs_snap_info[1] and s0_len > 0 and n_ptoks > s0_len and n_ptoks < max_ctx - 8 {
+        if qs_tok_prefix_eq(ptr_of(qs_ptoks), ptr_of(qs_snap0_toks), s0_len) == 1 {
+            _ = q4_snap_restore(0)
+            _ = qs_copy_u32s(ptr_of(qs_fed_toks), ptr_of(qs_ptoks), s0_len)
+            qs_fed_meta[0] = s0_len
+            qs_fed_meta[1] = tenant
+            start_pi = s0_len
+            qs_snap_info[5] = qs_snap_info[5] + 1
+        }
+    }
+    if exact_hit == 0 and start_pi == 0 and tenant == qs_snap_info[4] and s1_len > 0 and n_ptoks > s1_len and n_ptoks < max_ctx - 8 {
+        if qs_tok_prefix_eq(ptr_of(qs_ptoks), ptr_of(qs_snap1_toks), s1_len) == 1 {
+            _ = q4_snap_restore(1)
+            // Slot 0 will be overwritten at positions >= s1_len, so invalidate Slot 0
+            qs_snap_info[0] = 0
+            q4_snap_meta[0] = 0
+            _ = qs_copy_u32s(ptr_of(qs_fed_toks), ptr_of(qs_ptoks), s1_len)
+            qs_fed_meta[0] = s1_len
+            qs_fed_meta[1] = tenant
+            start_pi = s1_len
+            qs_snap_info[5] = qs_snap_info[5] + 1
+        }
+    }
+    if exact_hit == 0 and start_pi == 0 {
+        _ = q4_reset_state()
+        _ = q4_snap_invalidate_all()
+        qs_fed_meta[0] = 0
+        qs_fed_meta[1] = tenant
+        qs_snap_info[0] = 0
+        qs_snap_info[3] = 0
+    }
+
+    let reused_blks: u64 = start_pi / 16
+    if reused_blks > 0 {
+        qs_fed_meta[2] = qs_fed_meta[2] + reused_blks
+        kv_cfg[6] = qs_fed_meta[2]
+    }
+
+    // Print live start line immediately so user sees request + prompt size before prefill finishes
+    _ = io_put_bytes(ptr_of(QS_LOG_START), QS_LOG_START.len)
+    _ = io_put_u64(req_id)
+    _ = io_put_bytes(ptr_of(QS_LOG_TEN), QS_LOG_TEN.len)
+    _ = io_put_u64(tenant)
+    _ = io_put_bytes(ptr_of(QS_LOG_PTOK), QS_LOG_PTOK.len)
+    _ = io_put_u64(n_ptoks)
+    _ = io_put_bytes(ptr_of(QS_LOG_REU), QS_LOG_REU.len)
+    _ = io_put_u64(start_pi)
+    _ = io_nl()
+    _ = io_flush()
+
+    // Prefill new prompt tokens via B<=512 batched GEMM (or 0 ms on exact Slot 0 hit!)
+    let vocab: u64 = q4_cfg[5]
+    let eos_id: u64 = q4_cfg[35]
+    let next_tok: u64 = snap_next_tok
+    if exact_hit == 0 {
+        let logits_p: u64 = 0
+        let sys_bnd: u64 = if start_pi == 0 { qs_find_sys_boundary(ptr_of(qs_ptoks), n_ptoks) } else { 0 }
+        if sys_bnd > 0 and sys_bnd < n_ptoks {
+            _ = qs_prefill_range(0, sys_bnd, n_ptoks, 0, speculate)
+            _ = q4_snap_save(1, 0)
+            _ = qs_copy_u32s(ptr_of(qs_snap1_toks), ptr_of(qs_ptoks), sys_bnd)
+            qs_snap_info[3] = sys_bnd
+            qs_snap_info[4] = tenant
+            logits_p = qs_prefill_range(sys_bnd, n_ptoks, n_ptoks, 1, speculate)
+        } else {
+            logits_p = qs_prefill_range(start_pi, n_ptoks, n_ptoks, 1, speculate)
+        }
+        next_tok = sample_argmax(logits_p, vocab)
+        // Save prompt-end snapshot into Slot 0 for instant warm-repeat TTFT!
+        if n_ptoks < max_ctx - 8 and n_ptoks < 32768 {
+            _ = q4_snap_save(0, next_tok)
+            _ = qs_copy_u32s(ptr_of(qs_snap0_toks), ptr_of(qs_ptoks), n_ptoks)
+            qs_snap_info[0] = n_ptoks
+            qs_snap_info[1] = tenant
+            qs_snap_info[2] = next_tok
+        }
+    }
+    let t_pf1: u64 = now_ns()
+    let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
+    _ = http_record_step_ns(pf_ns)
+
+    // Update KV usage gauges for Prometheus /metrics
+    let used_blks: u64 = (qs_fed_meta[0] + 15) / 16
+    let tot_blks: u64 = max_ctx / 16
+    kv_cfg[0] = tot_blks
+    kv_cfg[1] = used_blks
+    kv_cfg[2] = if tot_blks > used_blks { tot_blks - used_blks } else { 0 }
+    kv_cfg[3] = 0
+
+    if is_stream == 1 {
+        _ = http_write_sse_headers(fd)
+    }
+
+    let n_gen: u64 = 0
+    let out_len: u64 = 0
+    let hit_len: u64 = 0
+    let req_acc: u64 = 0
+    let req_dr: u64 = 0
+    buf d_toks: [u32; 8]
+    buf v_in:   [u32; 8]
+    buf v_out:  [u32; 8]
+    let t_dc0: u64 = now_ns()
+
+    loop {
+        if n_gen >= max_gen or qs_fed_meta[0] + 2 >= max_ctx {
+            hit_len = 1
+            break
+        }
+        if next_tok == eos_id or next_tok == 248044 or next_tok == 248046 {
+            break
+        }
+        qs_gtoks[n_gen] = u32(next_tok)
+        n_gen = n_gen + 1
+        _ = http_record_tokens(1)
+
+        let dlen: u64 = tok_decode(ptr_of(qs_gtoks) + ((n_gen - 1) << 2), 1, ptr_of(qs_tok_dec), 512)
+        if dlen > 0 {
+            if out_len + dlen < 65500 {
+                _ = qs_copy(ptr_of(qs_full_out) + out_len, ptr_of(qs_tok_dec), dlen)
+                out_len = out_len + dlen
+            }
+            if is_stream == 1 {
+                _ = http_write_sse_token(fd, req_id, is_chat, ptr_of(QS_MODEL_ID), QS_MODEL_ID.len, ptr_of(qs_tok_dec), dlen)
+            }
+        }
+        if http_check_stop_seqs(hs, ptr_of(qs_full_out), out_len) >= 0 {
+            break
+        }
+        if n_gen >= max_gen or qs_fed_meta[0] + 2 >= max_ctx {
+            hit_len = 1
+            break
+        }
+
+        // Lossless Hybrid Speculative Decode (Zero-cost N-gram + Native Qwen4 MTP blk.40!)
+        let did_spec: u64 = 0
+        if speculate == 1 and qs_fed_meta[0] + 8 < max_ctx and qs_fed_meta[0] + 8 < 32768 {
+            let rem_g: u64 = max_gen - n_gen
+            let k_lim: u64 = if rem_g > 5 { 5 } else { rem_g }
+            // Temporarily place `next_tok` at tail of `qs_fed_toks` for N-gram lookup
+            let hlen_now: u64 = qs_fed_meta[0]
+            qs_fed_toks[hlen_now] = u32(next_tok)
+            let d_res: u64 = q4_draft_hybrid(ptr_of(qs_fed_toks), hlen_now + 1, next_tok, k_lim, eos_id, ptr_of(d_toks))
+            let kd: u64 = d_res >> 1
+            let used_mtp: u64 = d_res & 1
+            if kd > 0 {
+                did_spec = 1
+                let pos0: u64 = q4_seq_pos[0]
+                if used_mtp == 0 {
+                    _ = q4_memcpy_avx2(ptr_of(qs_prev_h), ptr_of(q4_mtp_h), q4_cfg[14] << 2)
+                }
+                v_in[0] = u32(next_tok)
+                let di: u64 = 0
+                loop {
+                    if di >= kd { break }
+                    v_in[1 + di] = d_toks[di]
+                    di = di + 1
+                }
+                let t_s0: u64 = now_ns()
+                _ = q4_forward_batch_spec(ptr_of(v_in), kd + 1, ptr_of(v_out))
+                let n_acc: u64 = 0
+                loop {
+                    if n_acc >= kd { break }
+                    if v_out[n_acc] != d_toks[n_acc] { break }
+                    n_acc = n_acc + 1
+                }
+                _ = q4_spec_commit(1 + n_acc)
+                _ = q4_mtp_sync_kv_committed(ptr_of(v_in), pos0, n_acc, used_mtp, ptr_of(qs_prev_h))
+                let t_s1: u64 = now_ns()
+                _ = http_record_step_ns(if t_s1 > t_s0 { t_s1 - t_s0 } else { 1 })
+
+                req_dr = req_dr + kd
+                req_acc = req_acc + n_acc
+                qs_snap_info[6] = qs_snap_info[6] + n_acc
+                qs_snap_info[7] = qs_snap_info[7] + kd
+
+                // Record all `1 + n_acc` committed tokens in `qs_fed_toks`
+                let ci: u64 = 0
+                loop {
+                    if ci >= 1 + n_acc { break }
+                    if qs_fed_meta[0] < 32768 {
+                        qs_fed_toks[qs_fed_meta[0]] = v_in[ci]
+                        qs_fed_meta[0] = qs_fed_meta[0] + 1
+                    }
+                    ci = ci + 1
+                }
+
+                // Stream all accepted draft tokens immediately!
+                let ai: u64 = 0
+                let stop_now: u64 = 0
+                loop {
+                    if ai >= n_acc or n_gen >= max_gen { break }
+                    let dt: u64 = u64(d_toks[ai])
+                    if dt == eos_id or dt == 248044 or dt == 248046 {
+                        stop_now = 1; break
+                    }
+                    qs_gtoks[n_gen] = u32(dt)
+                    n_gen = n_gen + 1
+                    _ = http_record_tokens(1)
+                    let adlen: u64 = tok_decode(ptr_of(qs_gtoks) + ((n_gen - 1) << 2), 1, ptr_of(qs_tok_dec), 512)
+                    if adlen > 0 {
+                        if out_len + adlen < 65500 {
+                            _ = qs_copy(ptr_of(qs_full_out) + out_len, ptr_of(qs_tok_dec), adlen)
+                            out_len = out_len + adlen
+                        }
+                        if is_stream == 1 {
+                            _ = http_write_sse_token(fd, req_id, is_chat, ptr_of(QS_MODEL_ID), QS_MODEL_ID.len, ptr_of(qs_tok_dec), adlen)
+                        }
+                    }
+                    if http_check_stop_seqs(hs, ptr_of(qs_full_out), out_len) >= 0 {
+                        stop_now = 1; break
+                    }
+                    ai = ai + 1
+                }
+                _ = http_listen_and_step(0)
+                if stop_now == 1 { break }
+                if n_gen >= max_gen { hit_len = 1; break }
+                next_tok = u64(v_out[n_acc])
+            }
+        }
+        if did_spec == 0 {
+            let t_s0: u64 = now_ns()
+            let pos_b1: u64 = q4_seq_pos[0]
+            if speculate == 1 and q4_mtp_w[9] == 1 and pos_b1 >= 1 {
+                _ = q4_mtp_kv_only(next_tok, ptr_of(q4_mtp_h), pos_b1 - 1)
+            }
+            let logits_p: u64 = q4_forward_token(next_tok, 1)
+            let t_s1: u64 = now_ns()
+            _ = http_record_step_ns(if t_s1 > t_s0 { t_s1 - t_s0 } else { 1 })
+            if qs_fed_meta[0] < 32768 {
+                qs_fed_toks[qs_fed_meta[0]] = u32(next_tok)
+                qs_fed_meta[0] = qs_fed_meta[0] + 1
+            }
+            _ = http_listen_and_step(0)
+            next_tok = sample_argmax(logits_p, vocab)
+        }
+    }
+
+    let t_dc1: u64 = now_ns()
+    let dc_ns: u64 = if t_dc1 > t_dc0 { t_dc1 - t_dc0 } else { 1 }
+    let dc_steps: u64 = if n_gen > 1 { n_gen - 1 } else { 1 }
+    let dc_tps_x100: u64 = (dc_steps * 100000000000) / dc_ns
+
+    if is_stream == 1 {
+        let inc_u: u64 = http_req_include_usage(hs)
+        if inc_u == 1 {
+            _ = http_write_sse_finish(fd, req_id, is_chat, ptr_of(QS_MODEL_ID), QS_MODEL_ID.len, hit_len)
+            _ = http_write_sse_usage(fd, req_id, is_chat, ptr_of(QS_MODEL_ID), QS_MODEL_ID.len, n_ptoks, n_gen)
+            _ = http_write_sse_final_done(fd)
+        } else {
+            _ = http_write_sse_done(fd, req_id, is_chat, ptr_of(QS_MODEL_ID), QS_MODEL_ID.len, hit_len)
+        }
+        _ = http_conn_close(hs)
+    } else {
+        _ = http_write_json_resp(fd, req_id, is_chat, ptr_of(QS_MODEL_ID), QS_MODEL_ID.len, ptr_of(qs_full_out), out_len, n_ptoks, n_gen, hit_len)
+        _ = http_conn_finish_req(hs)
+    }
+
+    if has_db == 1 {
+        _ = kvdb_append_audit(tenant, n_ptoks, n_gen, reused_blks)
+    }
+
+    // Live execution trace in server pane!
+    _ = io_put_bytes(ptr_of(QS_LOG_REQ), QS_LOG_REQ.len)
+    _ = io_put_u64(req_id)
+    _ = io_put_bytes(ptr_of(QS_LOG_TEN), QS_LOG_TEN.len)
+    _ = io_put_u64(tenant)
+    _ = io_put_bytes(ptr_of(QS_LOG_STR), QS_LOG_STR.len)
+    _ = io_put_u64(is_stream)
+    _ = io_put_bytes(ptr_of(QS_LOG_PTOK), QS_LOG_PTOK.len)
+    _ = io_put_u64(n_ptoks)
+    _ = io_put_bytes(ptr_of(QS_LOG_REU), QS_LOG_REU.len)
+    _ = io_put_u64(start_pi)
+    _ = io_put_bytes(ptr_of(QS_LOG_GEN), QS_LOG_GEN.len)
+    _ = io_put_u64(n_gen)
+    _ = io_put_bytes(ptr_of(QS_LOG_PFMS), QS_LOG_PFMS.len)
+    _ = io_put_u64(pf_ns / 1000000)
+    _ = io_put_bytes(ptr_of(QS_LOG_DTPS), QS_LOG_DTPS.len)
+    _ = qs_put_fixed2(dc_tps_x100)
+    _ = io_put_bytes(ptr_of(QS_LOG_SPEC), QS_LOG_SPEC.len)
+    _ = io_put_u64(req_acc)
+    _ = io_put_bytes(ptr_of(QS_LOG_SLASH), 1)
+    _ = io_put_u64(req_dr)
+    _ = io_put_bytes(ptr_of(QS_LOG_RSS), QS_LOG_RSS.len)
+    _ = io_put_u64(qs_rss_mb())
+    _ = io_nl()
+    _ = io_flush()
+    1
+
+fn main() cap(io) -> i64 =
+    qs_s1[0] = 0
+    qs_s2[0] = 0
+    qs_db_dir[0] = 0
+    let db_len: u64 = 0
+    let ip_u32: u32 = 2130706433  // 127.0.0.1 in host byte order (0x7F000001)
+    let port: u64 = 18080
+    let n_threads: u64 = 14
+    let max_ctx: u64 = 32768
+    let thinking: u64 = 0
+    let speculate: u64 = 1
+    let max_reqs: u64 = 0
+
+    let ai: u64 = 1
+    loop {
+        let al_i: i64 = sys_argv_copy(ai, qs_arg, 510)
+        if al_i <= 0 { break }
+        let al: u64 = u64(al_i)
+        if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_SERVE), QS_F_SERVE.len) == 1 {
+            // default mode is serve
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_THINKING), QS_F_THINKING.len) == 1 {
+            thinking = 1
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_SPEC), QS_F_SPEC.len) == 1 {
+            speculate = 1
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_NOSPEC), QS_F_NOSPEC.len) == 1 {
+            speculate = 0
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_HOST), QS_F_HOST.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, qs_host, 62)
+            if vl > 0 { ip_u32 = qs_parse_ipv4(ptr_of(qs_host), u64(vl)) }
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_PORT), QS_F_PORT.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, qs_arg, 64)
+            if vl > 0 { port = qs_parse_u64(ptr_of(qs_arg), u64(vl)) }
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_THREADS), QS_F_THREADS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, qs_arg, 64)
+            if vl > 0 { n_threads = qs_parse_u64(ptr_of(qs_arg), u64(vl)) }
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_MAXCTX), QS_F_MAXCTX.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, qs_arg, 64)
+            if vl > 0 { max_ctx = qs_parse_u64(ptr_of(qs_arg), u64(vl)) }
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_MAXREQS), QS_F_MAXREQS.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, qs_arg, 64)
+            if vl > 0 { max_reqs = qs_parse_u64(ptr_of(qs_arg), u64(vl)) }
+        } else if gguf_str_eq(ptr_of(qs_arg), al, ptr_of(QS_F_DBDIR), QS_F_DBDIR.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, qs_db_dir, 510)
+            if vl > 0 { db_len = u64(vl); qs_db_dir[db_len] = 0 }
+        } else if qs_s1[0] == 0 {
+            _ = qs_copy(ptr_of(qs_s1), ptr_of(qs_arg), al)
+            qs_s1[al] = 0
+        } else if qs_s2[0] == 0 {
+            _ = qs_copy(ptr_of(qs_s2), ptr_of(qs_arg), al)
+            qs_s2[al] = 0
+        }
+        ai = ai + 1
+    }
+
+    if max_ctx > 32768 { max_ctx = 32768 }
+    if max_ctx < 512 { max_ctx = 512 }
+
+    let lrc: i64 = q4_load(ptr_of(qs_s1), ptr_of(qs_s2), n_threads, max_ctx)
+    if lrc < 0 {
+        _ = io_put_bytes(ptr_of(QS_ERR_LOAD), QS_ERR_LOAD.len)
+        _ = io_put_i64(lrc)
+        _ = io_nl()
+        _ = io_flush()
+        return 1
+    }
+    max_ctx = q4_cfg[32]
+
+    let has_db: u64 = 0
+    if db_len > 0 {
+        if kvdb_open(ptr_of(qs_db_dir), db_len) == 0 { has_db = 1 }
+    }
+
+    _ = http_set_model_name(ptr_of(QS_MODEL_ID), QS_MODEL_ID.len)
+    let brc: i64 = http_server_init(ip_u32, port)
+    if brc < 0 {
+        _ = io_put_bytes(ptr_of(QS_ERR_BIND), QS_ERR_BIND.len)
+        _ = io_put_i64(brc)
+        _ = io_nl()
+        _ = io_flush()
+        return 2
+    }
+
+    kv_cfg[0] = max_ctx / 16
+    kv_cfg[1] = 0
+    kv_cfg[2] = max_ctx / 16
+    kv_cfg[3] = 0
+    kv_cfg[6] = 0
+
+    _ = io_put_bytes(ptr_of(QS_READY_1), QS_READY_1.len)
+    _ = io_put_u64(u64(http_srv[2]))
+    _ = io_put_bytes(ptr_of(QS_READY_2), QS_READY_2.len)
+    _ = io_put_u64(n_threads)
+    _ = io_put_bytes(ptr_of(QS_READY_3), QS_READY_3.len)
+    _ = io_put_u64(max_ctx)
+    _ = io_put_bytes(ptr_of(QS_READY_4), QS_READY_4.len)
+    _ = io_put_u64(q4_cfg[34] / 1000000)
+    _ = io_put_bytes(ptr_of(QS_READY_5), QS_READY_5.len)
+    _ = io_put_u64(qs_rss_mb())
+    _ = io_put_bytes(ptr_of(QS_READY_6), QS_READY_6.len)
+    _ = io_put_u64(kvdb_st[10])
+    _ = io_put_bytes(ptr_of(QS_READY_7), QS_READY_7.len)
+    _ = io_put_u64(speculate)
+    _ = io_nl()
+    _ = io_flush()
+
+    let served: u64 = 0
+    loop {
+        _ = http_listen_and_step(20)
+        loop {
+            let hs: i64 = http_pop_ready_conn()
+            if hs < 0 { break }
+            _ = qs_serve_one_conn(u64(hs), max_ctx, thinking, has_db, speculate)
+            served = served + 1
+            if max_reqs > 0 and served >= max_reqs { break }
+        }
+        if max_reqs > 0 and served >= max_reqs { break }
+    }
+
+    _ = http_server_close()
+    if has_db == 1 { _ = kvdb_close() }
+    _ = q4_close()
+    0

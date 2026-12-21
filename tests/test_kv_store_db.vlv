@@ -44,6 +44,19 @@ fn fail(code: i64) cap(io) -> i64 =
 fn main() cap(io) -> i64 =
     _ = io_put_bytes(ptr_of(S_HDR), S_HDR.len)
 
+    // Verify Stage 23 typed struct layouts (`@sizeof(WalAuditFrame) == 64`, `@sizeof(L2KvBlockHdr) == 48`)
+    // and certified `wal_merkle_proof.vlv` gatekeepers
+    if @sizeof(WalAuditFrame) != 64 or @sizeof(L2KvBlockHdr) != 48 { return fail(-30) }
+    if @offset(WalAuditFrame, seq_no) != 8 or @offset(WalAuditFrame, prev_merkle) != 40
+       or @offset(WalAuditFrame, merkle_hash) != 48 or @offset(WalAuditFrame, frame_csum) != 56 { return fail(-31) }
+    if wal_proof_frame_offset(0, WAL_PROOF_MAX_FRAMES) != 0
+       or wal_proof_frame_offset(3, WAL_PROOF_MAX_FRAMES) != 192
+       or wal_proof_frame_offset(WAL_PROOF_MAX_FRAMES, WAL_PROOF_MAX_FRAMES) != WAL_PROOF_OOB_SENTINEL { return fail(-32) }
+    if wal_proof_chain_step(0, 1, KVDB_MERKLE_GENESIS, 12345) != 1
+       or wal_proof_chain_step(1, 1, KVDB_MERKLE_GENESIS, 12345) != 0 { return fail(-33) }
+    if wal_proof_crc_match(0xABCD, 0xABCD, KVDB_WAL_MAGIC_VER, KVDB_WAL_MAGIC_VER) != 1
+       or wal_proof_crc_match(0xABCD, 0xABCE, KVDB_WAL_MAGIC_VER, KVDB_WAL_MAGIC_VER) != 0 { return fail(-34) }
+
     // Start from clean directory
     _ = sys_unlink(ptr_of(T_WAL_F))
     _ = sys_unlink(ptr_of(T_L2_F))

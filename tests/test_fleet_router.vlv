@@ -29,6 +29,7 @@ include "src/io_util.vlv"
 include "src/paged_kv_proof.vlv"
 include "src/paged_kv.vlv"
 include "src/pd_disagg.vlv"
+include "src/router_proof.vlv"
 
 const S_HDR:    [u8] = "=== Velvet-LLM Tier 3 P/D Disaggregation & Fleet Router Test ===\n"
 const S_PASS:   [u8] = "FLEET_ROUTER_ALL_TESTS_PASS\n"
@@ -556,6 +557,17 @@ fn test_consistent_hash_ring() cap(io) -> i64 =
     let p_sel: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 1)
     let d_sel: i64 = fleet_ring_select(42, ptr_of(t_prompt_buf), plen, 2)
     if (p_sel != pf0 and p_sel != pf1) or (d_sel != dc0 and d_sel != dc1) { return -317 }
+
+    // 3F. Certified `router_proof.vlv` tenant isolation & healthy-backend bounds checks
+    let rk_a: u64 = router_proof_affinity_key(0x12345678, 101)
+    let rk_b: u64 = router_proof_affinity_key(0x12345678, 202)
+    if rk_a == rk_b or router_proof_key_matches_tenant(rk_a, 101) != 1
+       or router_proof_key_matches_tenant(rk_a, 202) != 0 { return -318 }
+    let rbe_ok: u64 = router_proof_select_backend(0x12345678, 101, 4, 15)
+    if rbe_ok >= 4 or router_proof_backend_ok(rbe_ok, 4, 15) != 1 { return -319 }
+    if router_proof_select_backend(0x12345678, 101, 4, 4) != 2 { return -320 }
+    if router_proof_select_backend(0x12345678, 101, 4, 0) != 4 { return -321 }
+    if router_proof_select_backend(0x12345678, 0, 4, 15) != 4 { return -322 }
 
     _ = io_put_cstr("  [3/3] Consistent-hash ring (256 vnodes/be): affinity=")
     _ = io_put_u64(aff_ok)

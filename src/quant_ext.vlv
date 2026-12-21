@@ -274,18 +274,16 @@ fn dequant_q4_k_row(w_ptr: u64, K: u64, out_f32: u64) cap(io) -> u64 =
     }
     0
 
-// Unrolled 100% Pure-VEX AVX-VNNI Q4_K dot-product (<=10 scalar locals!)
+// Unrolled 100% Pure-VEX AVX-VNNI Q4_K dot-product (bit-exact with gemm_q4_k_4tok/2tok!)
 fn dot_q4_k_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     buf sm: [u8; 16]
     let psm: u64 = ptr_of(sm)
     let p_f16: u64 = ptr_of(k_f16_lut)
     let p_u6: u64 = ptr_of(qext_u6_lut)
     let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let tot_acc: f32x8 = 0
-    let sb_acc: f32x8 = 0
-    let sb_min: f32x8 = 0
+    let vd: f32x8 = 0
+    let vdmin: f32x8 = 0
     let v0f: u8x32 = 0
     let vqs: u8x32 = 0
     let vq: u8x32 = 0
@@ -299,49 +297,26 @@ fn dot_q4_k_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     loop {
         if rem == 0 { break }
         _ = q4k_unpack_scales_mins(pw + 4, psm)
-        _ = simd_xor(sb_acc, sb_acc, sb_acc)
-        _ = simd_xor(sb_min, sb_min, sb_min)
+        _ = simd_bcast_f32(vd,    p_f16 + (u64(ptr_read_u16(pw)) << 2))
+        _ = simd_bcast_f32(vdmin, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
 
-        // Chunk 0 (subblocks 0, 1)
-        _ = simd_load(vqs, pw + 16)
-        _ = simd_and(vq, vqs, v0f); _ = simd_load(vx, px); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 0)) << 2)); _ = simd_bcast_f32(vdx, pxds); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 8)) << 2)); _ = simd_bcast_f32(vdx, pxds + 4); _ = simd_fma_f32(sb_min, vsc, vdx)
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_load(vx, px + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 1)) << 2)); _ = simd_bcast_f32(vdx, pxds + 16); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 9)) << 2)); _ = simd_bcast_f32(vdx, pxds + 20); _ = simd_fma_f32(sb_min, vsc, vdx)
+        let c: u64 = 0
+        loop {
+            if c >= 4 { break }
+            _ = simd_load(vqs, pw + 16 + (c << 5))
+            let s0: u64 = c << 1
+            let qoff: u64 = c << 6
+            let doff: u64 = c << 5
 
-        // Chunk 1 (subblocks 2, 3)
-        _ = simd_load(vqs, pw + 48)
-        _ = simd_and(vq, vqs, v0f); _ = simd_load(vx, px + 64); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 2)) << 2)); _ = simd_bcast_f32(vdx, pxds + 32); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 10)) << 2)); _ = simd_bcast_f32(vdx, pxds + 36); _ = simd_fma_f32(sb_min, vsc, vdx)
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_load(vx, px + 96); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 3)) << 2)); _ = simd_bcast_f32(vdx, pxds + 48); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 11)) << 2)); _ = simd_bcast_f32(vdx, pxds + 52); _ = simd_fma_f32(sb_min, vsc, vdx)
+            _ = simd_and(vq, vqs, v0f); _ = simd_load(vx, px + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 8 + s0)) << 2)); _ = simd_mul_f32(vsc, vsc, vdmin); _ = simd_bcast_f32(vdx, pxds + doff + 4); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + s0)) << 2)); _ = simd_mul_f32(vsc, vsc, vd); _ = simd_bcast_f32(vdx, pxds + doff); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
 
-        // Chunk 2 (subblocks 4, 5)
-        _ = simd_load(vqs, pw + 80)
-        _ = simd_and(vq, vqs, v0f); _ = simd_load(vx, px + 128); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 4)) << 2)); _ = simd_bcast_f32(vdx, pxds + 64); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 12)) << 2)); _ = simd_bcast_f32(vdx, pxds + 68); _ = simd_fma_f32(sb_min, vsc, vdx)
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_load(vx, px + 160); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 5)) << 2)); _ = simd_bcast_f32(vdx, pxds + 80); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 13)) << 2)); _ = simd_bcast_f32(vdx, pxds + 84); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        // Chunk 3 (subblocks 6, 7)
-        _ = simd_load(vqs, pw + 112)
-        _ = simd_and(vq, vqs, v0f); _ = simd_load(vx, px + 192); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 6)) << 2)); _ = simd_bcast_f32(vdx, pxds + 96); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 14)) << 2)); _ = simd_bcast_f32(vdx, pxds + 100); _ = simd_fma_f32(sb_min, vsc, vdx)
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_load(vx, px + 224); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 7)) << 2)); _ = simd_bcast_f32(vdx, pxds + 112); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 15)) << 2)); _ = simd_bcast_f32(vdx, pxds + 116); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        _ = simd_bcast_f32(vdx, p_f16 + (u64(ptr_read_u16(pw)) << 2))
-        _ = simd_fma_f32(tot_acc, sb_acc, vdx)
-        _ = simd_bcast_f32(vdx, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
-        _ = simd_fma_f32(tot_acc, sb_min, vdx)
+            _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_load(vx, px + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 9 + s0)) << 2)); _ = simd_mul_f32(vsc, vsc, vdmin); _ = simd_bcast_f32(vdx, pxds + doff + 20); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + s0 + 1)) << 2)); _ = simd_mul_f32(vsc, vsc, vd); _ = simd_bcast_f32(vdx, pxds + doff + 16); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+            c = c + 1
+        }
         pw = pw + 144
         px = px + 256
         pxds = pxds + 128
@@ -352,14 +327,266 @@ fn dot_q4_k_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     res
 
 fn gemv_q4_k_chunk(pW: u64, pXqs: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n_sb: u64) cap(io) -> u64 =
+    buf sm: [u8; 16]
+    let psm: u64 = ptr_of(sm)
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_u6: u64 = ptr_of(qext_u6_lut)
+    let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
+    let tot_acc: f32x8 = 0
+    let vd: f32x8 = 0
+    let vdmin: f32x8 = 0
+    let v0f: u8x32 = 0
+    let vqs: u8x32 = 0
+    let vq: u8x32 = 0
+    let vx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vsc: f32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
     let r_bytes: u64 = n_sb * 144
     let r: u64 = r0
     loop {
         if r >= r1 { break }
-        let s: f32 = dot_q4_k_q8_1(pW + r * r_bytes, pXqs, pXds, n_sb)
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = pXqs
+        let pxds: u64 = pXds
+        let rem: u64 = n_sb
+        _ = simd_xor(tot_acc, tot_acc, tot_acc)
+        loop {
+            if rem == 0 { break }
+            _ = q4k_unpack_scales_mins(pw + 4, psm)
+            _ = simd_bcast_f32(vd,    p_f16 + (u64(ptr_read_u16(pw)) << 2))
+            _ = simd_bcast_f32(vdmin, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
+            let c: u64 = 0
+            loop {
+                if c >= 4 { break }
+                _ = simd_load(vqs, pw + 16 + (c << 5))
+                let s0: u64 = c << 1
+                let qoff: u64 = c << 6
+                let doff: u64 = c << 5
+                _ = simd_and(vq, vqs, v0f); _ = simd_load(vx, px + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+                _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 8 + s0)) << 2)); _ = simd_mul_f32(vsc, vsc, vdmin); _ = simd_bcast_f32(vdx, pxds + doff + 4); _ = simd_fma_f32(tot_acc, vsc, vdx)
+                _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + s0)) << 2)); _ = simd_mul_f32(vsc, vsc, vd); _ = simd_bcast_f32(vdx, pxds + doff); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+                _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_load(vx, px + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+                _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 9 + s0)) << 2)); _ = simd_mul_f32(vsc, vsc, vdmin); _ = simd_bcast_f32(vdx, pxds + doff + 20); _ = simd_fma_f32(tot_acc, vsc, vdx)
+                _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + s0 + 1)) << 2)); _ = simd_mul_f32(vsc, vsc, vd); _ = simd_bcast_f32(vdx, pxds + doff + 16); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+                c = c + 1
+            }
+            pw = pw + 144
+            px = px + 256
+            pxds = pxds + 128
+            rem = rem - 1
+        }
+        let s: f32 = simd_hsum_f32(tot_acc)
         _ = ptr_write_u32(pY + (r << 2), u64(f32_to_bits(s)))
         r = r + 1
     }
+    _ = simd_end()
+    0
+
+fn gemm_q4_k_4tok_chunk(pW: u64, px_base: u64, pxd_base: u64, out_base: u64, r0: u64, r1: u64, n_sb: u64, y_stride: u64, write_n: u64) cap(io) -> u64 =
+    buf sm: [u8; 16]
+    let psm: u64 = ptr_of(sm)
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_u6: u64 = ptr_of(qext_u6_lut)
+    let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
+    let tot0: f32x8 = 0
+    let tot1: f32x8 = 0
+    let tot2: f32x8 = 0
+    let tot3: f32x8 = 0
+    let v0f: u8x32 = 0
+    let vd: f32x8 = 0
+    let vdmin: f32x8 = 0
+    let vqs: u8x32 = 0
+    let vq: u8x32 = 0
+    let vd_sc: f32x8 = 0
+    let vdm_m: f32x8 = 0
+    let vx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    let qs_st: u64 = n_sb << 8
+    let ds_st: u64 = n_sb << 7
+    let r_bytes: u64 = n_sb * 144
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let pd: u64 = pxd_base
+        let rem: u64 = n_sb
+        _ = simd_xor(tot0, tot0, tot0)
+        _ = simd_xor(tot1, tot1, tot1)
+        _ = simd_xor(tot2, tot2, tot2)
+        _ = simd_xor(tot3, tot3, tot3)
+        loop {
+            if rem == 0 { break }
+            _ = q4k_unpack_scales_mins(pw + 4, psm)
+            _ = simd_bcast_f32(vd,    p_f16 + (u64(ptr_read_u16(pw)) << 2))
+            _ = simd_bcast_f32(vdmin, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
+            let c: u64 = 0
+            loop {
+                if c >= 4 { break }
+                _ = simd_load(vqs, pw + 16 + (c << 5))
+                let s0: u64 = c << 1
+                let qoff: u64 = c << 6
+                let doff: u64 = c << 5
+
+                // Low nibble subblock (s0)
+                _ = simd_and(vq, vqs, v0f)
+                _ = simd_bcast_f32(vd_sc, p_u6 + (u64(ptr_read_u8(psm + s0)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vd)
+                _ = simd_bcast_f32(vdm_m, p_u6d8 + (u64(ptr_read_u8(psm + 8 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdmin)
+
+                let p0: u64 = pd + doff
+                _ = simd_load(vx, px + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 4); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                let p1: u64 = p0 + ds_st
+                _ = simd_load(vx, px + qs_st + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 4); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                let p2: u64 = p1 + ds_st
+                _ = simd_load(vx, px + (qs_st << 1) + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p2 + 4); _ = simd_fma_f32(tot2, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p2); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot2, vx, vdx)
+
+                let p3: u64 = p2 + ds_st
+                _ = simd_load(vx, px + qs_st * 3 + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p3 + 4); _ = simd_fma_f32(tot3, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p3); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot3, vx, vdx)
+
+                // High nibble subblock (s0 + 1)
+                _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f)
+                _ = simd_bcast_f32(vd_sc, p_u6 + (u64(ptr_read_u8(psm + s0 + 1)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vd)
+                _ = simd_bcast_f32(vdm_m, p_u6d8 + (u64(ptr_read_u8(psm + 9 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdmin)
+
+                _ = simd_load(vx, px + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 20); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 20); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                _ = simd_load(vx, px + (qs_st << 1) + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p2 + 20); _ = simd_fma_f32(tot2, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p2 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot2, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st * 3 + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p3 + 20); _ = simd_fma_f32(tot3, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p3 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot3, vx, vdx)
+
+                c = c + 1
+            }
+            pw = pw + 144
+            px = px + 256
+            pd = pd + 128
+            rem = rem - 1
+        }
+        let s0: f32 = simd_hsum_f32(tot0)
+        let s1: f32 = simd_hsum_f32(tot1)
+        let s2: f32 = simd_hsum_f32(tot2)
+        let s3: f32 = simd_hsum_f32(tot3)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,                u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride,     u64(f32_to_bits(s1)))
+        _ = ptr_write_u32(ob + y_stride * 2, u64(f32_to_bits(s2)))
+        if write_n >= 4 {
+            _ = ptr_write_u32(ob + y_stride * 3, u64(f32_to_bits(s3)))
+        }
+        r = r + 1
+    }
+    _ = simd_end()
+    0
+
+fn gemm_q4_k_2tok_chunk(pW: u64, px_base: u64, pxd_base: u64, out_base: u64, r0: u64, r1: u64, n_sb: u64, y_stride: u64) cap(io) -> u64 =
+    buf sm: [u8; 16]
+    let psm: u64 = ptr_of(sm)
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_u6: u64 = ptr_of(qext_u6_lut)
+    let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
+    let tot0: f32x8 = 0
+    let tot1: f32x8 = 0
+    let v0f: u8x32 = 0
+    let vd: f32x8 = 0
+    let vdmin: f32x8 = 0
+    let vqs: u8x32 = 0
+    let vq: u8x32 = 0
+    let vd_sc: f32x8 = 0
+    let vdm_m: f32x8 = 0
+    let vx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    let qs_st: u64 = n_sb << 8
+    let ds_st: u64 = n_sb << 7
+    let r_bytes: u64 = n_sb * 144
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let pd: u64 = pxd_base
+        let rem: u64 = n_sb
+        _ = simd_xor(tot0, tot0, tot0)
+        _ = simd_xor(tot1, tot1, tot1)
+        loop {
+            if rem == 0 { break }
+            _ = q4k_unpack_scales_mins(pw + 4, psm)
+            _ = simd_bcast_f32(vd,    p_f16 + (u64(ptr_read_u16(pw)) << 2))
+            _ = simd_bcast_f32(vdmin, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
+            let c: u64 = 0
+            loop {
+                if c >= 4 { break }
+                _ = simd_load(vqs, pw + 16 + (c << 5))
+                let s0: u64 = c << 1
+                let qoff: u64 = c << 6
+                let doff: u64 = c << 5
+                let p0: u64 = pd + doff
+                let p1: u64 = p0 + ds_st
+
+                _ = simd_and(vq, vqs, v0f)
+                _ = simd_bcast_f32(vd_sc, p_u6 + (u64(ptr_read_u8(psm + s0)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vd)
+                _ = simd_bcast_f32(vdm_m, p_u6d8 + (u64(ptr_read_u8(psm + 8 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdmin)
+
+                _ = simd_load(vx, px + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 4); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 4); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f)
+                _ = simd_bcast_f32(vd_sc, p_u6 + (u64(ptr_read_u8(psm + s0 + 1)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vd)
+                _ = simd_bcast_f32(vdm_m, p_u6d8 + (u64(ptr_read_u8(psm + 9 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdmin)
+
+                _ = simd_load(vx, px + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 20); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 20); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                c = c + 1
+            }
+            pw = pw + 144
+            px = px + 256
+            pd = pd + 128
+            rem = rem - 1
+        }
+        let s0: f32 = simd_hsum_f32(tot0)
+        let s1: f32 = simd_hsum_f32(tot1)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,            u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride, u64(f32_to_bits(s1)))
+        r = r + 1
+    }
+    _ = simd_end()
     0
 
 fn gemm_q4_k_batch(pW: u64, pXqs: u64, pXds: u64, pY: u64, B: u64, N: u64, K: u64) cap(io) -> u64 =
@@ -368,9 +595,16 @@ fn gemm_q4_k_batch(pW: u64, pXqs: u64, pXds: u64, pY: u64, B: u64, N: u64, K: u6
     let y_st: u64 = N << 2
     let t: u64 = 0
     loop {
-        if t >= B { break }
+        if t + 3 >= B { break }
+        _ = gemm_q4_k_4tok_chunk(pW, pXqs + t * K, pXds + t * ds_st, pY + t * y_st, 0, N, n_sb, y_st, 4)
+        t = t + 4
+    }
+    if t + 1 < B {
+        _ = gemm_q4_k_2tok_chunk(pW, pXqs + t * K, pXds + t * ds_st, pY + t * y_st, 0, N, n_sb, y_st)
+        t = t + 2
+    }
+    if t < B {
         _ = gemv_q4_k_chunk(pW, pXqs + t * K, pXds + t * ds_st, pY + t * y_st, 0, N, n_sb)
-        t = t + 1
     }
     0
 
@@ -429,11 +663,9 @@ fn dot_q5_k_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     let p_f16: u64 = ptr_of(k_f16_lut)
     let p_u6: u64 = ptr_of(qext_u6_lut)
     let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let tot_acc: f32x8 = 0
-    let sb_acc: f32x8 = 0
-    let sb_min: f32x8 = 0
+    let vd: f32x8 = 0
+    let vdmin: f32x8 = 0
     let v0f: u8x32 = 0
     let v10: u8x32 = 0
     let vqh: u8x32 = 0
@@ -451,63 +683,39 @@ fn dot_q5_k_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     loop {
         if rem == 0 { break }
         _ = q4k_unpack_scales_mins(pw + 4, psm)
-        _ = simd_xor(sb_acc, sb_acc, sb_acc)
-        _ = simd_xor(sb_min, sb_min, sb_min)
         _ = simd_load(vqh, pw + 16)
+        _ = simd_bcast_f32(vd,    p_f16 + (u64(ptr_read_u16(pw)) << 2))
+        _ = simd_bcast_f32(vdmin, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
 
-        // Chunk 0: bits 0 (shl 4) and 1 (shl 3)
-        _ = simd_load(vqs, pw + 48)
-        _ = simd_and(vq, vqs, v0f); _ = simd_shl_u16(vh, vqh, 4); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 0)) << 2)); _ = simd_bcast_f32(vdx, pxds); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 8)) << 2)); _ = simd_bcast_f32(vdx, pxds + 4); _ = simd_fma_f32(sb_min, vsc, vdx)
+        let c: u64 = 0
+        loop {
+            if c >= 4 { break }
+            _ = simd_load(vqs, pw + 48 + (c << 5))
+            let s0: u64 = c << 1
+            let qoff: u64 = c << 6
+            let doff: u64 = c << 5
 
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shl_u16(vh, vqh, 3); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 1)) << 2)); _ = simd_bcast_f32(vdx, pxds + 16); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 9)) << 2)); _ = simd_bcast_f32(vdx, pxds + 20); _ = simd_fma_f32(sb_min, vsc, vdx)
+            _ = simd_and(vq, vqs, v0f)
+            if c == 0 { _ = simd_shl_u16(vh, vqh, 4) }
+            else if c == 1 { _ = simd_shl_u16(vh, vqh, 2) }
+            else if c == 2 { _ = simd_and(vh, vqh, v10) }
+            else { _ = simd_shr_u16(vh, vqh, 2) }
+            _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 8 + s0)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + doff + 4); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + s0)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + doff); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
 
-        // Chunk 1: bits 2 (shl 2) and 3 (shl 1)
-        _ = simd_load(vqs, pw + 80)
-        _ = simd_and(vq, vqs, v0f); _ = simd_shl_u16(vh, vqh, 2); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px + 64); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 2)) << 2)); _ = simd_bcast_f32(vdx, pxds + 32); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 10)) << 2)); _ = simd_bcast_f32(vdx, pxds + 36); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shl_u16(vh, vqh, 1); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px + 96); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 3)) << 2)); _ = simd_bcast_f32(vdx, pxds + 48); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 11)) << 2)); _ = simd_bcast_f32(vdx, pxds + 52); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        // Chunk 2: bits 4 (no shift) and 5 (shr 1)
-        _ = simd_load(vqs, pw + 112)
-        _ = simd_and(vq, vqs, v0f); _ = simd_and(vh, vqh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px + 128); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 4)) << 2)); _ = simd_bcast_f32(vdx, pxds + 64); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 12)) << 2)); _ = simd_bcast_f32(vdx, pxds + 68); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shr_u16(vh, vqh, 1); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px + 160); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 5)) << 2)); _ = simd_bcast_f32(vdx, pxds + 80); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 13)) << 2)); _ = simd_bcast_f32(vdx, pxds + 84); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        // Chunk 3: bits 6 (shr 2) and 7 (shr 3)
-        _ = simd_load(vqs, pw + 144)
-        _ = simd_and(vq, vqs, v0f); _ = simd_shr_u16(vh, vqh, 2); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px + 192); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 6)) << 2)); _ = simd_bcast_f32(vdx, pxds + 96); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 14)) << 2)); _ = simd_bcast_f32(vdx, pxds + 100); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shr_u16(vh, vqh, 3); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
-        _ = simd_load(vx, px + 224); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
-        _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 7)) << 2)); _ = simd_bcast_f32(vdx, pxds + 112); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb_acc, vq, vsc)
-        _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 15)) << 2)); _ = simd_bcast_f32(vdx, pxds + 116); _ = simd_fma_f32(sb_min, vsc, vdx)
-
-        _ = simd_bcast_f32(vdx, p_f16 + (u64(ptr_read_u16(pw)) << 2))
-        _ = simd_fma_f32(tot_acc, sb_acc, vdx)
-        _ = simd_bcast_f32(vdx, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
-        _ = simd_fma_f32(tot_acc, sb_min, vdx)
-
+            _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f)
+            if c == 0 { _ = simd_shl_u16(vh, vqh, 3) }
+            else if c == 1 { _ = simd_shl_u16(vh, vqh, 1) }
+            else if c == 2 { _ = simd_shr_u16(vh, vqh, 1) }
+            else { _ = simd_shr_u16(vh, vqh, 3) }
+            _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 9 + s0)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + doff + 20); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + s0 + 1)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + doff + 16); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+            c = c + 1
+        }
         pw = pw + 176
         px = px + 256
         pxds = pxds + 128
@@ -518,14 +726,332 @@ fn dot_q5_k_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     res
 
 fn gemv_q5_k_chunk(pW: u64, pXqs: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n_sb: u64) cap(io) -> u64 =
+    buf sm: [u8; 16]
+    let psm: u64 = ptr_of(sm)
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_u6: u64 = ptr_of(qext_u6_lut)
+    let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
+    let tot_acc: f32x8 = 0
+    let vd: f32x8 = 0
+    let vdmin: f32x8 = 0
+    let v0f: u8x32 = 0
+    let v10: u8x32 = 0
+    let vqh: u8x32 = 0
+    let vqs: u8x32 = 0
+    let vq: u8x32 = 0
+    let vh: u8x32 = 0
+    let vx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vsc: f32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    _ = simd_splat_u8(v10, 0x10)
     let r_bytes: u64 = n_sb * 176
     let r: u64 = r0
     loop {
         if r >= r1 { break }
-        let s: f32 = dot_q5_k_q8_1(pW + r * r_bytes, pXqs, pXds, n_sb)
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = pXqs
+        let pxds: u64 = pXds
+        let rem: u64 = n_sb
+        _ = simd_xor(tot_acc, tot_acc, tot_acc)
+        loop {
+            if rem == 0 { break }
+            _ = q4k_unpack_scales_mins(pw + 4, psm)
+            _ = simd_load(vqh, pw + 16)
+            _ = simd_bcast_f32(vd,    p_f16 + (u64(ptr_read_u16(pw)) << 2))
+            _ = simd_bcast_f32(vdmin, p_f16 + (u64(ptr_read_u16(pw + 2)) << 2))
+
+            // Chunk 0 (unrolled, zero branch!)
+            _ = simd_load(vqs, pw + 48)
+            _ = simd_and(vq, vqs, v0f); _ = simd_shl_u16(vh, vqh, 4); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 8)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 4); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 0)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shl_u16(vh, vqh, 3); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 9)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 20); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 1)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + 16); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            // Chunk 1
+            _ = simd_load(vqs, pw + 80)
+            _ = simd_and(vq, vqs, v0f); _ = simd_shl_u16(vh, vqh, 2); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 64); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 10)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 36); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 2)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + 32); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shl_u16(vh, vqh, 1); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 96); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 11)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 52); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 3)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + 48); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            // Chunk 2
+            _ = simd_load(vqs, pw + 112)
+            _ = simd_and(vq, vqs, v0f); _ = simd_and(vh, vqh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 128); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 12)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 68); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 4)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + 64); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shr_u16(vh, vqh, 1); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 160); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 13)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 84); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 5)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + 80); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            // Chunk 3
+            _ = simd_load(vqs, pw + 144)
+            _ = simd_and(vq, vqs, v0f); _ = simd_shr_u16(vh, vqh, 2); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 192); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 14)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 100); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 6)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + 96); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f); _ = simd_shr_u16(vh, vqh, 3); _ = simd_and(vh, vh, v10); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 224); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vsc, p_u6d8 + (u64(ptr_read_u8(psm + 15)) << 2)); _ = simd_mul_f32(vsc, vdmin, vsc); _ = simd_bcast_f32(vdx, pxds + 116); _ = simd_fma_f32(tot_acc, vsc, vdx)
+            _ = simd_bcast_f32(vsc, p_u6 + (u64(ptr_read_u8(psm + 7)) << 2)); _ = simd_mul_f32(vsc, vd, vsc); _ = simd_bcast_f32(vdx, pxds + 112); _ = simd_mul_f32(vdx, vdx, vsc); _ = simd_fma_f32(tot_acc, vq, vdx)
+
+            pw = pw + 176
+            px = px + 256
+            pxds = pxds + 128
+            rem = rem - 1
+        }
+        let s: f32 = simd_hsum_f32(tot_acc)
         _ = ptr_write_u32(pY + (r << 2), u64(f32_to_bits(s)))
         r = r + 1
     }
+    _ = simd_end()
+    0
+
+fn gemm_q5_k_4tok_chunk(pW: u64, px_base: u64, pxd_base: u64, out_base: u64, r0: u64, r1: u64, n_sb: u64, y_stride: u64, write_n: u64) cap(io) -> u64 =
+    buf sm: [u8; 16]
+    let psm: u64 = ptr_of(sm)
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_u6: u64 = ptr_of(qext_u6_lut)
+    let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
+    let tot0: f32x8 = 0
+    let tot1: f32x8 = 0
+    let tot2: f32x8 = 0
+    let tot3: f32x8 = 0
+    let v0f: u8x32 = 0
+    let v10: u8x32 = 0
+    let vqh: u8x32 = 0
+    let vqs: u8x32 = 0
+    let vq: u8x32 = 0
+    let vd_sc: f32x8 = 0
+    let vdm_m: f32x8 = 0
+    let vx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    _ = simd_splat_u8(v10, 0x10)
+    let qs_st: u64 = n_sb << 8
+    let ds_st: u64 = n_sb << 7
+    let r_bytes: u64 = n_sb * 176
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let pd: u64 = pxd_base
+        let rem: u64 = n_sb
+        _ = simd_xor(tot0, tot0, tot0)
+        _ = simd_xor(tot1, tot1, tot1)
+        _ = simd_xor(tot2, tot2, tot2)
+        _ = simd_xor(tot3, tot3, tot3)
+        loop {
+            if rem == 0 { break }
+            _ = q4k_unpack_scales_mins(pw + 4, psm)
+            _ = simd_load(vqh, pw + 16)
+            let d_p: u64 = p_f16 + (u64(ptr_read_u16(pw)) << 2)
+            let dm_p: u64 = p_f16 + (u64(ptr_read_u16(pw + 2)) << 2)
+            let c: u64 = 0
+            loop {
+                if c >= 4 { break }
+                _ = simd_load(vqs, pw + 48 + (c << 5))
+                let s0: u64 = c << 1
+                let qoff: u64 = c << 6
+                let doff: u64 = c << 5
+                let p0: u64 = pd + doff
+                let p1: u64 = p0 + ds_st
+                let p2: u64 = p1 + ds_st
+                let p3: u64 = p2 + ds_st
+
+                // Low nibble subblock (s0): 5-bit unpack using vz as temp vh
+                _ = simd_and(vq, vqs, v0f)
+                if c == 0 { _ = simd_shl_u16(vz, vqh, 4) }
+                else if c == 1 { _ = simd_shl_u16(vz, vqh, 2) }
+                else if c == 2 { _ = simd_and(vz, vqh, v10) }
+                else { _ = simd_shr_u16(vz, vqh, 2) }
+                _ = simd_and(vz, vz, v10); _ = simd_or(vq, vq, vz)
+
+                _ = simd_bcast_f32(vd_sc, d_p); _ = simd_bcast_f32(vdx, p_u6 + (u64(ptr_read_u8(psm + s0)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vdx)
+                _ = simd_bcast_f32(vdm_m, dm_p); _ = simd_bcast_f32(vdx, p_u6d8 + (u64(ptr_read_u8(psm + 8 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdx)
+
+                _ = simd_load(vx, px + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 4); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 4); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                _ = simd_load(vx, px + (qs_st << 1) + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p2 + 4); _ = simd_fma_f32(tot2, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p2); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot2, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st * 3 + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p3 + 4); _ = simd_fma_f32(tot3, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p3); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot3, vx, vdx)
+
+                // High nibble subblock (s0 + 1)
+                _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f)
+                if c == 0 { _ = simd_shl_u16(vz, vqh, 3) }
+                else if c == 1 { _ = simd_shl_u16(vz, vqh, 1) }
+                else if c == 2 { _ = simd_shr_u16(vz, vqh, 1) }
+                else { _ = simd_shr_u16(vz, vqh, 3) }
+                _ = simd_and(vz, vz, v10); _ = simd_or(vq, vq, vz)
+
+                _ = simd_bcast_f32(vd_sc, d_p); _ = simd_bcast_f32(vdx, p_u6 + (u64(ptr_read_u8(psm + s0 + 1)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vdx)
+                _ = simd_bcast_f32(vdm_m, dm_p); _ = simd_bcast_f32(vdx, p_u6d8 + (u64(ptr_read_u8(psm + 9 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdx)
+
+                _ = simd_load(vx, px + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 20); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 20); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                _ = simd_load(vx, px + (qs_st << 1) + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p2 + 20); _ = simd_fma_f32(tot2, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p2 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot2, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st * 3 + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p3 + 20); _ = simd_fma_f32(tot3, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p3 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot3, vx, vdx)
+
+                c = c + 1
+            }
+            pw = pw + 176
+            px = px + 256
+            pd = pd + 128
+            rem = rem - 1
+        }
+        let s0: f32 = simd_hsum_f32(tot0)
+        let s1: f32 = simd_hsum_f32(tot1)
+        let s2: f32 = simd_hsum_f32(tot2)
+        let s3: f32 = simd_hsum_f32(tot3)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,                u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride,     u64(f32_to_bits(s1)))
+        _ = ptr_write_u32(ob + y_stride * 2, u64(f32_to_bits(s2)))
+        if write_n >= 4 {
+            _ = ptr_write_u32(ob + y_stride * 3, u64(f32_to_bits(s3)))
+        }
+        r = r + 1
+    }
+    _ = simd_end()
+    0
+
+fn gemm_q5_k_2tok_chunk(pW: u64, px_base: u64, pxd_base: u64, out_base: u64, r0: u64, r1: u64, n_sb: u64, y_stride: u64) cap(io) -> u64 =
+    buf sm: [u8; 16]
+    let psm: u64 = ptr_of(sm)
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_u6: u64 = ptr_of(qext_u6_lut)
+    let p_u6d8: u64 = ptr_of(qext_u6_div8_lut)
+    let tot0: f32x8 = 0
+    let tot1: f32x8 = 0
+    let v0f: u8x32 = 0
+    let v10: u8x32 = 0
+    let vqh: u8x32 = 0
+    let vqs: u8x32 = 0
+    let vq: u8x32 = 0
+    let vd_sc: f32x8 = 0
+    let vdm_m: f32x8 = 0
+    let vx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    _ = simd_splat_u8(v10, 0x10)
+    let qs_st: u64 = n_sb << 8
+    let ds_st: u64 = n_sb << 7
+    let r_bytes: u64 = n_sb * 176
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let pd: u64 = pxd_base
+        let rem: u64 = n_sb
+        _ = simd_xor(tot0, tot0, tot0)
+        _ = simd_xor(tot1, tot1, tot1)
+        loop {
+            if rem == 0 { break }
+            _ = q4k_unpack_scales_mins(pw + 4, psm)
+            _ = simd_load(vqh, pw + 16)
+            let d_p: u64 = p_f16 + (u64(ptr_read_u16(pw)) << 2)
+            let dm_p: u64 = p_f16 + (u64(ptr_read_u16(pw + 2)) << 2)
+            let c: u64 = 0
+            loop {
+                if c >= 4 { break }
+                _ = simd_load(vqs, pw + 48 + (c << 5))
+                let s0: u64 = c << 1
+                let qoff: u64 = c << 6
+                let doff: u64 = c << 5
+                let p0: u64 = pd + doff
+                let p1: u64 = p0 + ds_st
+
+                _ = simd_and(vq, vqs, v0f)
+                if c == 0 { _ = simd_shl_u16(vz, vqh, 4) }
+                else if c == 1 { _ = simd_shl_u16(vz, vqh, 2) }
+                else if c == 2 { _ = simd_and(vz, vqh, v10) }
+                else { _ = simd_shr_u16(vz, vqh, 2) }
+                _ = simd_and(vz, vz, v10); _ = simd_or(vq, vq, vz)
+
+                _ = simd_bcast_f32(vd_sc, d_p); _ = simd_bcast_f32(vdx, p_u6 + (u64(ptr_read_u8(psm + s0)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vdx)
+                _ = simd_bcast_f32(vdm_m, dm_p); _ = simd_bcast_f32(vdx, p_u6d8 + (u64(ptr_read_u8(psm + 8 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdx)
+
+                _ = simd_load(vx, px + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 4); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st + qoff); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 4); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                _ = simd_shr_u16(vq, vqs, 4); _ = simd_and(vq, vq, v0f)
+                if c == 0 { _ = simd_shl_u16(vz, vqh, 3) }
+                else if c == 1 { _ = simd_shl_u16(vz, vqh, 1) }
+                else if c == 2 { _ = simd_shr_u16(vz, vqh, 1) }
+                else { _ = simd_shr_u16(vz, vqh, 3) }
+                _ = simd_and(vz, vz, v10); _ = simd_or(vq, vq, vz)
+
+                _ = simd_bcast_f32(vd_sc, d_p); _ = simd_bcast_f32(vdx, p_u6 + (u64(ptr_read_u8(psm + s0 + 1)) << 2)); _ = simd_mul_f32(vd_sc, vd_sc, vdx)
+                _ = simd_bcast_f32(vdm_m, dm_p); _ = simd_bcast_f32(vdx, p_u6d8 + (u64(ptr_read_u8(psm + 9 + s0)) << 2)); _ = simd_mul_f32(vdm_m, vdm_m, vdx)
+
+                _ = simd_load(vx, px + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p0 + 20); _ = simd_fma_f32(tot0, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p0 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vx, vdx)
+
+                _ = simd_load(vx, px + qs_st + qoff + 32); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, vq, vx); _ = simd_cvt_i32_f32(vx, vz)
+                _ = simd_bcast_f32(vdx, p1 + 20); _ = simd_fma_f32(tot1, vdm_m, vdx)
+                _ = simd_bcast_f32(vdx, p1 + 16); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vx, vdx)
+
+                c = c + 1
+            }
+            pw = pw + 176
+            px = px + 256
+            pd = pd + 128
+            rem = rem - 1
+        }
+        let s0: f32 = simd_hsum_f32(tot0)
+        let s1: f32 = simd_hsum_f32(tot1)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,            u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride, u64(f32_to_bits(s1)))
+        r = r + 1
+    }
+    _ = simd_end()
     0
 
 fn gemm_q5_k_batch(pW: u64, pXqs: u64, pXds: u64, pY: u64, B: u64, N: u64, K: u64) cap(io) -> u64 =
@@ -534,9 +1060,16 @@ fn gemm_q5_k_batch(pW: u64, pXqs: u64, pXds: u64, pY: u64, B: u64, N: u64, K: u6
     let y_st: u64 = N << 2
     let t: u64 = 0
     loop {
-        if t >= B { break }
+        if t + 3 >= B { break }
+        _ = gemm_q5_k_4tok_chunk(pW, pXqs + t * K, pXds + t * ds_st, pY + t * y_st, 0, N, n_sb, y_st, 4)
+        t = t + 4
+    }
+    if t + 1 < B {
+        _ = gemm_q5_k_2tok_chunk(pW, pXqs + t * K, pXds + t * ds_st, pY + t * y_st, 0, N, n_sb, y_st)
+        t = t + 2
+    }
+    if t < B {
         _ = gemv_q5_k_chunk(pW, pXqs + t * K, pXds + t * ds_st, pY + t * y_st, 0, N, n_sb)
-        t = t + 1
     }
     0
 
@@ -582,10 +1115,8 @@ fn dequant_iq4_xs_row(w_ptr: u64, K: u64, out_f32: u64) cap(io) -> u64 =
 fn dot_iq4_xs_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     let p_f16: u64 = ptr_of(k_f16_lut)
     let p_s6: u64 = ptr_of(qext_s6_lut)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let tot_acc: f32x8 = 0
-    let sb_acc: f32x8 = 0
+    let vd: f32x8 = 0
     let v0f: u8x32 = 0
     let vlut: u8x32 = 0
     let vq: u8x32 = 0
@@ -603,7 +1134,7 @@ fn dot_iq4_xs_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     let rem: u64 = n_sb
     loop {
         if rem == 0 { break }
-        _ = simd_xor(sb_acc, sb_acc, sb_acc)
+        _ = simd_bcast_f32(vd, p_f16 + (u64(ptr_read_u16(pw)) << 2))
         let sh: u64 = u64(ptr_read_u16(pw + 2))
         let sl_w: u64 = u64(ptr_read_u32(pw + 4))
         let pq: u64 = pw + 8
@@ -623,16 +1154,15 @@ fn dot_iq4_xs_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
             _ = simd_dpbusd(vz, va, vsx)
             _ = simd_cvt_i32_f32(va, vz)
             _ = simd_bcast_f32(vsc, p_s6 + (ls << 2))
+            _ = simd_mul_f32(vsc, vsc, vd)
             _ = simd_bcast_f32(vdx, pxds)
-            _ = simd_mul_f32(vsc, vsc, vdx)
-            _ = simd_fma_f32(sb_acc, va, vsc)
+            _ = simd_mul_f32(vdx, vdx, vsc)
+            _ = simd_fma_f32(tot_acc, va, vdx)
             pq = pq + 16
             px = px + 32
             pxds = pxds + 16
             ib = ib + 1
         }
-        _ = simd_bcast_f32(vdx, p_f16 + (u64(ptr_read_u16(pw)) << 2))
-        _ = simd_fma_f32(tot_acc, sb_acc, vdx)
         pw = pw + 136
         rem = rem - 1
     }
@@ -641,14 +1171,233 @@ fn dot_iq4_xs_q8_1(pw: u64, px: u64, pxds: u64, n_sb: u64) cap(io) -> f32 =
     res
 
 fn gemv_iq4_xs_chunk(pW: u64, pXqs: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n_sb: u64) cap(io) -> u64 =
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_s6: u64 = ptr_of(qext_s6_lut)
+    let tot_acc: f32x8 = 0
+    let vd: f32x8 = 0
+    let v0f: u8x32 = 0
+    let vlut: u8x32 = 0
+    let vq: u8x32 = 0
+    let vh: u8x32 = 0
+    let vw: i8x32 = 0
+    let vx: i8x32 = 0
+    let va: u8x32 = 0
+    let vsx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vsc: f32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    _ = simd_load(vlut, ptr_of(qext_iq4nl_lut))
     let r_bytes: u64 = n_sb * 136
     let r: u64 = r0
     loop {
         if r >= r1 { break }
-        let s: f32 = dot_iq4_xs_q8_1(pW + r * r_bytes, pXqs, pXds, n_sb)
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = pXqs
+        let pxds: u64 = pXds
+        let rem: u64 = n_sb
+        _ = simd_xor(tot_acc, tot_acc, tot_acc)
+        loop {
+            if rem == 0 { break }
+            _ = simd_bcast_f32(vd, p_f16 + (u64(ptr_read_u16(pw)) << 2))
+            let sh: u64 = u64(ptr_read_u16(pw + 2))
+            let sl_w: u64 = u64(ptr_read_u32(pw + 4))
+            let pq: u64 = pw + 8
+            let ib: u64 = 0
+            loop {
+                if ib >= 8 { break }
+                let ls: u64 = ((sl_w >> (ib << 2)) & 15) | (((sh >> (ib << 1)) & 3) << 4)
+                _ = simd_load_128(vq, pq)
+                _ = simd_shr_u16(vh, vq, 4)
+                _ = simd_merge_128(vq, vq, vh)
+                _ = simd_and(vq, vq, v0f)
+                _ = simd_shuffle_u8(vw, vlut, vq)
+                _ = simd_load(vx, px)
+                _ = simd_sign_i8(va, vw, vw)
+                _ = simd_sign_i8(vsx, vx, vw)
+                _ = simd_xor(vz, vz, vz)
+                _ = simd_dpbusd(vz, va, vsx)
+                _ = simd_cvt_i32_f32(va, vz)
+                _ = simd_bcast_f32(vsc, p_s6 + (ls << 2))
+                _ = simd_mul_f32(vsc, vsc, vd)
+                _ = simd_bcast_f32(vdx, pxds)
+                _ = simd_mul_f32(vdx, vdx, vsc)
+                _ = simd_fma_f32(tot_acc, va, vdx)
+                pq = pq + 16
+                px = px + 32
+                pxds = pxds + 16
+                ib = ib + 1
+            }
+            pw = pw + 136
+            rem = rem - 1
+        }
+        let s: f32 = simd_hsum_f32(tot_acc)
         _ = ptr_write_u32(pY + (r << 2), u64(f32_to_bits(s)))
         r = r + 1
     }
+    _ = simd_end()
+    0
+
+// IQ4_XS 4-token CHUNK PURE-VEX AVX-VNNI GEMM (16 YMMs, 0 spills, 4x LUT+weight reuse!)
+fn gemm_iq4_xs_4tok_chunk(pW: u64, px_base: u64, pxd_base: u64, out_base: u64, r0: u64, r1: u64, n_sb: u64, y_stride: u64, write_n: u64) cap(io) -> u64 =
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_s6: u64 = ptr_of(qext_s6_lut)
+    let tot0: f32x8 = 0
+    let tot1: f32x8 = 0
+    let tot2: f32x8 = 0
+    let tot3: f32x8 = 0
+    let v0f: u8x32 = 0
+    let vlut: u8x32 = 0
+    let vd: f32x8 = 0
+    let vw: i8x32 = 0
+    let va: u8x32 = 0
+    let vd_sc: f32x8 = 0
+    let vx: i8x32 = 0
+    let vsx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    _ = simd_load(vlut, ptr_of(qext_iq4nl_lut))
+    let qs_st: u64 = n_sb << 8
+    let ds_st: u64 = n_sb << 7
+    let r_bytes: u64 = n_sb * 136
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let pd: u64 = pxd_base
+        let rem: u64 = n_sb
+        _ = simd_xor(tot0, tot0, tot0)
+        _ = simd_xor(tot1, tot1, tot1)
+        _ = simd_xor(tot2, tot2, tot2)
+        _ = simd_xor(tot3, tot3, tot3)
+        loop {
+            if rem == 0 { break }
+            _ = simd_bcast_f32(vd, p_f16 + (u64(ptr_read_u16(pw)) << 2))
+            let sh: u64 = u64(ptr_read_u16(pw + 2))
+            let sl_w: u64 = u64(ptr_read_u32(pw + 4))
+            let pq: u64 = pw + 8
+            let ib: u64 = 0
+            loop {
+                if ib >= 8 { break }
+                let ls: u64 = ((sl_w >> (ib << 2)) & 15) | (((sh >> (ib << 1)) & 3) << 4)
+                _ = simd_load_128(vw, pq)
+                _ = simd_shr_u16(va, vw, 4)
+                _ = simd_merge_128(vw, vw, va)
+                _ = simd_and(vw, vw, v0f)
+                _ = simd_shuffle_u8(vw, vlut, vw)
+                _ = simd_sign_i8(va, vw, vw)
+                _ = simd_bcast_f32(vd_sc, p_s6 + (ls << 2))
+                _ = simd_mul_f32(vd_sc, vd_sc, vd)
+
+                _ = simd_load(vx, px); _ = simd_sign_i8(vsx, vx, vw); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, va, vsx)
+                _ = simd_cvt_i32_f32(vsx, vz); _ = simd_bcast_f32(vdx, pd); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vsx, vdx)
+
+                _ = simd_load(vx, px + qs_st); _ = simd_sign_i8(vsx, vx, vw); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, va, vsx)
+                _ = simd_cvt_i32_f32(vsx, vz); _ = simd_bcast_f32(vdx, pd + ds_st); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vsx, vdx)
+
+                _ = simd_load(vx, px + (qs_st << 1)); _ = simd_sign_i8(vsx, vx, vw); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, va, vsx)
+                _ = simd_cvt_i32_f32(vsx, vz); _ = simd_bcast_f32(vdx, pd + (ds_st << 1)); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot2, vsx, vdx)
+
+                _ = simd_load(vx, px + qs_st * 3); _ = simd_sign_i8(vsx, vx, vw); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, va, vsx)
+                _ = simd_cvt_i32_f32(vsx, vz); _ = simd_bcast_f32(vdx, pd + ds_st * 3); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot3, vsx, vdx)
+
+                pq = pq + 16
+                px = px + 32
+                pd = pd + 16
+                ib = ib + 1
+            }
+            pw = pw + 136
+            rem = rem - 1
+        }
+        let s0: f32 = simd_hsum_f32(tot0)
+        let s1: f32 = simd_hsum_f32(tot1)
+        let s2: f32 = simd_hsum_f32(tot2)
+        let s3: f32 = simd_hsum_f32(tot3)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,                u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride,     u64(f32_to_bits(s1)))
+        _ = ptr_write_u32(ob + y_stride * 2, u64(f32_to_bits(s2)))
+        if write_n >= 4 {
+            _ = ptr_write_u32(ob + y_stride * 3, u64(f32_to_bits(s3)))
+        }
+        r = r + 1
+    }
+    _ = simd_end()
+    0
+
+// IQ4_XS 2-token CHUNK PURE-VEX AVX-VNNI GEMM
+fn gemm_iq4_xs_2tok_chunk(pW: u64, px_base: u64, pxd_base: u64, out_base: u64, r0: u64, r1: u64, n_sb: u64, y_stride: u64) cap(io) -> u64 =
+    let p_f16: u64 = ptr_of(k_f16_lut)
+    let p_s6: u64 = ptr_of(qext_s6_lut)
+    let tot0: f32x8 = 0
+    let tot1: f32x8 = 0
+    let v0f: u8x32 = 0
+    let vlut: u8x32 = 0
+    let vd: f32x8 = 0
+    let vw: i8x32 = 0
+    let va: u8x32 = 0
+    let vd_sc: f32x8 = 0
+    let vx: i8x32 = 0
+    let vsx: i8x32 = 0
+    let vz: i32x8 = 0
+    let vdx: f32x8 = 0
+    _ = simd_splat_u8(v0f, 0x0F)
+    _ = simd_load(vlut, ptr_of(qext_iq4nl_lut))
+    let qs_st: u64 = n_sb << 8
+    let ds_st: u64 = n_sb << 7
+    let r_bytes: u64 = n_sb * 136
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let pd: u64 = pxd_base
+        let rem: u64 = n_sb
+        _ = simd_xor(tot0, tot0, tot0)
+        _ = simd_xor(tot1, tot1, tot1)
+        loop {
+            if rem == 0 { break }
+            _ = simd_bcast_f32(vd, p_f16 + (u64(ptr_read_u16(pw)) << 2))
+            let sh: u64 = u64(ptr_read_u16(pw + 2))
+            let sl_w: u64 = u64(ptr_read_u32(pw + 4))
+            let pq: u64 = pw + 8
+            let ib: u64 = 0
+            loop {
+                if ib >= 8 { break }
+                let ls: u64 = ((sl_w >> (ib << 2)) & 15) | (((sh >> (ib << 1)) & 3) << 4)
+                _ = simd_load_128(vw, pq)
+                _ = simd_shr_u16(va, vw, 4)
+                _ = simd_merge_128(vw, vw, va)
+                _ = simd_and(vw, vw, v0f)
+                _ = simd_shuffle_u8(vw, vlut, vw)
+                _ = simd_sign_i8(va, vw, vw)
+                _ = simd_bcast_f32(vd_sc, p_s6 + (ls << 2))
+                _ = simd_mul_f32(vd_sc, vd_sc, vd)
+
+                _ = simd_load(vx, px); _ = simd_sign_i8(vsx, vx, vw); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, va, vsx)
+                _ = simd_cvt_i32_f32(vsx, vz); _ = simd_bcast_f32(vdx, pd); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot0, vsx, vdx)
+
+                _ = simd_load(vx, px + qs_st); _ = simd_sign_i8(vsx, vx, vw); _ = simd_xor(vz, vz, vz); _ = simd_dpbusd(vz, va, vsx)
+                _ = simd_cvt_i32_f32(vsx, vz); _ = simd_bcast_f32(vdx, pd + ds_st); _ = simd_mul_f32(vdx, vdx, vd_sc); _ = simd_fma_f32(tot1, vsx, vdx)
+
+                pq = pq + 16
+                px = px + 32
+                pd = pd + 16
+                ib = ib + 1
+            }
+            pw = pw + 136
+            rem = rem - 1
+        }
+        let s0: f32 = simd_hsum_f32(tot0)
+        let s1: f32 = simd_hsum_f32(tot1)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,            u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride, u64(f32_to_bits(s1)))
+        r = r + 1
+    }
+    _ = simd_end()
     0
 
 // ---------------------------------------------------------------------------
@@ -656,8 +1405,6 @@ fn gemv_iq4_xs_chunk(pW: u64, pXqs: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n
 // ---------------------------------------------------------------------------
 
 fn gemv_bf16_chunk(pW: u64, pX: u64, pY: u64, r0: u64, r1: u64, K: u64) cap(io) -> u64 =
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let acc0: f32x8 = 0
     let acc1: f32x8 = 0
     let vsh: u8x32 = 0
@@ -719,6 +1466,116 @@ fn gemv_bf16_chunk(pW: u64, pX: u64, pY: u64, r0: u64, r1: u64, K: u64) cap(io) 
     _ = simd_end()
     0
 
+// BF16 4-token CHUNK PURE-VEX AVX2+FMA GEMM
+fn gemm_bf16_4tok_chunk(pW: u64, px_base: u64, out_base: u64, r0: u64, r1: u64, K: u64, y_stride: u64) cap(io) -> u64 =
+    let acc0: f32x8 = 0
+    let acc1: f32x8 = 0
+    let acc2: f32x8 = 0
+    let acc3: f32x8 = 0
+    let vsh: u8x32 = 0
+    let vw0: f32x8 = 0
+    let vw1: f32x8 = 0
+    let vx: f32x8 = 0
+    _ = simd_load(vsh, ptr_of(qext_bf16_shuf))
+    let r_bytes: u64 = K << 1
+    let x_st: u64 = K << 2
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let rem: u64 = K
+        _ = simd_xor(acc0, acc0, acc0)
+        _ = simd_xor(acc1, acc1, acc1)
+        _ = simd_xor(acc2, acc2, acc2)
+        _ = simd_xor(acc3, acc3, acc3)
+        loop {
+            if rem < 16 { break }
+            _ = simd_load_128(vw0, pw);      _ = simd_merge_128(vw0, vw0, vw0); _ = simd_shuffle_u8(vw0, vw0, vsh)
+            _ = simd_load_128(vw1, pw + 16); _ = simd_merge_128(vw1, vw1, vw1); _ = simd_shuffle_u8(vw1, vw1, vsh)
+            _ = simd_load(vx, px);                    _ = simd_fma_f32(acc0, vw0, vx)
+            _ = simd_load(vx, px + 32);               _ = simd_fma_f32(acc0, vw1, vx)
+            _ = simd_load(vx, px + x_st);             _ = simd_fma_f32(acc1, vw0, vx)
+            _ = simd_load(vx, px + x_st + 32);        _ = simd_fma_f32(acc1, vw1, vx)
+            _ = simd_load(vx, px + (x_st << 1));      _ = simd_fma_f32(acc2, vw0, vx)
+            _ = simd_load(vx, px + (x_st << 1) + 32); _ = simd_fma_f32(acc2, vw1, vx)
+            _ = simd_load(vx, px + x_st * 3);         _ = simd_fma_f32(acc3, vw0, vx)
+            _ = simd_load(vx, px + x_st * 3 + 32);    _ = simd_fma_f32(acc3, vw1, vx)
+            pw = pw + 32
+            px = px + 64
+            rem = rem - 16
+        }
+        loop {
+            if rem < 8 { break }
+            _ = simd_load_128(vw0, pw); _ = simd_merge_128(vw0, vw0, vw0); _ = simd_shuffle_u8(vw0, vw0, vsh)
+            _ = simd_load(vx, px);               _ = simd_fma_f32(acc0, vw0, vx)
+            _ = simd_load(vx, px + x_st);        _ = simd_fma_f32(acc1, vw0, vx)
+            _ = simd_load(vx, px + (x_st << 1)); _ = simd_fma_f32(acc2, vw0, vx)
+            _ = simd_load(vx, px + x_st * 3);    _ = simd_fma_f32(acc3, vw0, vx)
+            pw = pw + 16; px = px + 32; rem = rem - 8
+        }
+        let s0: f32 = simd_hsum_f32(acc0)
+        let s1: f32 = simd_hsum_f32(acc1)
+        let s2: f32 = simd_hsum_f32(acc2)
+        let s3: f32 = simd_hsum_f32(acc3)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,                u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride,     u64(f32_to_bits(s1)))
+        _ = ptr_write_u32(ob + y_stride * 2, u64(f32_to_bits(s2)))
+        _ = ptr_write_u32(ob + y_stride * 3, u64(f32_to_bits(s3)))
+        r = r + 1
+    }
+    _ = simd_end()
+    0
+
+// BF16 2-token CHUNK PURE-VEX AVX2+FMA GEMM
+fn gemm_bf16_2tok_chunk(pW: u64, px_base: u64, out_base: u64, r0: u64, r1: u64, K: u64, y_stride: u64) cap(io) -> u64 =
+    let acc0: f32x8 = 0
+    let acc1: f32x8 = 0
+    let vsh: u8x32 = 0
+    let vw0: f32x8 = 0
+    let vw1: f32x8 = 0
+    let vx: f32x8 = 0
+    _ = simd_load(vsh, ptr_of(qext_bf16_shuf))
+    let r_bytes: u64 = K << 1
+    let x_st: u64 = K << 2
+    let r: u64 = r0
+    loop {
+        if r >= r1 { break }
+        let pw: u64 = pW + r * r_bytes
+        let px: u64 = px_base
+        let rem: u64 = K
+        _ = simd_xor(acc0, acc0, acc0)
+        _ = simd_xor(acc1, acc1, acc1)
+        loop {
+            if rem < 16 { break }
+            _ = simd_load_128(vw0, pw);      _ = simd_merge_128(vw0, vw0, vw0); _ = simd_shuffle_u8(vw0, vw0, vsh)
+            _ = simd_load_128(vw1, pw + 16); _ = simd_merge_128(vw1, vw1, vw1); _ = simd_shuffle_u8(vw1, vw1, vsh)
+            _ = simd_load(vx, px);             _ = simd_fma_f32(acc0, vw0, vx)
+            _ = simd_load(vx, px + 32);        _ = simd_fma_f32(acc0, vw1, vx)
+            _ = simd_load(vx, px + x_st);      _ = simd_fma_f32(acc1, vw0, vx)
+            _ = simd_load(vx, px + x_st + 32); _ = simd_fma_f32(acc1, vw1, vx)
+            pw = pw + 32
+            px = px + 64
+            rem = rem - 16
+        }
+        loop {
+            if rem < 8 { break }
+            _ = simd_load_128(vw0, pw); _ = simd_merge_128(vw0, vw0, vw0); _ = simd_shuffle_u8(vw0, vw0, vsh)
+            _ = simd_load(vx, px);        _ = simd_fma_f32(acc0, vw0, vx)
+            _ = simd_load(vx, px + x_st); _ = simd_fma_f32(acc1, vw0, vx)
+            pw = pw + 16; px = px + 32; rem = rem - 8
+        }
+        let s0: f32 = simd_hsum_f32(acc0)
+        let s1: f32 = simd_hsum_f32(acc1)
+        let ob: u64 = out_base + (r << 2)
+        _ = ptr_write_u32(ob,            u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(ob + y_stride, u64(f32_to_bits(s1)))
+        r = r + 1
+    }
+    _ = simd_end()
+    0
+
 // ---------------------------------------------------------------------------
 // 6. FP8 E4M3FN — 100% In-Register Pure-VEX AVX2+FMA Decode & Matvec (ZERO STLF!)
 //    Processes 16 FP8 weights per inner iteration via `vpshufb` + `cmpgt_i8`
@@ -727,8 +1584,6 @@ fn gemv_bf16_chunk(pW: u64, pX: u64, pY: u64, r0: u64, r1: u64, K: u64) cap(io) 
 
 fn dot_fp8_e4m3_inreg(pw: u64, px: u64, K: u64) cap(io) -> f32 =
     let pc: u64 = ptr_of(qext_fp8_c)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let acc: f32x8 = 0
     let vsh_lo: u8x32 = 0
     let vsh_hi: u8x32 = 0
@@ -816,8 +1671,6 @@ fn gemv_int4_g128_core(pQW: u64, pSc: u64, pQZ: u64, pX: u64, pY: u64,
                        r0: u64, r1: u64, K: u64, is_gptq: u64) cap(io) -> u64 =
     let p_f16: u64 = ptr_of(k_f16_lut)
     let p_u6: u64 = ptr_of(qext_u6_lut)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let tot_acc: f32x8 = 0
     let grp_acc: f32x8 = 0
     let vsh_lo: u8x32 = 0
@@ -901,8 +1754,6 @@ fn gemv_gptq_g128_chunk(pQW: u64, pSc: u64, pQZ: u64, pX: u64, pY: u64, r0: u64,
 fn kv_quant_page_q8(src_f32: u64, dst_q8: u64, n_elems: u64) cap(io) -> u64 =
     buf qtmp: [i32; 32]
     let ptmp: u64 = ptr_of(qtmp)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vabs: f32x8 = 0
     let x0: f32x8 = 0
     let x1: f32x8 = 0
@@ -974,8 +1825,6 @@ fn kv_quant_page_q8(src_f32: u64, dst_q8: u64, n_elems: u64) cap(io) -> u64 =
 fn kv_dequant_dot_q8(q_f32: u64, kv_q8: u64, head_dim: u64) cap(io) -> f32 =
     let p_f16: u64 = ptr_of(k_f16_lut)
     let pc: u64 = ptr_of(qext_fp8_c)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let tot_acc: f32x8 = 0
     let blk_acc: f32x8 = 0
     let vsh_lo: u8x32 = 0
@@ -1020,8 +1869,6 @@ fn kv_dequant_dot_q8(q_f32: u64, kv_q8: u64, head_dim: u64) cap(io) -> f32 =
 fn kv_v_accum_q8(out_f32: u64, kv_q8: u64, weight: f32, head_dim: u64) cap(io) -> u64 =
     let p_f16: u64 = ptr_of(k_f16_lut)
     let pc: u64 = ptr_of(qext_fp8_c)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vw: f32x8 = 0
     let vd: f32x8 = 0
     let vsh_lo: u8x32 = 0
@@ -1091,8 +1938,6 @@ fn kv_dequant_dot_fp8(q_f32: u64, kv_fp8: u64, page_scale: f32, head_dim: u64) c
 // 100% In-Register Pure-VEX AVX2 FP8 E4M3 KV V-Cache Accumulate: `out += weight_scaled * dequant(v_fp8)`
 fn kv_v_accum_fp8(out_f32: u64, kv_fp8: u64, weight_scaled: f32, head_dim: u64) cap(io) -> u64 =
     let pc: u64 = ptr_of(qext_fp8_c)
-    let v0: f32x8 = 0
-    let v1: f32x8 = 0
     let vw: f32x8 = 0
     let vsh_lo: u8x32 = 0
     let vsh_hi: u8x32 = 0

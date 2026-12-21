@@ -70,20 +70,26 @@ state m_wdown_p:     [u64; 64].align(64)
 state m_wdown_t:     [u64; 64].align(64)
 
 // Memory arenas (all anonymous RW mmap, cleanly unmapped on model_close)
-state m_rope_arena: [u64; 2].align(64)  // cos[max_ctx * half] + sin[max_ctx * half]
-state m_kv_arena:   [u64; 2].align(64)  // physical PagedAttention FP16 KV pool
-state m_act_arena:  [u64; 2].align(64)  // batched activation workspace
+state m_rope_arena:   [u64; 2].align(64)  // cos[max_ctx * half] + sin[max_ctx * half]
+state m_kv_arena:     [u64; 2].align(64)  // physical PagedAttention FP16 KV pool
+state m_act_arena:    [u64; 2].align(64)  // batched activation workspace
+state m_repack_arena: [u64; 2].align(64)  // persistent Q4_0_8x8 repacked layer weights
 
 // Pointers inside `m_act_arena`
 //   [0]=x, [1]=xb, [2]=xb2, [3]=q, [4]=k, [5]=v, [6]=gate, [7]=up,
-//   [8]=x_qs, [9]=x_ds, [10]=logits, [11]=cos_base, [12]=sin_base
-state m_bufs: [u64; 16].align(64)
+//   [8]=x_qs, [9]=x_ds, [10]=logits, [11]=cos_base, [12]=sin_base,
+//   [13]=p_qs (packed-8), [14]=p_ds (packed-8)
+state m_bufs:   [u64; 16].align(64)
+// Dedicated race-free FFN-down quantized input buffers (output of fused SwiGLU+Quantize):
+//   [0]=ffn_x_qs, [1]=ffn_x_ds, [2]=ffn_p_qs, [3]=ffn_p_ds
+state m_qbufs2: [u64; 4].align(64)
 
 // Scratch for tensor name formatting & fused kernel dispatch descriptors
 state m_tname_buf: [u8; 64].align(64)
 state m_attn_desc: [u64; 16].align(64)
 state m_qkv_desc:  [u64; 24].align(64)
 state m_ffn_desc:  [u64; 16].align(64)
+state m_rope_desc: [u64; 16].align(64)
 state m_seq_lens:  [u32; 64].align(64)
 
 // Tensor name literals
@@ -219,8 +225,21 @@ fn model_close() cap(io) -> u64 =
     _ = m_free_arena(ptr_of(m_rope_arena))
     _ = m_free_arena(ptr_of(m_kv_arena))
     _ = m_free_arena(ptr_of(m_act_arena))
+    _ = m_free_arena(ptr_of(m_repack_arena))
     _ = gguf_close()
     m_cfg[0] = 0
+    0
+
+fn m_repack_one_q4(pSrc: u64, pDst: u64, N: u64, K: u64, nt: u64) cap(io) -> u64 =
+    let n_blk: u64 = K >> 5
+    _ = tp_dispatch(14, nt, N >> 3, 8, pSrc, pDst, n_blk, 0, 0, 0, 0, 0)
+    // Release replaced file-backed GGUF pages so Peak RSS stays minimal!
+    let orig_bytes: u64 = N * n_blk * 18
+    let pg0: u64 = (pSrc + 4095) & 0xFFFFFFFFFFFFF000
+    let pg1: u64 = (pSrc + orig_bytes) & 0xFFFFFFFFFFFFF000
+    if pg1 > pg0 {
+        _ = sys_syscall(28, pg0, pg1 - pg0, 4)
+    }
     0
 
 // Load GGUF model, initialize tokenizer, threadpool, RoPE tables, paged KV pool,
@@ -329,6 +348,67 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
         l = l + 1
     }
 
+    // Parallel 14-core Q4_0 -> persistent compact 144B Q4_0_8x8 (type 102) repacking!
+    let kv_dim: u64 = m_cfg[9]
+    let can_rp_dim: u64 = if (dim & 31) == 0 { 1 } else { 0 }
+    let can_rp_kv:  u64 = if can_rp_dim == 1 and (kv_dim & 7) == 0 { 1 } else { 0 }
+    let can_rp_hd:  u64 = if can_rp_dim == 1 and (hdim & 31) == 0 { 1 } else { 0 }
+    let sz_rp_q:  u64 = m_align64((dim >> 3) * (dim >> 5) * 144)
+    let sz_rp_kv: u64 = m_align64((kv_dim >> 3) * (dim >> 5) * 144)
+    let sz_rp_gu: u64 = m_align64((hdim >> 3) * (dim >> 5) * 144)
+    let sz_rp_dn: u64 = m_align64((dim >> 3) * (hdim >> 5) * 144)
+    let tot_rp: u64 = 0
+    l = 0
+    loop {
+        if l >= n_layers { break }
+        if can_rp_dim == 1 and m_wq_t[l] == 2 { tot_rp = tot_rp + sz_rp_q }
+        if can_rp_kv  == 1 and m_wk_t[l] == 2 { tot_rp = tot_rp + sz_rp_kv }
+        if can_rp_kv  == 1 and m_wv_t[l] == 2 { tot_rp = tot_rp + sz_rp_kv }
+        if can_rp_dim == 1 and m_wo_t[l] == 2 { tot_rp = tot_rp + sz_rp_q }
+        if can_rp_hd  == 1 and m_wgate_t[l] == 2 { tot_rp = tot_rp + sz_rp_gu }
+        if can_rp_hd  == 1 and m_wup_t[l]   == 2 { tot_rp = tot_rp + sz_rp_gu }
+        if can_rp_hd  == 1 and m_wdown_t[l] == 2 { tot_rp = tot_rp + sz_rp_dn }
+        l = l + 1
+    }
+    if tot_rp > 0 {
+        let rcur: u64 = m_alloc_arena(ptr_of(m_repack_arena), tot_rp)
+        if rcur == 0 { return -419 }
+        let nt_rp: u64 = m_cfg[23]
+        l = 0
+        loop {
+            if l >= n_layers { break }
+            if can_rp_dim == 1 and m_wq_t[l] == 2 {
+                _ = m_repack_one_q4(m_wq_p[l], rcur, dim, dim, nt_rp)
+                m_wq_p[l] = rcur; m_wq_t[l] = 102; rcur = rcur + sz_rp_q
+            }
+            if can_rp_kv == 1 and m_wk_t[l] == 2 {
+                _ = m_repack_one_q4(m_wk_p[l], rcur, kv_dim, dim, nt_rp)
+                m_wk_p[l] = rcur; m_wk_t[l] = 102; rcur = rcur + sz_rp_kv
+            }
+            if can_rp_kv == 1 and m_wv_t[l] == 2 {
+                _ = m_repack_one_q4(m_wv_p[l], rcur, kv_dim, dim, nt_rp)
+                m_wv_p[l] = rcur; m_wv_t[l] = 102; rcur = rcur + sz_rp_kv
+            }
+            if can_rp_dim == 1 and m_wo_t[l] == 2 {
+                _ = m_repack_one_q4(m_wo_p[l], rcur, dim, dim, nt_rp)
+                m_wo_p[l] = rcur; m_wo_t[l] = 102; rcur = rcur + sz_rp_q
+            }
+            if can_rp_hd == 1 and m_wgate_t[l] == 2 {
+                _ = m_repack_one_q4(m_wgate_p[l], rcur, hdim, dim, nt_rp)
+                m_wgate_p[l] = rcur; m_wgate_t[l] = 102; rcur = rcur + sz_rp_gu
+            }
+            if can_rp_hd == 1 and m_wup_t[l] == 2 {
+                _ = m_repack_one_q4(m_wup_p[l], rcur, hdim, dim, nt_rp)
+                m_wup_p[l] = rcur; m_wup_t[l] = 102; rcur = rcur + sz_rp_gu
+            }
+            if can_rp_hd == 1 and m_wdown_t[l] == 2 {
+                _ = m_repack_one_q4(m_wdown_p[l], rcur, dim, hdim, nt_rp)
+                m_wdown_p[l] = rcur; m_wdown_t[l] = 102; rcur = rcur + sz_rp_dn
+            }
+            l = l + 1
+        }
+    }
+
     // Build RoPE tables
     if m_build_rope_tables(max_ctx, head_dim, m_cfg[13]) < 0 { return -420 }
 
@@ -343,16 +423,18 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     if m_alloc_arena(ptr_of(m_kv_arena), kv_bytes) == 0 { return -421 }
     _ = kv_init(kv_blks)
 
-    // Allocate unified batched activation workspace
-    let kv_dim: u64 = m_cfg[9]
+    // Allocate unified batched activation workspace (+ compact packed-8 & race-free FFN quant buffers)
     let max_k: u64 = if hdim > dim { hdim } else { dim }
+    let n_panels: u64 = (max_b + 7) >> 3
     let sz_x: u64     = m_align64(max_b * dim * 4)
     let sz_kv: u64    = m_align64(max_b * kv_dim * 4)
     let sz_ffn: u64   = m_align64(max_b * hdim * 4)
     let sz_qs: u64    = m_align64(max_b * max_k)
     let sz_ds: u64    = m_align64(max_b * (max_k >> 5) * 16)
+    let sz_pqs: u64   = m_align64(n_panels * (max_k >> 5) * 256)
+    let sz_pds: u64   = m_align64(n_panels * (max_k >> 5) * 64)
     let sz_log: u64   = m_align64(max_b * vocab * 4)
-    let tot_act: u64  = sz_x * 4 + sz_kv * 2 + sz_ffn * 2 + sz_qs + sz_ds + sz_log
+    let tot_act: u64  = sz_x * 4 + sz_kv * 2 + sz_ffn * 2 + sz_qs * 2 + sz_ds * 2 + sz_pqs * 2 + sz_pds * 2 + sz_log
     let ap: u64 = m_alloc_arena(ptr_of(m_act_arena), tot_act)
     if ap == 0 { return -422 }
 
@@ -367,7 +449,33 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     m_bufs[7]  = cur; cur = cur + sz_ffn    // up
     m_bufs[8]  = cur; cur = cur + sz_qs     // x_qs
     m_bufs[9]  = cur; cur = cur + sz_ds     // x_ds
+    m_bufs[13] = cur; cur = cur + sz_pqs    // p_qs (packed-8)
+    m_bufs[14] = cur; cur = cur + sz_pds    // p_ds (packed-8)
+    m_qbufs2[0] = cur; cur = cur + sz_qs    // ffn_x_qs (race-free SwiGLU+Quant output)
+    m_qbufs2[1] = cur; cur = cur + sz_ds    // ffn_x_ds
+    m_qbufs2[2] = cur; cur = cur + sz_pqs   // ffn_p_qs
+    m_qbufs2[3] = cur; cur = cur + sz_pds   // ffn_p_ds
     m_bufs[10] = cur                        // logits
+
+    // Pre-fault output.weight PTEs (MADV_POPULATE_READ=22) so 1st request Cold TTFT pays ZERO page faults!
+    let lmp: u64 = m_glob_w[3]
+    let lmt: u64 = m_glob_w[4]
+    let lm_bytes: u64 = if lmt == 14 { vocab * (dim >> 8) * 210 }
+                        else if lmt == 2 { vocab * (dim >> 5) * 18 }
+                        else if lmt == 8 { vocab * (dim >> 5) * 34 }
+                        else if lmt == 12 { vocab * (dim >> 8) * 144 }
+                        else if lmt == 13 { vocab * (dim >> 8) * 176 }
+                        else { 0 }
+    if lm_bytes > 0 {
+        let lp0: u64 = lmp & 0xFFFFFFFFFFFFF000
+        let lp1: u64 = (lmp + lm_bytes + 4095) & 0xFFFFFFFFFFFFF000
+        _ = sys_syscall(28, lp0, lp1 - lp0, 22)
+    }
+    // Pre-fault working activation prefix + 1 logits row (MADV_POPULATE_WRITE=23) without bloating RSS!
+    let act_warm: u64 = ((cur - ap) + vocab * 4 + 4095) & 0xFFFFFFFFFFFFF000
+    if act_warm <= m_act_arena[1] {
+        _ = sys_syscall(28, ap, act_warm, 23)
+    }
 
     let t1: u64 = now_ns()
     m_cfg[22] = if t1 >= t0 { t1 - t0 } else { 0 }
@@ -375,8 +483,14 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     0
 
 // ---------------------------------------------------------------------------
-// 4. Unified Linear Dispatch (GEMV for B=1, 4-Token Weight-Reuse GEMM for B>1)
+// 4. Unified Linear Dispatch (GEMV for B=1, Packed-8 Comptime GEMM for B>1)
 // ---------------------------------------------------------------------------
+
+fn m_is_pack_qtype(gt: u64) with Inline -> u64 =
+    if gt == 2 or gt == 8 or gt == 102 { 1 } else { 0 }
+
+fn m_is_quant_qtype(gt: u64) with Inline -> u64 =
+    if gt == 2 or gt == 8 or gt == 12 or gt == 13 or gt == 14 or gt == 23 or gt == 102 { 1 } else { 0 }
 
 fn m_quantize_batch(x_f32: u64, B: u64, K: u64) cap(io) -> u64 =
     let qs_base: u64 = m_bufs[8]
@@ -396,6 +510,38 @@ fn m_quantize_batch(x_f32: u64, B: u64, K: u64) cap(io) -> u64 =
     }
     0
 
+fn m_quantize_pack(x_f32: u64, B: u64, K: u64, use_pack: u64) cap(io) -> u64 =
+    if B == 1 {
+        return quantize_f32_to_q8_1(x_f32, m_bufs[8], m_bufs[9], K)
+    }
+    if use_pack == 1 {
+        _ = tp_dispatch(9, m_cfg[23], B, 1, x_f32, m_bufs[13], m_bufs[14], K, 0, 0, 0, 0)
+        let rem_s: u64 = B & 7
+        if rem_s != 0 {
+            let last_p: u64 = B >> 3
+            _ = zero_pack6_tail_slots(m_bufs[14] + last_p * ((K >> 5) << 6), rem_s, K)
+        }
+        return 0
+    }
+    m_quantize_batch(x_f32, B, K)
+
+fn m_res_rmsnorm_quant(bx: u64, res: u64, wn: u64, out_f32: u64, B: u64, dim: u64, eps_bits: u64, use_pack: u64) cap(io) -> u64 =
+    if B == 1 {
+        if res != 0 { _ = vec_add_inplace_f32(bx, res, dim) }
+        return rmsnorm_quantize_q8_1(out_f32, m_bufs[8], m_bufs[9], bx, wn, dim, bits_to_f32(u32(eps_bits)))
+    }
+    if use_pack == 1 {
+        _ = tp_dispatch(8, m_cfg[23], B, 1, bx, res, wn, out_f32, m_bufs[13], m_bufs[14], (u64(1) << 32) | dim, eps_bits)
+        let rem_s: u64 = B & 7
+        if rem_s != 0 {
+            let last_p: u64 = B >> 3
+            _ = zero_pack6_tail_slots(m_bufs[14] + last_p * ((dim >> 5) << 6), rem_s, dim)
+        }
+        return 0
+    }
+    _ = tp_dispatch(8, m_cfg[23], B, 1, bx, res, wn, out_f32, m_bufs[8], m_bufs[9], dim, eps_bits)
+    0
+
 fn m_linear(pW: u64, gtype: u64, pBias: u64, x_f32: u64, y_out: u64, N: u64, K: u64, B: u64) cap(io) -> u64 =
     let nt: u64 = m_cfg[23]
     let chunk: u64 = if N >= 8192 { 128 } else if N >= 1024 { 32 } else if N >= 256 { 16 } else { 8 }
@@ -404,6 +550,19 @@ fn m_linear(pW: u64, gtype: u64, pBias: u64, x_f32: u64, y_out: u64, N: u64, K: 
     } else {
         let gb: u64 = (gtype << 32) | (B & 0xFFFFFFFF)
         _ = tp_dispatch(2, nt, N, chunk, pW, m_bufs[8], m_bufs[9], y_out, pBias, K, gb, x_f32)
+    }
+    0
+
+fn m_linear_fast(pW: u64, gtype: u64, pBias: u64, in_qs: u64, in_ds: u64, x_f32: u64,
+                 y_out: u64, N: u64, K: u64, B: u64, is_packed: u64) cap(io) -> u64 =
+    let nt: u64 = m_cfg[23]
+    if B == 1 {
+        let chunk: u64 = if N >= 65536 { 256 } else if N >= 8192 { 128 } else if N >= 1024 { 32 } else if N >= 256 { 16 } else { 8 }
+        _ = tp_dispatch(1, nt, N, chunk, pW, in_qs, in_ds, y_out, pBias, K, gtype, x_f32)
+    } else {
+        let chunk: u64 = if N >= 8192 { 64 } else if K >= 4096 and B >= 8 { 8 } else if N >= 1024 { 16 } else { 8 }
+        let gb: u64 = (is_packed << 48) | ((gtype & 0xFFFF) << 32) | (B & 0xFFFFFFFF)
+        _ = tp_dispatch(10, nt, N, chunk, pW, in_qs, in_ds, y_out, pBias, K, gb, x_f32)
     }
     0
 
@@ -473,99 +632,149 @@ fn model_forward_batch(tok_ids_p: u64, seq_ids_p: u64, pos_p: u64, B: u64, all_l
     m_attn_desc[10] = seq_ids_p
     m_attn_desc[11] = ptr_of(m_seq_lens)
 
-    // 2. Transformer Layer Loop
+    // Prepare invariant fields of RoPE+KV-store descriptor
+    m_rope_desc[0]  = bq
+    m_rope_desc[1]  = bk
+    m_rope_desc[2]  = bv
+    m_rope_desc[3]  = pos_p
+    m_rope_desc[4]  = seq_ids_p
+    m_rope_desc[5]  = cos_base
+    m_rope_desc[6]  = sin_base
+    m_rope_desc[7]  = m_kv_arena[0]
+    m_rope_desc[8]  = m_cfg[21]
+    m_rope_desc[9]  = m_cfg[20]
+    m_rope_desc[10] = m_cfg[19]
+    m_rope_desc[12] = n_heads
+    m_rope_desc[13] = n_kv_heads
+    m_rope_desc[14] = head_dim
+    m_rope_desc[15] = is_neox
+
+    // 2. Transformer Layer Loop (Fused ResAdd+RMSNorm+Quant, Packed-8 Comptime GEMM, Fused SwiGLU+Quant!)
+    let eps_bits: u64 = m_cfg[14]
     let l: u64 = 0
     loop {
         if l >= n_layers { break }
 
-        // 2a. Attention RMSNorm
-        let an_p: u64 = m_attn_norm_p[l]
-        t = 0
-        loop {
-            if t >= B { break }
-            _ = rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, an_p, dim, rms_eps)
-            t = t + 1
-        }
+        // 2a+2b. Fused [Prev Wdown ResAdd] + Attention RMSNorm + Q8_1/Packed-8 Quantize + QKV dispatch!
+        let wqt: u64 = m_wq_t[l]
+        let wkt: u64 = m_wk_t[l]
+        let wvt: u64 = m_wv_t[l]
+        let qkv_pack: u64 = if B > 1 and m_is_pack_qtype(wqt) == 1 and m_is_pack_qtype(wkt) == 1 and m_is_pack_qtype(wvt) == 1 { 1 } else { 0 }
+        let qkv_f32: u64 = if m_is_quant_qtype(wqt) == 1 and m_is_quant_qtype(wkt) == 1 and m_is_quant_qtype(wvt) == 1 { 0 } else { bxb }
+        let prev_res: u64 = if l > 0 { bxb2 } else { 0 }
+        _ = m_res_rmsnorm_quant(bx, prev_res, m_attn_norm_p[l], qkv_f32, B, dim, eps_bits, qkv_pack)
 
-        // 2b. Quantize normalized activations ONCE & fused Q+K+V single-barrier dispatch!
-        _ = m_quantize_batch(bxb, B, dim)
-        m_qkv_desc[0]  = m_wq_p[l];  m_qkv_desc[1]  = m_wq_t[l];  m_qkv_desc[2]  = m_bq_p[l]; m_qkv_desc[3] = dim
-        m_qkv_desc[4]  = m_wk_p[l];  m_qkv_desc[5]  = m_wk_t[l];  m_qkv_desc[6]  = m_bk_p[l]; m_qkv_desc[7] = kv_dim
-        m_qkv_desc[8]  = m_wv_p[l];  m_qkv_desc[9]  = m_wv_t[l];  m_qkv_desc[10] = m_bv_p[l]; m_qkv_desc[11] = dim
-        m_qkv_desc[12] = m_bufs[8];  m_qkv_desc[13] = m_bufs[9]
+        m_qkv_desc[0]  = m_wq_p[l];  m_qkv_desc[1]  = wqt;  m_qkv_desc[2]  = m_bq_p[l]; m_qkv_desc[3] = dim
+        m_qkv_desc[4]  = m_wk_p[l];  m_qkv_desc[5]  = wkt;  m_qkv_desc[6]  = m_bk_p[l]; m_qkv_desc[7] = kv_dim
+        m_qkv_desc[8]  = m_wv_p[l];  m_qkv_desc[9]  = wvt;  m_qkv_desc[10] = m_bv_p[l]; m_qkv_desc[11] = dim
+        m_qkv_desc[12] = if qkv_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+        m_qkv_desc[13] = if qkv_pack == 1 { m_bufs[14] } else { m_bufs[9] }
         m_qkv_desc[14] = bq;         m_qkv_desc[15] = bk;         m_qkv_desc[16] = bv
-        m_qkv_desc[17] = B;          m_qkv_desc[18] = bxb
-        _ = tp_dispatch(5, nt, dim + kv_dim * 2, 16, ptr_of(m_qkv_desc), 0, 0, 0, 0, 0, 0, 0)
+        m_qkv_desc[17] = B;          m_qkv_desc[18] = bxb;        m_qkv_desc[19] = qkv_pack
+        let qkv_chunk: u64 = 16
+        _ = tp_dispatch(11, nt, dim + kv_dim * 2, qkv_chunk, ptr_of(m_qkv_desc), 0, 0, 0, 0, 0, 0, 0)
 
-        // 2c. RoPE on Q & K + Store K, V into physical FP16 PagedAttention KV pool
-        t = 0
-        loop {
-            if t >= B { break }
-            let pos: u64 = u64(ptr_read_u32(pos_p + (t << 2)))
-            let sid: u64 = u64(ptr_read_u32(seq_ids_p + (t << 2)))
-            let cos_r: u64 = cos_base + pos * half_b
-            let sin_r: u64 = sin_base + pos * half_b
-            _ = apply_rope_f32(bq + t * dim_b, n_heads, head_dim, cos_r, sin_r, is_neox)
-            _ = apply_rope_f32(bk + t * kv_b, n_kv_heads, head_dim, cos_r, sin_r, is_neox)
-            _ = kv_store_token_f16(m_kv_arena[0], m_cfg[21], m_cfg[20], m_cfg[19],
-                                   sid, l, pos, bk + t * kv_b, bv + t * kv_b, n_kv_heads, head_dim)
-            t = t + 1
+        // 2c. RoPE on Q & K + Store K, V into physical FP16 PagedAttention KV pool (parallel when B >= 4!)
+        if B >= 4 {
+            m_rope_desc[11] = l
+            _ = tp_dispatch(13, nt, B, 1, ptr_of(m_rope_desc), 0, 0, 0, 0, 0, 0, 0)
+        } else {
+            t = 0
+            loop {
+                if t >= B { break }
+                let pos: u64 = u64(ptr_read_u32(pos_p + (t << 2)))
+                let sid: u64 = u64(ptr_read_u32(seq_ids_p + (t << 2)))
+                let cos_r: u64 = cos_base + pos * half_b
+                let sin_r: u64 = sin_base + pos * half_b
+                _ = apply_rope_f32(bq + t * dim_b, n_heads, head_dim, cos_r, sin_r, is_neox)
+                _ = apply_rope_f32(bk + t * kv_b, n_kv_heads, head_dim, cos_r, sin_r, is_neox)
+                _ = kv_store_token_f16(m_kv_arena[0], m_cfg[21], m_cfg[20], m_cfg[19],
+                                       sid, l, pos, bk + t * kv_b, bv + t * kv_b, n_kv_heads, head_dim)
+                t = t + 1
+            }
         }
 
-        // 2d. Parallel Fused GQA PagedAttention (all B * n_heads in parallel!)
+        // 2d+2e. Fused GQA PagedAttention + Pack8 Quantize + Output projection Wo!
         m_attn_desc[4] = l
-        _ = tp_dispatch(3, nt, B * n_heads, 1, ptr_of(m_attn_desc), 0, 0, 0, 0, 0, 0, 0)
-
-        // 2e. Output projection Wo + residual add
-        _ = m_quantize_batch(bxb, B, dim)
-        _ = m_linear(m_wo_p[l], m_wo_t[l], 0, bxb, bxb2, dim, dim, B)
-        _ = vec_add_inplace_f32(bx, bxb2, B * dim)
-
-        // 2f+2g. FFN RMSNorm + Quantize ONCE + Fused Wgate+Wup+SwiGLU single-barrier dispatch!
-        let fn_p: u64 = m_ffn_norm_p[l]
-        t = 0
-        loop {
-            if t >= B { break }
-            _ = rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, fn_p, dim, rms_eps)
-            t = t + 1
+        let wot: u64 = m_wo_t[l]
+        let wo_pack: u64 = if B > 1 and m_is_pack_qtype(wot) == 1 { 1 } else { 0 }
+        if B >= 14 and wo_pack == 1 {
+            _ = tp_dispatch(15, nt, B, 1, ptr_of(m_attn_desc), m_bufs[13], m_bufs[14], 0, 0, 0, 0, 0)
+            let rem_s: u64 = B & 7
+            if rem_s != 0 {
+                let last_p: u64 = B >> 3
+                _ = zero_pack6_tail_slots(m_bufs[14] + last_p * ((dim >> 5) << 6), rem_s, dim)
+            }
+        } else {
+            _ = tp_dispatch(3, nt, B * n_heads, 1, ptr_of(m_attn_desc), 0, 0, 0, 0, 0, 0, 0)
+            if m_is_quant_qtype(wot) == 1 {
+                _ = m_quantize_pack(bxb, B, dim, wo_pack)
+            }
         }
-        _ = m_quantize_batch(bxb, B, dim)
-        m_ffn_desc[0]  = m_wgate_p[l]; m_ffn_desc[1] = m_wgate_t[l]
-        m_ffn_desc[2]  = m_wup_p[l];   m_ffn_desc[3] = m_wup_t[l]
+        let wo_qs: u64 = if wo_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+        let wo_ds: u64 = if wo_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+        _ = m_linear_fast(m_wo_p[l], wot, 0, wo_qs, wo_ds, bxb, bxb2, dim, dim, B, wo_pack)
+
+        // 2f+2g. Fused [Wo ResAdd + FFN RMSNorm + Quantize] -> Fused [Wgate + Wup + AVX2 SwiGLU + Quantize]!
+        let wgt: u64 = m_wgate_t[l]
+        let wut: u64 = m_wup_t[l]
+        let wdt: u64 = m_wdown_t[l]
+        let gu_pack: u64 = if B > 1 and m_is_pack_qtype(wgt) == 1 and m_is_pack_qtype(wut) == 1 { 1 } else { 0 }
+        let gu_f32: u64 = if m_is_quant_qtype(wgt) == 1 and m_is_quant_qtype(wut) == 1 { 0 } else { bxb }
+        _ = m_res_rmsnorm_quant(bx, bxb2, m_ffn_norm_p[l], gu_f32, B, dim, eps_bits, gu_pack)
+
+        let wd_mode: u64 = if (hdim & 31) != 0 { 0 }
+                           else if B > 1 and m_is_pack_qtype(wdt) == 1 { 2 }
+                           else if m_is_quant_qtype(wdt) == 1 { 1 }
+                           else { 0 }
+        let wd_qs: u64 = if wd_mode == 2 { m_qbufs2[2] } else { m_qbufs2[0] }
+        let wd_ds: u64 = if wd_mode == 2 { m_qbufs2[3] } else { m_qbufs2[1] }
+
+        m_ffn_desc[0]  = m_wgate_p[l]; m_ffn_desc[1] = wgt
+        m_ffn_desc[2]  = m_wup_p[l];   m_ffn_desc[3] = wut
         m_ffn_desc[4]  = dim
-        m_ffn_desc[5]  = m_bufs[8];    m_ffn_desc[6] = m_bufs[9]
+        m_ffn_desc[5]  = if gu_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+        m_ffn_desc[6]  = if gu_pack == 1 { m_bufs[14] } else { m_bufs[9] }
         m_ffn_desc[7]  = bgate;        m_ffn_desc[8] = bup
         m_ffn_desc[9]  = B;            m_ffn_desc[10] = bxb
-        let ffn_chunk: u64 = if hdim >= 4096 { 32 } else { 16 }
-        _ = tp_dispatch(6, nt, hdim, ffn_chunk, ptr_of(m_ffn_desc), 0, 0, 0, 0, 0, 0, 0)
+        m_ffn_desc[11] = gu_pack
+        m_ffn_desc[12] = wd_qs;        m_ffn_desc[13] = wd_ds
+        m_ffn_desc[14] = wd_mode
+        let ffn_chunk: u64 = if (hdim & 63) == 0 { 64 } else if (hdim & 31) == 0 { 32 } else { 16 }
+        _ = tp_dispatch(12, nt, hdim, ffn_chunk, ptr_of(m_ffn_desc), 0, 0, 0, 0, 0, 0, 0)
 
-        // 2h. Wdown + residual add
-        _ = m_quantize_batch(bgate, B, hdim)
-        _ = m_linear(m_wdown_p[l], m_wdown_t[l], 0, bgate, bxb2, dim, hdim, B)
-        _ = vec_add_inplace_f32(bx, bxb2, B * dim)
+        // 2h. Wdown (consumes fused SwiGLU+Quant output directly; residual add fused into next layer!)
+        let wd_pack: u64 = if wd_mode == 2 { 1 } else { 0 }
+        if wd_mode == 0 and m_is_quant_qtype(wdt) == 1 {
+            _ = m_quantize_batch(bgate, B, hdim)
+            _ = m_linear_fast(m_wdown_p[l], wdt, 0, m_bufs[8], m_bufs[9], bgate, bxb2, dim, hdim, B, 0)
+        } else {
+            _ = m_linear_fast(m_wdown_p[l], wdt, 0, wd_qs, wd_ds, bgate, bxb2, dim, hdim, B, wd_pack)
+        }
 
         l = l + 1
     }
 
-    // 3. Final RMSNorm & lm_head projection
-    if all_logits == 2 { return blogits }
+    // 3. Final Residual-Add + RMSNorm + lm_head projection
+    if all_logits == 2 {
+        _ = vec_add_inplace_f32(bx, bxb2, B * dim)
+        return blogits
+    }
     let on_p: u64 = m_glob_w[2]
+    let lmt: u64 = m_glob_w[4]
     if all_logits == 0 {
-        // Prefill mode: compute logits ONLY for the final token `B - 1`!
-        let last_x: u64 = bx + (B - 1) * dim_b
-        _ = rmsnorm_f32(bxb, last_x, on_p, dim, rms_eps)
-        _ = m_quantize_batch(bxb, 1, dim)
-        _ = m_linear(m_glob_w[3], m_glob_w[4], 0, bxb, blogits, vocab, dim, 1)
+        // Prefill mode: compute residual + RMSNorm + lm_head ONLY for final token `B - 1`!
+        let last_off: u64 = (B - 1) * dim_b
+        _ = vec_add_inplace_f32(bx + last_off, bxb2 + last_off, dim)
+        _ = rmsnorm_quantize_q8_1(bxb, m_bufs[8], m_bufs[9], bx + last_off, on_p, dim, rms_eps)
+        _ = m_linear_fast(m_glob_w[3], lmt, 0, m_bufs[8], m_bufs[9], bxb, blogits, vocab, dim, 1, 0)
     } else {
         // Continuous-batching decode mode: compute logits for ALL `B` tokens!
-        t = 0
-        loop {
-            if t >= B { break }
-            _ = rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, on_p, dim, rms_eps)
-            t = t + 1
-        }
-        _ = m_quantize_batch(bxb, B, dim)
-        _ = m_linear(m_glob_w[3], m_glob_w[4], 0, bxb, blogits, vocab, dim, B)
+        let lm_pack: u64 = if B > 1 and m_is_pack_qtype(lmt) == 1 { 1 } else { 0 }
+        _ = m_res_rmsnorm_quant(bx, bxb2, on_p, bxb, B, dim, eps_bits, lm_pack)
+        let lm_qs: u64 = if lm_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+        let lm_ds: u64 = if lm_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+        _ = m_linear_fast(m_glob_w[3], lmt, 0, lm_qs, lm_ds, bxb, blogits, vocab, dim, B, lm_pack)
     }
     blogits
 

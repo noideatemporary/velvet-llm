@@ -25,8 +25,9 @@ const REQ_MODELS:   [u8] = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"
 const REQ_METRICS:  [u8] = "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
 const REQ_404:      [u8] = "GET /does/not/exist HTTP/1.1\r\nHost: localhost\r\n\r\n"
 const REQ_405:      [u8] = "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
-const REQ_BAD_TE:   [u8] = "POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
-const REQ_OPT:      [u8] = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n"
+const REQ_BAD_TE:     [u8] = "POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+const REQ_BAD_DUP_CL: [u8] = "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+const REQ_OPT:        [u8] = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n"
 const EXP_HTTP_204: [u8] = "HTTP/1.1 204 No Content\r\n"
 const EXP_HTTP_404: [u8] = "HTTP/1.1 404 Not Found\r\n"
 
@@ -152,6 +153,13 @@ fn run_unit_tests() cap(io) -> u64 =
     if http_parse_req(ptr_of(REQ_404), REQ_404.len, 0) != 0 { return 4 }
     if http_parse_req(ptr_of(REQ_405), REQ_405.len, 0) != 8 { return 5 }
     if http_parse_req(ptr_of(REQ_BAD_TE), REQ_BAD_TE.len, 0) != 7 { return 6 }
+    // Anti-smuggling CL.CL (duplicate Content-Length) + OOB slot + typed HttpExtHdr layout checks
+    if http_parse_req(ptr_of(REQ_BAD_DUP_CL), REQ_BAD_DUP_CL.len, 0) != 7 { return 22 }
+    if http_parse_req(ptr_of(REQ_HEALTH), REQ_HEALTH.len, 4096) != 7 { return 23 }
+    if @sizeof(HttpExtHdr) != 96 { return 24 }
+    if @offset(HttpExtHdr, seed) != 0 or @offset(HttpExtHdr, flags) != 8 { return 25 }
+    if @offset(HttpExtHdr, pres_pen) != 24 or @offset(HttpExtHdr, tool_count) != 68 { return 26 }
+    if @offset(HttpExtHdr, consumed_len) != 92 { return 27 }
 
     // Completions JSON parsing + escapes + numeric X-Tenant-Id
     if http_parse_req(ptr_of(REQ_CMPL), REQ_CMPL.len, 1) != 4 { return 7 }

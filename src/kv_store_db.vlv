@@ -23,6 +23,35 @@
 //      multi-tenant isolation across process restarts!
 // ===========================================================================
 
+include "wal_merkle_proof.vlv"
+
+// ---------------------------------------------------------------------------
+// 0. Stage 23 Typed Struct Views (`@sizeof(WalAuditFrame) == 64`, `@sizeof(L2KvBlockHdr) == 48`)
+// ---------------------------------------------------------------------------
+
+struct WalAuditFrame {
+    magic_ver: u64,       // +0  ("VWAL" | ver=1)
+    seq_no: u64,          // +8  (strict monotonic 1, 2, ...)
+    timestamp: u64,       // +16 (unix seconds or monotonic ns)
+    tenant_id: u64,       // +24 (tenant ID)
+    packed_counts: u64,   // +32 (prompt_toks | gen_toks<<32 | prefix_hits<<48)
+    prev_merkle: u64,     // +40 (previous Merkle chain tip)
+    merkle_hash: u64,     // +48 (new Merkle chain tip)
+    frame_csum: u64       // +56 (56-byte frame checksum)
+}
+
+struct L2KvBlockHdr {
+    magic_ver: u64,       // +0  ("KVL2" | ver=1)
+    tenant_id: u64,       // +8
+    bhash: u64,           // +16
+    blk_stride: u64,      // +24
+    payload_csum: u64,    // +32
+    hdr_csum: u64         // +40
+}
+
+const KVDB_WAL_FRAME_BYTES: u64 = @sizeof(WalAuditFrame)
+const KVDB_L2_HDR_BYTES:    u64 = @sizeof(L2KvBlockHdr)
+
 // ---------------------------------------------------------------------------
 // 1. Pure Wall-1 Proved Codec & Merkle-Chain Hash Core
 // ---------------------------------------------------------------------------
@@ -313,6 +342,7 @@ fn kvdb_open(dir_ptr: u64, dir_len: u64, blk_stride: u64) cap(io) -> i64 =
     kvdb_st[0] = 1
 
     // Crash-safe replay of audit.wal: validate every 64-byte frame in chain order
+    // using certified `wal_merkle_proof.vlv` + typed `WalAuditFrame` views!
     let wsz_i: i64 = sys_file_size(wfd)
     let wsz: u64 = if wsz_i > 0 { u64(wsz_i) } else { 0 }
     let off: u64 = 0
@@ -321,24 +351,27 @@ fn kvdb_open(dir_ptr: u64, dir_len: u64, blk_stride: u64) cap(io) -> i64 =
     let fp: u64 = ptr_of(kvdb_io_frame)
 
     loop {
-        if off + 64 > wsz { break }
-        let nr: i64 = kvdb_pread_all(wfd, fp, 64, off)
-        if nr != 64 { break }
-        let w0: u64 = ptr_read_u64(fp)
-        let w1: u64 = ptr_read_u64(fp + 8)
-        let w2: u64 = ptr_read_u64(fp + 16)
-        let w3: u64 = ptr_read_u64(fp + 24)
-        let w4: u64 = ptr_read_u64(fp + 32)
-        let w5: u64 = ptr_read_u64(fp + 40)
-        let w6: u64 = ptr_read_u64(fp + 48)
-        let w7: u64 = ptr_read_u64(fp + 56)
+        let foff: u64 = wal_proof_frame_offset(seq, WAL_PROOF_MAX_FRAMES)
+        if foff == WAL_PROOF_OOB_SENTINEL or foff + KVDB_WAL_FRAME_BYTES > wsz { break }
+        let nr: i64 = kvdb_pread_all(wfd, fp, KVDB_WAL_FRAME_BYTES, foff)
+        if nr != i64(KVDB_WAL_FRAME_BYTES) { break }
+        let w0: u64 = ptr_get_field(fp, WalAuditFrame, magic_ver)
+        let w1: u64 = ptr_get_field(fp, WalAuditFrame, seq_no)
+        let w2: u64 = ptr_get_field(fp, WalAuditFrame, timestamp)
+        let w3: u64 = ptr_get_field(fp, WalAuditFrame, tenant_id)
+        let w4: u64 = ptr_get_field(fp, WalAuditFrame, packed_counts)
+        let w5: u64 = ptr_get_field(fp, WalAuditFrame, prev_merkle)
+        let w6: u64 = ptr_get_field(fp, WalAuditFrame, merkle_hash)
+        let w7: u64 = ptr_get_field(fp, WalAuditFrame, frame_csum)
 
         let exp_csum: u64 = kvdb_wal_frame_csum(w0, w1, w2, w3, w4, w5, w6)
         let exp_m: u64 = kvdb_merkle_step(mhead, seq + 1, w2, w3, w4)
-        if kvdb_wal_hdr_ok(w0) == 1 and w1 == seq + 1 and w5 == mhead and w6 == exp_m and w7 == exp_csum {
+        if wal_proof_chain_step(seq, w1, mhead, w6) == 1
+           and wal_proof_merkle_link(mhead, w5, exp_m, w6) == 1
+           and wal_proof_crc_match(exp_csum, w7, w0, KVDB_WAL_MAGIC_VER) == 1 {
             seq = seq + 1
             mhead = w6
-            off = off + 64
+            off = foff + KVDB_WAL_FRAME_BYTES
         } else {
             // Stop at torn/corrupt tail frame
             break
@@ -370,7 +403,7 @@ fn kvdb_verify_wal() cap(io) -> i64 =
     let wsz_i: i64 = sys_file_size(wfd)
     if wsz_i < 0 { return -3 }
     let wsz: u64 = u64(wsz_i)
-    if (wsz & 63) != 0 { return -1 }
+    if (wsz & (KVDB_WAL_FRAME_BYTES - 1)) != 0 { return -1 }
 
     let off: u64 = 0
     let seq: u64 = 0
@@ -378,24 +411,28 @@ fn kvdb_verify_wal() cap(io) -> i64 =
     let fp: u64 = ptr_of(kvdb_io_frame)
     loop {
         if off >= wsz { break }
-        if kvdb_pread_all(wfd, fp, 64, off) != 64 { return -1 }
-        let w0: u64 = ptr_read_u64(fp)
-        let w1: u64 = ptr_read_u64(fp + 8)
-        let w2: u64 = ptr_read_u64(fp + 16)
-        let w3: u64 = ptr_read_u64(fp + 24)
-        let w4: u64 = ptr_read_u64(fp + 32)
-        let w5: u64 = ptr_read_u64(fp + 40)
-        let w6: u64 = ptr_read_u64(fp + 48)
-        let w7: u64 = ptr_read_u64(fp + 56)
+        let foff: u64 = wal_proof_frame_offset(seq, WAL_PROOF_MAX_FRAMES)
+        if foff == WAL_PROOF_OOB_SENTINEL or foff != off { return -1 }
+        if kvdb_pread_all(wfd, fp, KVDB_WAL_FRAME_BYTES, foff) != i64(KVDB_WAL_FRAME_BYTES) { return -1 }
+        let w0: u64 = ptr_get_field(fp, WalAuditFrame, magic_ver)
+        let w1: u64 = ptr_get_field(fp, WalAuditFrame, seq_no)
+        let w2: u64 = ptr_get_field(fp, WalAuditFrame, timestamp)
+        let w3: u64 = ptr_get_field(fp, WalAuditFrame, tenant_id)
+        let w4: u64 = ptr_get_field(fp, WalAuditFrame, packed_counts)
+        let w5: u64 = ptr_get_field(fp, WalAuditFrame, prev_merkle)
+        let w6: u64 = ptr_get_field(fp, WalAuditFrame, merkle_hash)
+        let w7: u64 = ptr_get_field(fp, WalAuditFrame, frame_csum)
 
         let exp_csum: u64 = kvdb_wal_frame_csum(w0, w1, w2, w3, w4, w5, w6)
         let exp_m: u64 = kvdb_merkle_step(mhead, seq + 1, w2, w3, w4)
-        if kvdb_wal_hdr_ok(w0) == 0 or w1 != seq + 1 or w5 != mhead or w6 != exp_m or w7 != exp_csum {
+        if wal_proof_chain_step(seq, w1, mhead, w6) == 0
+           or wal_proof_merkle_link(mhead, w5, exp_m, w6) == 0
+           or wal_proof_crc_match(exp_csum, w7, w0, KVDB_WAL_MAGIC_VER) == 0 {
             return -1
         }
         seq = seq + 1
         mhead = w6
-        off = off + 64
+        off = foff + KVDB_WAL_FRAME_BYTES
     }
     i64(seq)
 
@@ -404,7 +441,8 @@ fn kvdb_verify_wal() cap(io) -> i64 =
 fn kvdb_append_audit(tenant_id: u64, prompt_toks: u64, gen_toks: u64, prefix_hits: u64) cap(io) -> u64 =
     if kvdb_st[0] == 0 { return 0 }
     let wfd: i64 = i64(kvdb_st[1])
-    let seq: u64 = kvdb_st[3] + 1
+    let prev_seq: u64 = kvdb_st[3]
+    let seq: u64 = prev_seq + 1
     let ts_s: i64 = sys_clock_gettime_real_sec()
     let ts: u64 = if ts_s > 0 { u64(ts_s) } else { now_ns() }
     let packed: u64 = (prompt_toks & 0xFFFFFFFF) | ((gen_toks & 0xFFFF) << 32) | ((prefix_hits & 0xFFFF) << 48)
@@ -413,22 +451,25 @@ fn kvdb_append_audit(tenant_id: u64, prompt_toks: u64, gen_toks: u64, prefix_hit
     let w0: u64 = KVDB_WAL_MAGIC_VER
     let csum: u64 = kvdb_wal_frame_csum(w0, seq, ts, tenant_id, packed, prev_m, next_m)
 
-    let fp: u64 = ptr_of(kvdb_io_frame)
-    _ = ptr_write_u64(fp, w0)
-    _ = ptr_write_u64(fp + 8, seq)
-    _ = ptr_write_u64(fp + 16, ts)
-    _ = ptr_write_u64(fp + 24, tenant_id)
-    _ = ptr_write_u64(fp + 32, packed)
-    _ = ptr_write_u64(fp + 40, prev_m)
-    _ = ptr_write_u64(fp + 48, next_m)
-    _ = ptr_write_u64(fp + 56, csum)
+    if wal_proof_chain_step(prev_seq, seq, prev_m, next_m) == 0 { return 0 }
+    let off: u64 = wal_proof_frame_offset(prev_seq, WAL_PROOF_MAX_FRAMES)
+    if off == WAL_PROOF_OOB_SENTINEL { return 0 }
 
-    let off: u64 = kvdb_st[4]
-    if kvdb_pwrite_all(wfd, fp, 64, off) != 64 { return 0 }
+    let fp: u64 = ptr_of(kvdb_io_frame)
+    _ = ptr_set_field(fp, WalAuditFrame, magic_ver, w0)
+    _ = ptr_set_field(fp, WalAuditFrame, seq_no, seq)
+    _ = ptr_set_field(fp, WalAuditFrame, timestamp, ts)
+    _ = ptr_set_field(fp, WalAuditFrame, tenant_id, tenant_id)
+    _ = ptr_set_field(fp, WalAuditFrame, packed_counts, packed)
+    _ = ptr_set_field(fp, WalAuditFrame, prev_merkle, prev_m)
+    _ = ptr_set_field(fp, WalAuditFrame, merkle_hash, next_m)
+    _ = ptr_set_field(fp, WalAuditFrame, frame_csum, csum)
+
+    if kvdb_pwrite_all(wfd, fp, KVDB_WAL_FRAME_BYTES, off) != i64(KVDB_WAL_FRAME_BYTES) { return 0 }
     _ = sys_fdatasync(wfd)
 
     kvdb_st[3] = seq
-    kvdb_st[4] = off + 64
+    kvdb_st[4] = off + KVDB_WAL_FRAME_BYTES
     kvdb_st[5] = next_m
     next_m
 
@@ -450,19 +491,19 @@ fn kvdb_persist_block(tenant_id: u64, bhash: u64, kv_pool_base: u64, phys_blk: u
     let hcsum: u64 = kvdb_l2_hdr_csum(w0, tenant_id, bhash, blk_stride, pcsum)
 
     let fp: u64 = ptr_of(kvdb_io_frame)
-    _ = ptr_write_u64(fp, w0)
-    _ = ptr_write_u64(fp + 8, tenant_id)
-    _ = ptr_write_u64(fp + 16, bhash)
-    _ = ptr_write_u64(fp + 24, blk_stride)
-    _ = ptr_write_u64(fp + 32, pcsum)
-    _ = ptr_write_u64(fp + 40, hcsum)
+    _ = ptr_set_field(fp, L2KvBlockHdr, magic_ver, w0)
+    _ = ptr_set_field(fp, L2KvBlockHdr, tenant_id, tenant_id)
+    _ = ptr_set_field(fp, L2KvBlockHdr, bhash, bhash)
+    _ = ptr_set_field(fp, L2KvBlockHdr, blk_stride, blk_stride)
+    _ = ptr_set_field(fp, L2KvBlockHdr, payload_csum, pcsum)
+    _ = ptr_set_field(fp, L2KvBlockHdr, hdr_csum, hcsum)
 
     let off: u64 = kvdb_st[6]
-    if kvdb_pwrite_all(lfd, fp, 48, off) != 48 { return 0 }
-    if kvdb_pwrite_all(lfd, payload_ptr, blk_stride, off + 48) != i64(blk_stride) { return 0 }
+    if kvdb_pwrite_all(lfd, fp, KVDB_L2_HDR_BYTES, off) != i64(KVDB_L2_HDR_BYTES) { return 0 }
+    if kvdb_pwrite_all(lfd, payload_ptr, blk_stride, off + KVDB_L2_HDR_BYTES) != i64(blk_stride) { return 0 }
     _ = sys_fdatasync(lfd)
 
-    kvdb_st[6] = off + 48 + blk_stride
+    kvdb_st[6] = off + KVDB_L2_HDR_BYTES + blk_stride
     kvdb_st[7] = kvdb_st[7] + 1
     _ = kvdb_seen_mark(tenant_id, bhash)
     1
@@ -504,18 +545,18 @@ fn kvdb_reload_l2_kv(kv_pool_base: u64, blk_stride: u64) cap(io) -> u64 =
     let fp: u64 = ptr_of(kvdb_io_frame)
 
     loop {
-        if off + 48 > lsz { break }
-        if kvdb_pread_all(lfd, fp, 48, off) != 48 { break }
-        let w0: u64 = ptr_read_u64(fp)
-        let tenant: u64 = ptr_read_u64(fp + 8)
-        let bhash: u64 = ptr_read_u64(fp + 16)
-        let r_stride: u64 = ptr_read_u64(fp + 24)
-        let pcsum: u64 = ptr_read_u64(fp + 32)
-        let hcsum: u64 = ptr_read_u64(fp + 40)
+        if off + KVDB_L2_HDR_BYTES > lsz { break }
+        if kvdb_pread_all(lfd, fp, KVDB_L2_HDR_BYTES, off) != i64(KVDB_L2_HDR_BYTES) { break }
+        let w0: u64 = ptr_get_field(fp, L2KvBlockHdr, magic_ver)
+        let tenant: u64 = ptr_get_field(fp, L2KvBlockHdr, tenant_id)
+        let bhash: u64 = ptr_get_field(fp, L2KvBlockHdr, bhash)
+        let r_stride: u64 = ptr_get_field(fp, L2KvBlockHdr, blk_stride)
+        let pcsum: u64 = ptr_get_field(fp, L2KvBlockHdr, payload_csum)
+        let hcsum: u64 = ptr_get_field(fp, L2KvBlockHdr, hdr_csum)
 
         let exp_hcsum: u64 = kvdb_l2_hdr_csum(w0, tenant, bhash, r_stride, pcsum)
-        if hcsum != exp_hcsum or w0 != KVDB_L2_MAGIC_VER { break }
-        if off + 48 + r_stride > lsz { break }
+        if wal_proof_crc_match(exp_hcsum, hcsum, w0, KVDB_L2_MAGIC_VER) == 0 { break }
+        if off + KVDB_L2_HDR_BYTES + r_stride > lsz { break }
 
         // Only load blocks matching current model's KV block byte stride!
         if kvdb_l2_hdr_ok(w0, tenant, r_stride, blk_stride) == 1 {
@@ -525,7 +566,7 @@ fn kvdb_reload_l2_kv(kv_pool_base: u64, blk_stride: u64) cap(io) -> u64 =
                 let phys: u64 = kv_alloc_block(tenant)
                 if kv_block_id_valid(phys, kv_cfg[0]) == 1 {
                     let dst: u64 = kv_pool_base + phys * blk_stride
-                    let nr: i64 = kvdb_pread_all(lfd, dst, blk_stride, off + 48)
+                    let nr: i64 = kvdb_pread_all(lfd, dst, blk_stride, off + KVDB_L2_HDR_BYTES)
                     if nr == i64(blk_stride) and kvdb_hash_payload(dst, blk_stride) == pcsum {
                         _ = kv_pht_insert(tenant, bhash, phys)
                         // Decref from 1 -> 0 so block moves onto evictable LRU prefix cache!
@@ -539,7 +580,7 @@ fn kvdb_reload_l2_kv(kv_pool_base: u64, blk_stride: u64) cap(io) -> u64 =
                 }
             }
         }
-        off = off + 48 + r_stride
+        off = off + KVDB_L2_HDR_BYTES + r_stride
     }
 
     if off < lsz {

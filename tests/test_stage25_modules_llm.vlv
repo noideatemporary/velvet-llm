@@ -1,0 +1,91 @@
+// ===========================================================================
+// Velvet-LLM Stage 25 Module Namespace & Certified-Core Isolation Showcase
+// (`tests/test_stage25_modules_llm.vlv`)
+// ---------------------------------------------------------------------------
+// Proves:
+//   1. Stage 25 `import "..." as alias` + `pub` visibility across ALL 3 new
+//      formally certified Velvet-LLM control-plane proof cores:
+//        - `import "src/http_frame_proof.vlv" as http_p`
+//        - `import "src/wal_merkle_proof.vlv" as wal_p`
+//        - `import "src/router_proof.vlv" as rtr_p`
+//   2. Diamond deduplication (`import "src/http_frame_proof.vlv" as http_p_dup`).
+//   3. Zero global namespace pollution: the importer defines local functions
+//      with the EXACT same names as private helpers inside the imported modules
+//      (`http_frame_priv_ok`, `wal_priv_tag`, `router_priv_tag`) with ZERO
+//      collision, while accessing private module symbols via `alias.<priv>` is
+//      statically blocked by `velvetc` (`error[E0603]`).
+//   4. Clean execution under `--bounds-check --crash-trace`.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "src/io_util.vlv"
+
+import "src/http_frame_proof.vlv" as http_p
+import "src/wal_merkle_proof.vlv" as wal_p
+import "src/router_proof.vlv" as rtr_p
+import "src/http_frame_proof.vlv" as http_p_dup
+
+// Local private symbols with the EXACT same names as private symbols inside
+// the 3 imported proof modules — proves ZERO namespace pollution!
+fn http_frame_priv_ok(a: u64 in 0..1000, b: u64 in 0..1000, c: u64 in 0..1000) -> u64 = a + b + c
+fn wal_priv_tag() -> u64 = 0x1111
+fn router_priv_tag() -> u64 = 0x2222
+
+const S_PASS: [u8] = "STAGE25_MODULES_LLM_PASS http_p=OK wal_p=OK rtr_p=OK diamond=OK priv_iso=OK\n"
+const S_FAIL: [u8] = "STAGE25_MODULES_LLM_FAIL code="
+
+fn fail(code: i64) cap(io) -> i64 =
+    _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len)
+    _ = io_put_i64(code)
+    _ = io_nl()
+    _ = io_flush()
+    code
+
+fn main() cap(io) -> i64 =
+    // 0. Verify importer's own private symbols don't collide with modules
+    if http_frame_priv_ok(10, 20, 30) != 60 { return fail(1) }
+    if wal_priv_tag() != 0x1111 { return fail(2) }
+    if router_priv_tag() != 0x2222 { return fail(3) }
+
+    // 1. Verify `http_p` (Core 2: HTTP/1.1 anti-smuggling + slot bounds) & diamond alias
+    if http_p.HTTP_PROOF_MAX_FRAME != 131072 { return fail(10) }
+    if http_p.HTTP_PROOF_MAX_SLOTS != 4096 { return fail(11) }
+    if http_p_dup.HTTP_PROOF_MAX_FRAME != 131072 { return fail(12) }
+    if http_p.http_proof_validate_frame(128, 256, 512, http_p.HTTP_PROOF_MAX_FRAME, 1, 0) != 1 { return fail(13) }
+    if http_p_dup.http_proof_validate_frame(128, 256, 512, 131072, 1, 1) != 0 { return fail(14) } // TE rejected
+    if http_p.http_proof_validate_frame(128, 256, 512, 131072, 2, 0) != 0 { return fail(15) }     // dup CL rejected
+    if http_p.http_proof_validate_frame(128, 0xFFFFFFFFFFFFFFF0, 512, 131072, 1, 0) != 0 { return fail(16) } // wrap rejected
+    if http_p.http_proof_slot_in_bounds(4095, http_p.HTTP_PROOF_MAX_SLOTS) != 1 { return fail(17) }
+    if http_p.http_proof_slot_in_bounds(4096, http_p.HTTP_PROOF_MAX_SLOTS) != 0 { return fail(18) }
+
+    // 2. Verify `wal_p` (Core 3: 64B WAL alignment, monotonic chain, CRC+magic)
+    if wal_p.WAL_PROOF_FRAME_BYTES != 64 { return fail(20) }
+    if wal_p.wal_proof_frame_offset(0, 1024) != 0 { return fail(21) }
+    if wal_p.wal_proof_frame_offset(11, 1024) != 704 { return fail(22) }
+    if wal_p.wal_proof_frame_offset(1024, 1024) != wal_p.WAL_PROOF_OOB_SENTINEL { return fail(23) }
+    if wal_p.wal_proof_chain_step(5, 6, 0x12345678, 0x9ABCDEF0) != 1 { return fail(24) }
+    if wal_p.wal_proof_chain_step(5, 5, 0x12345678, 0x9ABCDEF0) != 0 { return fail(25) }
+    if wal_p.wal_proof_chain_step(5, 7, 0x12345678, 0x9ABCDEF0) != 0 { return fail(26) }
+    if wal_p.wal_proof_chain_step(5, 6, 0, 0x9ABCDEF0) != 0 { return fail(27) }
+    if wal_p.wal_proof_crc_match(0xDEADBEEF, 0xDEADBEEF, 0x4C415756, 0x4C415756) != 1 { return fail(28) }
+    if wal_p.wal_proof_crc_match(0xDEADBEEF, 0xDEADBEED, 0x4C415756, 0x4C415756) != 0 { return fail(29) }
+    if wal_p.wal_proof_merkle_link(0xAAAA, 0xAAAA, 0xBBBB, 0xBBBB) != 1 { return fail(30) }
+    if wal_p.wal_proof_merkle_link(0xAAAA, 0xAAAB, 0xBBBB, 0xBBBB) != 0 { return fail(31) }
+
+    // 3. Verify `rtr_p` (Core 4: tenant-isolated affinity key & healthy backend bounds)
+    if rtr_p.ROUTER_PROOF_MAX_BACKENDS != 32 { return fail(40) }
+    let ka: u64 = rtr_p.router_proof_affinity_key(0x12345678, 101)
+    let kb: u64 = rtr_p.router_proof_affinity_key(0x12345678, 202)
+    if ka == kb { return fail(41) }
+    if rtr_p.router_proof_key_matches_tenant(ka, 101) != 1 { return fail(42) }
+    if rtr_p.router_proof_key_matches_tenant(ka, 202) != 0 { return fail(43) }
+    if rtr_p.router_proof_tenant_route_match(101, 202, 0x12345678, 0x12345678) != 0 { return fail(44) }
+    let be_ok: u64 = rtr_p.router_proof_select_backend(0x12345678, 101, 4, 15)
+    if be_ok >= 4 or rtr_p.router_proof_backend_ok(be_ok, 4, 15) != 1 { return fail(45) }
+    if rtr_p.router_proof_select_backend(0x12345678, 101, 4, 4) != 2 { return fail(46) }
+    if rtr_p.router_proof_select_backend(0x12345678, 101, 4, 0) != 4 { return fail(47) }
+    if rtr_p.router_proof_select_backend(0x12345678, 0, 4, 15) != 4 { return fail(48) }
+
+    _ = io_put_bytes(ptr_of(S_PASS), S_PASS.len)
+    _ = io_flush()
+    0

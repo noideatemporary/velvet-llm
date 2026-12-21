@@ -1,0 +1,148 @@
+// ===========================================================================
+// Velvet-LLM Wall-1 SMT + Wall-3 (`--cert`) Merkle WAL & L2 KV Proof Core
+// (`src/wal_merkle_proof.vlv`) — 100% Pure Velvet (ZERO `cap(io)`, ZERO `--allow-cap`!)
+// ---------------------------------------------------------------------------
+// Verifies with `velvetc --check` AND `velvetc --cert --allow-syscalls 231`:
+//   1. `wal_proof_frame_offset(frame_idx, max_frames)`: proves exact 64-byte
+//      alignment (`off % 64 == 0`) and zero 64-bit overflow for all valid
+//      frame indices (`frame_idx < max_frames <= 16777216`), returning a
+//      64-byte-aligned sentinel (`0xFFFFFFFFFFFFFFC0`) on OOB.
+//   2. `wal_proof_chain_step(prev_seq, new_seq, prev_hash, payload_hash)`:
+//      proves strict monotonic sequence (`new_seq == prev_seq + 1` with zero
+//      wrap-around) and rejects non-monotonic / zeroed / tampered frames.
+//   3. `wal_proof_crc_match(computed_crc, stored_crc, magic, expected_magic)`:
+//      proves accepted frames match BOTH non-zero magic AND computed checksum
+//      / hardware CRC32C.
+//   4. Anti-vacuity existential `witness` checks inside every `modifier`.
+// ===========================================================================
+
+pub const WAL_PROOF_FRAME_BYTES:  u64 = 64
+pub const WAL_PROOF_MAX_FRAMES:   u64 = 16777216
+pub const WAL_PROOF_OOB_SENTINEL: u64 = 0xFFFFFFFFFFFFFFC0
+
+// Private internal constant & helper (inaccessible via `import ... as`; enforces E0603)
+const WAL_PRIV_MAGIC_TAG: u64 = 0x57414C31
+
+fn wal_priv_tag() -> u64 =
+    WAL_PRIV_MAGIC_TAG
+
+// ---------------------------------------------------------------------------
+// 1. Custom Velvet Proof Modifiers (`ensures` + `law` + anti-vacuity `witness`)
+// ---------------------------------------------------------------------------
+
+modifier SoundWalOffset() {
+    law always_64b_aligned(frame_idx: u64, max_frames: u64):
+        (proceed(frame_idx, max_frames) % 64) == 0
+    law valid_exact_no_overflow(frame_idx: u64, max_frames: u64)
+        requires max_frames > 0 and max_frames <= 16777216 and frame_idx < max_frames
+        : proceed(frame_idx, max_frames) == frame_idx * 64
+          and proceed(frame_idx, max_frames) < max_frames * 64
+          and proceed(frame_idx, max_frames) < 0xFFFFFFFFFFFFFFC0
+    law oob_returns_sentinel(frame_idx: u64, max_frames: u64)
+        requires max_frames == 0 or max_frames > 16777216 or frame_idx >= max_frames
+        : proceed(frame_idx, max_frames) == 0xFFFFFFFFFFFFFFC0
+    witness hits_zero_offset(frame_idx: u64, max_frames: u64):
+        proceed(frame_idx, max_frames) == 0
+    witness hits_nonzero_aligned_offset(frame_idx: u64, max_frames: u64)
+        requires frame_idx > 0 and frame_idx < max_frames and max_frames <= 16777216
+        : proceed(frame_idx, max_frames) == frame_idx * 64
+    witness hits_oob_sentinel(frame_idx: u64, max_frames: u64):
+        proceed(frame_idx, max_frames) == 0xFFFFFFFFFFFFFFC0
+}
+
+modifier SoundWalChainStep() {
+    ensures result <= 1
+    law accepted_is_strict_monotonic(prev_seq: u64, new_seq: u64, prev_hash: u64, payload_hash: u64)
+        requires proceed(prev_seq, new_seq, prev_hash, payload_hash) == 1
+        : new_seq > prev_seq
+          and new_seq - prev_seq == 1
+          and prev_hash != 0
+          and payload_hash != 0
+    law rejects_non_monotonic(prev_seq: u64, new_seq: u64, prev_hash: u64, payload_hash: u64)
+        requires new_seq <= prev_seq or new_seq - prev_seq != 1
+        : proceed(prev_seq, new_seq, prev_hash, payload_hash) == 0
+    law rejects_seq_wrap(new_seq: u64, prev_hash: u64, payload_hash: u64):
+        proceed(0xFFFFFFFFFFFFFFFF, new_seq, prev_hash, payload_hash) == 0
+    law rejects_zero_prev_hash(prev_seq: u64, new_seq: u64, payload_hash: u64):
+        proceed(prev_seq, new_seq, 0, payload_hash) == 0
+    law rejects_zero_payload_hash(prev_seq: u64, new_seq: u64, prev_hash: u64):
+        proceed(prev_seq, new_seq, prev_hash, 0) == 0
+    witness accepts_valid_chain_step(prev_seq: u64, new_seq: u64, prev_hash: u64, payload_hash: u64):
+        proceed(prev_seq, new_seq, prev_hash, payload_hash) == 1
+    witness rejects_replay_seq(prev_seq: u64, new_seq: u64, prev_hash: u64, payload_hash: u64)
+        requires new_seq == prev_seq and prev_hash != 0 and payload_hash != 0
+        : proceed(prev_seq, new_seq, prev_hash, payload_hash) == 0
+}
+
+modifier SoundWalCrcMatch() {
+    ensures result <= 1
+    law accepted_matches_both_crc_and_magic(computed_crc: u64, stored_crc: u64, magic: u64, expected_magic: u64)
+        requires proceed(computed_crc, stored_crc, magic, expected_magic) == 1
+        : computed_crc == stored_crc and magic == expected_magic and expected_magic != 0
+    law rejects_crc_mismatch(computed_crc: u64, stored_crc: u64, magic: u64, expected_magic: u64)
+        requires computed_crc != stored_crc
+        : proceed(computed_crc, stored_crc, magic, expected_magic) == 0
+    law rejects_magic_mismatch(computed_crc: u64, stored_crc: u64, magic: u64, expected_magic: u64)
+        requires magic != expected_magic
+        : proceed(computed_crc, stored_crc, magic, expected_magic) == 0
+    law rejects_zero_magic(computed_crc: u64, stored_crc: u64, magic: u64):
+        proceed(computed_crc, stored_crc, magic, 0) == 0
+    witness accepts_matching_crc_and_magic(computed_crc: u64, stored_crc: u64, magic: u64, expected_magic: u64):
+        proceed(computed_crc, stored_crc, magic, expected_magic) == 1
+    witness rejects_tampered_crc(computed_crc: u64, stored_crc: u64, magic: u64, expected_magic: u64)
+        requires computed_crc != stored_crc and magic == expected_magic and expected_magic != 0
+        : proceed(computed_crc, stored_crc, magic, expected_magic) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure Wall-1 Certified Public API
+// ---------------------------------------------------------------------------
+
+pub fn wal_proof_frame_offset(frame_idx: u64, max_frames: u64) with SoundWalOffset -> u64 =
+    if max_frames > 0 and max_frames <= 16777216 and frame_idx < max_frames {
+        frame_idx * 64
+    } else {
+        0xFFFFFFFFFFFFFFC0
+    }
+
+pub fn wal_proof_chain_step(
+    prev_seq: u64,
+    new_seq: u64,
+    prev_hash: u64,
+    payload_hash: u64
+) with SoundWalChainStep -> u64 =
+    if new_seq > prev_seq and new_seq - prev_seq == 1 and prev_hash != 0 and payload_hash != 0 { 1 } else { 0 }
+
+pub fn wal_proof_crc_match(
+    computed_crc: u64,
+    stored_crc: u64,
+    magic: u64,
+    expected_magic: u64
+) with SoundWalCrcMatch -> u64 =
+    if expected_magic != 0 and magic == expected_magic and computed_crc == stored_crc { 1 } else { 0 }
+
+// Exact Merkle link equality helper (proves stored prev & tip hashes match expected chain)
+pub fn wal_proof_merkle_link(
+    expected_prev: u64,
+    stored_prev: u64,
+    expected_tip: u64,
+    stored_tip: u64
+) -> u64
+    ensures result <= 1
+=
+    if expected_prev != 0 and expected_tip != 0 and stored_prev == expected_prev and stored_tip == expected_tip { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 3. Top-Level Algebraic Security Laws
+// ---------------------------------------------------------------------------
+
+law wal_consecutive_frames_differ_by_64(idx: u64 in 0..16777214, max_f: u64 in 2..16777216)
+    requires idx + 1 < max_f
+    : wal_proof_frame_offset(idx + 1, max_f) == wal_proof_frame_offset(idx, max_f) + 64
+
+law wal_tampered_crc_delta_rejected(crc: u64 in 0..0xFFFFFFFE, magic: u64)
+    requires magic != 0
+    : wal_proof_crc_match(crc, crc + 1, magic, magic) == 0
+
+law wal_seq_gap_rejected(prev_seq: u64 in 0..16777214, ph: u64, pl: u64):
+    wal_proof_chain_step(prev_seq, prev_seq + 2, ph, pl) == 0

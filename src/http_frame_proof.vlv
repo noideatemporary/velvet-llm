@@ -1,0 +1,123 @@
+// ===========================================================================
+// Velvet-LLM Wall-1 SMT + Wall-3 (`--cert`) HTTP/1.1 Framing Proof Core
+// (`src/http_frame_proof.vlv`) — 100% Pure Velvet (ZERO `cap(io)`, ZERO `--allow-cap`!)
+// ---------------------------------------------------------------------------
+// Verifies with `velvetc --check` AND `velvetc --cert --allow-syscalls 231`:
+//   1. `Transfer-Encoding` (`has_te != 0`) is ALWAYS rejected (prevents
+//      CL.TE / TE.CL HTTP/1.1 request smuggling).
+//   2. Duplicate `Content-Length` (`cl_seen > 1`) is ALWAYS rejected
+//      (prevents CL.CL request smuggling).
+//   3. Accepted frames strictly satisfy `hdr_end > 0`,
+//      `hdr_end + content_len <= buf_len`, and `hdr_end + content_len <= max_frame`
+//      with ZERO 64-bit unsigned wrap-around!
+//   4. Connection slot bounds (`slot < max_slots`) strictly proved before any
+//      per-slot arena or metadata indexing.
+//   5. Anti-vacuity existential `witness` checks inside every `modifier` so
+//      no law can pass vacuously.
+// ===========================================================================
+
+pub const HTTP_PROOF_MAX_FRAME: u64 = 131072
+pub const HTTP_PROOF_MAX_SLOTS: u64 = 4096
+
+// Private internal magic tag (inaccessible via `import ... as`; enforces E0603)
+const HTTP_FRAME_PRIV_TAG: u64 = 0x48545450
+
+fn http_frame_priv_ok(hdr_end: u64, content_len: u64, limit: u64) -> u64
+    ensures result <= 1
+=
+    if hdr_end > 0 and hdr_end <= limit and content_len <= limit - hdr_end { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 1. Custom Velvet Proof Modifiers (`ensures` + `law` + anti-vacuity `witness`)
+// ---------------------------------------------------------------------------
+
+modifier SoundHttpFrame() {
+    ensures result <= 1
+    // Anti-smuggling law 1: Transfer-Encoding MUST ALWAYS be rejected (CL.TE / TE.CL)
+    law rejects_transfer_encoding(hdr_end: u64, content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64)
+        requires has_te != 0
+        : proceed(hdr_end, content_len, buf_len, max_frame, cl_seen, has_te) == 0
+    // Anti-smuggling law 2: Duplicate Content-Length MUST ALWAYS be rejected (CL.CL)
+    law rejects_duplicate_cl(hdr_end: u64, content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64)
+        requires cl_seen > 1
+        : proceed(hdr_end, content_len, buf_len, max_frame, cl_seen, has_te) == 0
+    // Zero-header framing MUST ALWAYS be rejected
+    law rejects_zero_hdr_end(content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64)
+        : proceed(0, content_len, buf_len, max_frame, cl_seen, has_te) == 0
+    // Soundness + zero-overflow law: any accepted frame is strictly in-bounds with NO u64 wrap-around
+    law accepted_frame_in_bounds_no_wrap(hdr_end: u64, content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64)
+        requires proceed(hdr_end, content_len, buf_len, max_frame, cl_seen, has_te) == 1
+        : has_te == 0
+          and cl_seen <= 1
+          and hdr_end > 0
+          and hdr_end <= buf_len
+          and hdr_end <= max_frame
+          and content_len <= buf_len - hdr_end
+          and content_len <= max_frame - hdr_end
+          and hdr_end + content_len >= hdr_end
+          and hdr_end + content_len <= buf_len
+          and hdr_end + content_len <= max_frame
+    // Anti-vacuity witnesses
+    witness accepts_valid_frame(hdr_end: u64, content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64):
+        proceed(hdr_end, content_len, buf_len, max_frame, cl_seen, has_te) == 1
+    witness rejects_smuggled_te(hdr_end: u64, content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64)
+        requires has_te == 1 and hdr_end > 0 and hdr_end <= buf_len and hdr_end <= max_frame and content_len == 0 and cl_seen == 1
+        : proceed(hdr_end, content_len, buf_len, max_frame, cl_seen, has_te) == 0
+    witness rejects_smuggled_dup_cl(hdr_end: u64, content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64)
+        requires cl_seen == 2 and has_te == 0 and hdr_end > 0 and hdr_end <= buf_len and hdr_end <= max_frame and content_len == 0
+        : proceed(hdr_end, content_len, buf_len, max_frame, cl_seen, has_te) == 0
+    witness rejects_wrap_attack(hdr_end: u64, content_len: u64, buf_len: u64, max_frame: u64, cl_seen: u64, has_te: u64)
+        requires hdr_end == 64 and content_len == 0xFFFFFFFFFFFFFFFF and buf_len == 128 and max_frame == 131072 and cl_seen == 1 and has_te == 0
+        : proceed(hdr_end, content_len, buf_len, max_frame, cl_seen, has_te) == 0
+}
+
+modifier SoundHttpSlot() {
+    ensures result <= 1
+    law valid_slot_implies_in_bounds(slot: u64, max_slots: u64)
+        requires proceed(slot, max_slots) == 1
+        : slot < max_slots and max_slots > 0
+    law oob_slot_rejected(slot: u64, max_slots: u64)
+        requires slot >= max_slots
+        : proceed(slot, max_slots) == 0
+    witness accepts_valid_slot(slot: u64, max_slots: u64):
+        proceed(slot, max_slots) == 1
+    witness rejects_oob_slot(slot: u64, max_slots: u64):
+        proceed(slot, max_slots) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure Wall-1 Certified Public API
+// ---------------------------------------------------------------------------
+
+pub fn http_proof_validate_frame(
+    hdr_end: u64,
+    content_len: u64,
+    buf_len: u64,
+    max_frame: u64,
+    cl_seen: u64,
+    has_te: u64
+) with SoundHttpFrame -> u64 =
+    if has_te == 0
+       and cl_seen <= 1
+       and http_frame_priv_ok(hdr_end, content_len, buf_len) == 1
+       and http_frame_priv_ok(hdr_end, content_len, max_frame) == 1
+    { 1 } else { 0 }
+
+pub fn http_proof_slot_in_bounds(slot: u64, max_slots: u64) with SoundHttpSlot -> u64 =
+    if max_slots > 0 and slot < max_slots { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 3. Top-Level Algebraic Security Laws
+// ---------------------------------------------------------------------------
+
+law http_te_smuggle_impossible(hdr_end: u64, cl: u64, bl: u64, mf: u64, cls: u64):
+    http_proof_validate_frame(hdr_end, cl, bl, mf, cls, 1) == 0
+
+law http_cl_cl_smuggle_impossible(hdr_end: u64, cl: u64, bl: u64, mf: u64):
+    http_proof_validate_frame(hdr_end, cl, bl, mf, 2, 0) == 0
+
+law http_u64_wrap_smuggle_impossible(hdr_end: u64 in 1..131072, bl: u64 in 1..131072):
+    http_proof_validate_frame(hdr_end, 0xFFFFFFFFFFFFFFF0, bl, 131072, 1, 0) == 0
+
+law http_slot_max_rejected(max_slots: u64):
+    http_proof_slot_in_bounds(max_slots, max_slots) == 0

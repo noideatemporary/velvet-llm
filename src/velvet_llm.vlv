@@ -1232,11 +1232,11 @@ fn run_http_server(ip_u32: u64, port: u64, max_requests: u64, model_len: u64) ca
         if srv_check_sigfd(sigfd) == 1 { break }
 
         let active_q: u64 = sched_q_len[0] + sched_q_len[1] + sched_q_len[2]
-        let poll_ms: i64 = if active_q > 0 { 0 } else { 5 }
+        let poll_ms: i64 = if active_q > 0 { 0 } else { 1 }
         let n_ready: u64 = http_listen_and_step(poll_ms)
 
         if active_q == 0 and n_ready > 0 {
-            _ = http_listen_and_step(1)
+            _ = http_listen_and_step(0)
         }
 
         // 1. Ingest ready HTTP requests (Embeddings, Rerank, Completions, Chat)

@@ -20,6 +20,7 @@ include "../src/threadpool.vlv"
 include "../src/kernels_cpu.vlv"
 include "../src/quant_ext.vlv"
 include "../src/qwen4_moe.vlv"
+include "../src/qwen4_fused.vlv"
 
 state t_s1:      [u8; 512].align(64)
 state t_s2:      [u8; 512].align(64)
@@ -28,8 +29,12 @@ state t_prompt:  [u8; 4096].align(64)
 state t_chat:    [u8; 4608].align(64)
 state t_ptoks:   [u32; 2048].align(64)
 state t_gtoks:   [u32; 512].align(64)
+state t_hist:    [u32; 4096].align(64)
+state t_std_tok: [u32; 512].align(64)
+state t_spc_tok: [u32; 512].align(64)
 state t_dec:     [u8; 4096].align(64)
 state t_proc:    [u8; 4096].align(64)
+state t_ref_log: [f32; 250000].align(64)
 
 const PROC_SELF_STATUS: [u8] = "/proc/self/status\0"
 const K_HWM:            [u8] = "VmHWM:"
@@ -38,6 +43,11 @@ const F_PROMPT:         [u8] = "--prompt"
 const F_MAXNEW:         [u8] = "--max-new"
 const F_THREADS:        [u8] = "--threads"
 const F_THINKING:       [u8] = "--thinking"
+const F_VERIFY_BATCH:   [u8] = "--verify-batch"
+const F_VERIFY_SPEC:    [u8] = "--verify-spec"
+const F_PROBE_MTP:      [u8] = "--probe-mtp"
+const F_SPECULATE:      [u8] = "--speculate"
+const F_BENCH_PP:       [u8] = "--bench-pp"
 
 const CHAT_PRE:         [u8] = "<|im_start|>user\n"
 const CHAT_MID_OFF:     [u8] = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
@@ -45,6 +55,8 @@ const CHAT_MID_ON:      [u8] = "<|im_end|>\n<|im_start|>assistant\n<think>"
 
 const P_DEFAULT_1:      [u8] = "What is the capital of France?"
 const P_DEFAULT_2:      [u8] = "Write a concise Python function fibonacci(n) that returns the n-th Fibonacci number."
+const P_CODE_EDIT:      [u8] = "Refactor this Python code to add type annotations and a docstring, keeping all variable names and logic identical:\n```python\ndef compute_metrics(records, threshold=0.5):\n    total_count = 0\n    matched_count = 0\n    weighted_sum = 0.0\n    for record in records:\n        total_count += 1\n        if record['score'] >= threshold:\n            matched_count += 1\n            weighted_sum += record['score'] * record['weight']\n    avg_weight = weighted_sum / matched_count if matched_count > 0 else 0.0\n    return {'total_count': total_count, 'matched_count': matched_count, 'avg_weight': avg_weight}\n```\nReturn only the updated Python code."
+const P_PROSE:          [u8] = "Explain how a modern CPU branch predictor works in two clear, concise paragraphs."
 
 const S_LOAD_OK:        [u8] = "QWEN4_LOAD_OK layers="
 const S_GDN:            [u8] = " gdn="
@@ -73,6 +85,37 @@ const S_DOT:            [u8] = "."
 
 const S_ST_OK:          [u8] = "QWEN4_SELFTEST_PASS\n"
 const S_ST_FAIL:        [u8] = "QWEN4_SELFTEST_FAIL code="
+const S_VB_HDR:         [u8] = "VERIFY_BATCH n_toks="
+const S_VB_MAXE:        [u8] = " max_abs_err_x1e6="
+const S_VB_TOP1:        [u8] = " ref_top1="
+const S_VB_BTOP1:       [u8] = " batch_top1="
+const S_VB_DEC:         [u8] = " decode16_match="
+const S_VB_PASS:        [u8] = " VERIFY_BATCH_PASS\n"
+const S_VB_FAIL:        [u8] = " VERIFY_BATCH_FAIL\n"
+const S_BPP_1:          [u8] = "BENCH_PP n_toks="
+const S_BPP_2:          [u8] = " pp_ms="
+const S_BPP_3:          [u8] = " pp_tps="
+const S_BPP_4:          [u8] = " rss_mb="
+const S_VS_1:           [u8] = "VERIFY_SPEC case="
+const S_VS_2:           [u8] = " n_gen="
+const S_VS_3:           [u8] = " diff="
+const S_VS_4:           [u8] = " std_tps="
+const S_VS_5:           [u8] = " spec_tps="
+const S_VS_6:           [u8] = " speedup="
+const S_VS_7:           [u8] = " steps="
+const S_VS_8:           [u8] = " draft_acc="
+const S_VS_9:           [u8] = "/"
+const S_VS_PASS:        [u8] = " VERIFY_SPEC_PASS\n"
+const S_VS_FAIL:        [u8] = " VERIFY_SPEC_FAIL\n"
+const S_MTP_1:          [u8] = "PROBE_MTP loaded="
+const S_MTP_2:          [u8] = " mode="
+const S_MTP_3:          [u8] = " hits="
+const S_MTP_4:          [u8] = "/"
+const S_MTP_5:          [u8] = " avg_ms="
+const S_SNAP_1:         [u8] = "VERIFY_SNAP diff="
+const S_SNAP_2:         [u8] = " restore_us="
+const S_SNAP_PASS:      [u8] = " VERIFY_SNAP_PASS\n"
+const S_SNAP_FAIL:      [u8] = " VERIFY_SNAP_FAIL\n"
 
 fn parse_u64_s(p: u64, n: u64) cap(io) -> u64 =
     let v: u64 = 0
@@ -216,6 +259,346 @@ fn run_selftest() cap(io) -> i64 =
     let sg0: f32 = q4_sigmoid_f32(0.0)
     if sg0 < 0.499 or sg0 > 0.501 { return -13 }
 
+    // 6. Batched 4-tok / 3-tok / 2-tok GEMM vs single-token GEMV exact equivalence across ALL quant types!
+    //    K = 256, N = 4, B = 7 (exercises 4-tok + 3-tok padded AND 4-tok + 2-tok + 1-tok)
+    buf x_f:    [f32; 2816]   // 11 * 256 (+4 pad slots)
+    buf x_qs:   [u8; 2816]
+    buf x_ds:   [f32; 352]    // 11 * 8 * 4
+    buf w_raw:  [u8; 4096]    // enough for 4 rows * 256 * 4 bytes
+    buf y_ref:  [f32; 32]     // 8 * 4
+    buf y_bat:  [f32; 32]
+    let px_f: u64  = ptr_of(x_f)
+    let px_qs: u64 = ptr_of(x_qs)
+    let px_ds: u64 = ptr_of(x_ds)
+    let pw: u64    = ptr_of(w_raw)
+    let pyr: u64   = ptr_of(y_ref)
+    let pyb: u64   = ptr_of(y_bat)
+
+    // Fill 7 distinct non-trivial input vectors + zero 4 pad slots
+    let ti: u64 = 0
+    loop {
+        if ti >= 11 { break }
+        let ki: u64 = 0
+        loop {
+            if ki >= 256 { break }
+            let val: f32 = if ti < 7 {
+                f32(i64(((ti * 37 + ki * 13 + 7) % 29)) - 14) * 0.05
+            } else { 0.0 }
+            x_f[ti * 256 + ki] = val
+            ki = ki + 1
+        }
+        _ = quantize_f32_to_q8_1(px_f + ti * 1024, px_qs + ti * 256, px_ds + ti * 128, 256)
+        ti = ti + 1
+    }
+
+    // Test gtypes: 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 23 (IQ4_XS), 30 (BF16), 0 (F32)
+    buf gts: [u64; 7]
+    gts[0] = 8; gts[1] = 12; gts[2] = 13; gts[3] = 14; gts[4] = 23; gts[5] = 30; gts[6] = 0
+    let gi: u64 = 0
+    loop {
+        if gi >= 7 { break }
+        let gt: u64 = gts[gi]
+        let rb: u64 = q4_row_bytes(256, gt)
+        // Fill valid deterministic weights (finite f16 scales = 0x3800 = 0.5, non-zero quants)
+        let wi: u64 = 0
+        loop {
+            if wi >= 4 * rb { break }
+            w_raw[wi] = u8(((wi * 17 + gi * 31 + 5) & 0x3F) + 1)
+            wi = wi + 1
+        }
+        let r: u64 = 0
+        loop {
+            if r >= 4 { break }
+            let rw: u64 = pw + r * rb
+            if gt == 8 {
+                let b: u64 = 0
+                loop {
+                    if b >= 8 { break }
+                    _ = ptr_write_u16(rw + b * 34, 0x3800)
+                    b = b + 1
+                }
+            } else if gt == 12 or gt == 13 {
+                _ = ptr_write_u16(rw, 0x3800)
+                _ = ptr_write_u16(rw + 2, 0x3400)
+            } else if gt == 14 {
+                _ = ptr_write_u16(rw + 208, 0x3800)
+            } else if gt == 23 {
+                _ = ptr_write_u16(rw, 0x3800)
+            } else if gt == 30 {
+                let k: u64 = 0
+                loop {
+                    if k >= 256 { break }
+                    let fv: f32 = f32(i64(((r * 19 + k * 7) % 15)) - 7) * 0.1
+                    _ = ptr_write_u16(rw + (k << 1), u64(f32_to_bf16(fv)))
+                    k = k + 1
+                }
+            } else if gt == 0 {
+                let k: u64 = 0
+                loop {
+                    if k >= 256 { break }
+                    let fv: f32 = f32(i64(((r * 19 + k * 7) % 15)) - 7) * 0.1
+                    _ = ptr_write_u32(rw + (k << 2), u64(f32_to_bits(fv)))
+                    k = k + 1
+                }
+            }
+            r = r + 1
+        }
+        // Single-token reference for B = 7
+        ti = 0
+        loop {
+            if ti >= 7 { break }
+            _ = q4_gemv_range(pw, gt, px_qs + ti * 256, px_ds + ti * 128, px_f + ti * 1024, pyr + ti * 16, 256, 0, 4)
+            ti = ti + 1
+        }
+        // Batched GEMM with padded_x = 1 (tests 4-tok + 3-tok) AND padded_x = 0 (tests 4-tok + 2-tok + 1-tok)
+        let pad_m: u64 = 0
+        loop {
+            if pad_m >= 2 { break }
+            _ = q4_gemm_range(pw, gt, px_qs, px_ds, px_f, pyb, 4, 256, 7, 0, 4, pad_m)
+            let idx: u64 = 0
+            loop {
+                if idx >= 28 { break }
+                let diff: f32 = y_ref[idx] - y_bat[idx]
+                let ad: f32 = if diff < 0.0 { 0.0 - diff } else { diff }
+                if ad > 1.0e-3 { return -20 - i64(gi * 2 + pad_m) }
+                idx = idx + 1
+            }
+            pad_m = pad_m + 1
+        }
+        gi = gi + 1
+    }
+
+    // 7. Fused RMSNorm+Q8_1 vs rmsnorm_f32 + quantize_f32_to_q8_1 exact check!
+    buf rn_in:   [f32; 256]
+    buf rn_w:    [f32; 256]
+    buf rn_ref:  [f32; 256]
+    buf rn_fus:  [f32; 256]
+    buf rn_qref: [u8; 256]
+    buf rn_dref: [f32; 32]
+    buf rn_qfus: [u8; 256]
+    buf rn_dfus: [f32; 32]
+    i = 0
+    loop {
+        if i >= 256 { break }
+        rn_in[i] = f32(i64(((i * 23 + 7) % 41)) - 20) * 0.13
+        rn_w[i]  = f32(i64(((i * 11 + 3) % 19)) - 9) * 0.25 + 1.0
+        i = i + 1
+    }
+    _ = rmsnorm_f32(ptr_of(rn_ref), ptr_of(rn_in), ptr_of(rn_w), 256, 1.0e-6)
+    _ = quantize_f32_to_q8_1(ptr_of(rn_ref), ptr_of(rn_qref), ptr_of(rn_dref), 256)
+    _ = q4_rmsnorm_q8_1_fused(ptr_of(rn_fus), ptr_of(rn_qfus), ptr_of(rn_dfus), ptr_of(rn_in), ptr_of(rn_w), 256, 1.0e-6)
+    i = 0
+    loop {
+        if i >= 256 { break }
+        let df: f32 = rn_ref[i] - rn_fus[i]
+        if df > 1.0e-5 or df < -1.0e-5 { return -40 }
+        if rn_qref[i] != rn_qfus[i] { return -41 }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= 32 { break }
+        let df: f32 = rn_dref[i] - rn_dfus[i]
+        if df > 1.0e-5 or df < -1.0e-5 { return -42 }
+        i = i + 1
+    }
+
+    // 8. Fused HC Gate-Mean4 + Q8_1 exact check!
+    buf hc_xn:  [f32; 1024]
+    buf hc_gt:  [f32; 1024]
+    buf hc_ref: [f32; 256]
+    buf hc_fus: [f32; 256]
+    i = 0
+    loop {
+        if i >= 1024 { break }
+        hc_xn[i] = f32(i64(((i * 13 + 5) % 31)) - 15) * 0.1
+        hc_gt[i] = f32(i64(((i * 17 + 1) % 23)) - 11) * 0.2
+        i = i + 1
+    }
+    _ = q4_hc_gate_mean4_avx2(ptr_of(hc_xn), ptr_of(hc_gt), ptr_of(hc_ref), 256)
+    _ = quantize_f32_to_q8_1(ptr_of(hc_ref), ptr_of(rn_qref), ptr_of(rn_dref), 256)
+    _ = q4_hc_gate_mean4_q8_avx2(ptr_of(hc_xn), ptr_of(hc_gt), ptr_of(hc_fus), ptr_of(rn_qfus), ptr_of(rn_dfus), 256)
+    i = 0
+    loop {
+        if i >= 256 { break }
+        let df: f32 = hc_ref[i] - hc_fus[i]
+        if df > 1.0e-5 or df < -1.0e-5 { return -43 }
+        if rn_qref[i] != rn_qfus[i] { return -44 }
+        i = i + 1
+    }
+
+    // 9. Stage 25 comptime q4_gemv_spec / q4_gemm_spec check
+    buf y_sp: [f32; 32]
+    _ = q4_gemv_spec[23](pw, px_qs, px_ds, px_f, ptr_of(y_sp), 256, 0, 4)
+    _ = q4_gemv_range(pw, 23, px_qs, px_ds, px_f, pyr, 256, 0, 4)
+    i = 0
+    loop {
+        if i >= 4 { break }
+        let df: f32 = y_sp[i] - y_ref[i]
+        if df > 1.0e-5 or df < -1.0e-5 { return -45 }
+        i = i + 1
+    }
+
+    // 10. q4_exp_sub_sum_avx2 check
+    buf sc_t: [f32; 32]
+    let ref_esum: f32 = 0.0
+    i = 0
+    loop {
+        if i >= 32 { break }
+        let v: f32 = f32(i64(i) - 31) * 0.25
+        sc_t[i] = v
+        ref_esum = ref_esum + exp_f32(v - 0.0)
+        i = i + 1
+    }
+    let avx_esum: f32 = q4_exp_sub_sum_avx2(ptr_of(sc_t), 0.0, 32)
+    let ed: f32 = avx_esum - ref_esum
+    if ed > 1.0e-3 or ed < -1.0e-3 { return -46 }
+
+    // 11. q4_scale_mul_sigmoid_avx2 check
+    buf sm_o: [f32; 32]
+    i = 0
+    loop {
+        if i >= 32 { break }
+        rn_in[i] = f32(i64(i) - 16) * 0.3
+        rn_w[i]  = f32(i64(i) - 10) * 0.4
+        i = i + 1
+    }
+    _ = q4_scale_mul_sigmoid_avx2(ptr_of(sm_o), ptr_of(rn_in), ptr_of(rn_w), 0.5, 32)
+    i = 0
+    loop {
+        if i >= 32 { break }
+        let exp_v: f32 = rn_in[i] * 0.5 * q4_sigmoid_f32(rn_w[i])
+        let df: f32 = sm_o[i] - exp_v
+        if df > 1.0e-4 or df < -1.0e-4 { return -47 }
+        i = i + 1
+    }
+
+    let rc_g: i64 = run_selftest_gqa4()
+    if rc_g < 0 { return rc_g }
+    run_selftest_u8gemm()
+
+fn run_selftest_u8gemm() cap(io) -> i64 =
+    buf w_raw:  [u8; 4096]
+    buf x11_f:  [f32; 3840]   // 15 * 256 (+4 pad)
+    buf x11_qs: [u8; 3840]
+    buf x11_ds: [f32; 480]    // 15 * 8 * 4
+    buf y11_r:  [f32; 64]     // 16 * 4
+    buf y11_b:  [f32; 64]
+    let pw: u64    = ptr_of(w_raw)
+    let px11f: u64 = ptr_of(x11_f); let px11q: u64 = ptr_of(x11_qs); let px11d: u64 = ptr_of(x11_ds)
+    let py11r: u64 = ptr_of(y11_r); let py11b: u64 = ptr_of(y11_b)
+    let ti11: u64 = 0
+    loop {
+        if ti11 >= 15 { break }
+        let ki11: u64 = 0
+        loop {
+            if ki11 >= 256 { break }
+            x11_f[ti11 * 256 + ki11] = if ti11 < 11 { f32(i64(((ti11 * 29 + ki11 * 17 + 3) % 31)) - 15) * 0.04 } else { 0.0 }
+            ki11 = ki11 + 1
+        }
+        _ = quantize_f32_to_q8_1(px11f + ti11 * 1024, px11q + ti11 * 256, px11d + ti11 * 128, 256)
+        ti11 = ti11 + 1
+    }
+    let test_g: u64 = 0
+    loop {
+        if test_g >= 4 { break }
+        let gt: u64 = if test_g == 0 { 12 } else if test_g == 1 { 13 } else if test_g == 2 { 14 } else { 23 }
+        let rb: u64 = q4_row_bytes(256, gt)
+        let wi: u64 = 0
+        loop {
+            if wi >= 4 * rb { break }
+            w_raw[wi] = u8(((wi * 19 + test_g * 37 + 9) & 0x3F) + 1)
+            wi = wi + 1
+        }
+        let r: u64 = 0
+        loop {
+            if r >= 4 { break }
+            let rw: u64 = pw + r * rb
+            if gt == 12 or gt == 13 { _ = ptr_write_u16(rw, 0x3800); _ = ptr_write_u16(rw + 2, 0x3400) }
+            else if gt == 14 { _ = ptr_write_u16(rw + 208, 0x3800) }
+            else { _ = ptr_write_u16(rw, 0x3800) }
+            r = r + 1
+        }
+        ti11 = 0
+        loop {
+            if ti11 >= 11 { break }
+            _ = q4_gemv_range(pw, gt, px11q + ti11 * 256, px11d + ti11 * 128, px11f + ti11 * 1024, py11r + ti11 * 16, 256, 0, 4)
+            ti11 = ti11 + 1
+        }
+        if gt == 12 { _ = q4_gemm_spec[12](pw, px11q, px11d, px11f, py11b, 4, 256, 11, 0, 4, 1) }
+        else if gt == 13 { _ = q4_gemm_spec[13](pw, px11q, px11d, px11f, py11b, 4, 256, 11, 0, 4, 1) }
+        else if gt == 14 { _ = q4_gemm_spec[14](pw, px11q, px11d, px11f, py11b, 4, 256, 11, 0, 4, 1) }
+        else { _ = q4_gemm_spec[23](pw, px11q, px11d, px11f, py11b, 4, 256, 11, 0, 4, 1) }
+        let idx11: u64 = 0
+        loop {
+            if idx11 >= 44 { break }
+            let df: f32 = y11_r[idx11] - y11_b[idx11]
+            if df > 1.0e-3 or df < -1.0e-3 { return -60 - i64(test_g) }
+            idx11 = idx11 + 1
+        }
+        test_g = test_g + 1
+    }
+    0
+
+fn run_selftest_gqa4() cap(io) -> i64 =
+    buf kv16:  [u16; 256]
+    buf q4h:   [f32; 1024]
+    buf a4h:   [f32; 1024]
+    buf d4t:   [f32; 4]
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        kv16[i] = f32_to_f16(f32(i64((i % 13)) - 6) * 0.125)
+        q4h[i]       = f32(i64((i % 7)) - 3) * 0.25
+        q4h[256 + i] = f32(i64((i % 9)) - 4) * 0.25
+        q4h[512 + i] = f32(i64((i % 11)) - 5) * 0.25
+        q4h[768 + i] = f32(i64((i % 5)) - 2) * 0.25
+        a4h[i] = 0.0; a4h[256 + i] = 0.0; a4h[512 + i] = 0.0; a4h[768 + i] = 0.0
+        i = i + 1
+    }
+    _ = q4_gqa4_dot_f16(ptr_of(kv16), ptr_of(q4h), ptr_of(q4h) + 1024, ptr_of(q4h) + 2048, ptr_of(q4h) + 3072, 256, ptr_of(d4t))
+    let h: u64 = 0
+    loop {
+        if h >= 4 { break }
+        let ref_d: f32 = simd_dot_f16_f32(ptr_of(kv16), ptr_of(q4h) + h * 1024, 256)
+        let df: f32 = d4t[h] - ref_d
+        if df > 1.0e-3 or df < -1.0e-3 { return -50 - i64(h) }
+        h = h + 1
+    }
+    d4t[0] = 0.25; d4t[1] = 0.5; d4t[2] = 0.75; d4t[3] = 1.0
+    _ = q4_gqa4_v_fma_f16(ptr_of(kv16), ptr_of(a4h), ptr_of(a4h) + 1024, ptr_of(a4h) + 2048, ptr_of(a4h) + 3072, ptr_of(d4t), 256)
+    h = 0
+    loop {
+        if h >= 4 { break }
+        let ref_v: f32 = k_f16_lut[u64(kv16[0])] * d4t[h]
+        let df: f32 = a4h[h * 256] - ref_v
+        if df > 1.0e-4 or df < -1.0e-4 { return -54 - i64(h) }
+        h = h + 1
+    }
+    // Also test q4_exp_sub_sum_avx2 with non-multiple-of-8 length (13) and non-zero max_s (7.5)
+    buf s13: [f32; 16]
+    buf r13: [f32; 16]
+    let ms: f32 = 7.5
+    let rs: f32 = 0.0
+    i = 0
+    loop {
+        if i >= 13 { break }
+        let v: f32 = ms - f32(i64(i)) * 0.6
+        s13[i] = v
+        r13[i] = exp_f32(v - ms)
+        rs = rs + r13[i]
+        i = i + 1
+    }
+    let as13: f32 = q4_exp_sub_sum_avx2(ptr_of(s13), ms, 13)
+    let sd: f32 = as13 - rs
+    if sd > 1.0e-3 or sd < -1.0e-3 { return -58 }
+    i = 0
+    loop {
+        if i >= 13 { break }
+        let df: f32 = s13[i] - r13[i]
+        if df > 1.0e-4 or df < -1.0e-4 { return -59 }
+        i = i + 1
+    }
     0
 
 // Run one ChatML prompt through live Qwen4-35B-A3B and stream output + stats
@@ -243,16 +626,9 @@ fn run_chat_prompt(prompt_p: u64, prompt_len: u64, max_new: u64, thinking: u64) 
     _ = io_flush()
     if n_ptoks == 0 { return 0 }
 
-    // Prefill all prompt tokens (LM head only on the last prompt token!)
+    // Prefill all prompt tokens via batched GEMM (LM head only on the last prompt token!)
     let t_pf0: u64 = now_ns()
-    let logits_p: u64 = 0
-    let pi: u64 = 0
-    loop {
-        if pi >= n_ptoks { break }
-        let is_last: u64 = if pi + 1 == n_ptoks { 1 } else { 0 }
-        logits_p = q4_forward_token(u64(t_ptoks[pi]), is_last)
-        pi = pi + 1
-    }
+    let logits_p: u64 = q4_forward_batch(ptr_of(t_ptoks), n_ptoks, 1)
     let t_pf1: u64 = now_ns()
     let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
 
@@ -310,6 +686,442 @@ fn run_chat_prompt(prompt_p: u64, prompt_len: u64, max_new: u64, thinking: u64) 
     _ = io_flush()
     n_gen
 
+// Numerical equivalence verification: 32-token single-token vs batched GEMM prefill + 16 decode steps
+fn run_verify_batch() cap(io) -> i64 =
+    let cp: u64 = ptr_of(t_chat)
+    let clen: u64 = 0
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_PRE), CHAT_PRE.len)
+    clen = clen + copy_mem(cp + clen, ptr_of(P_DEFAULT_2), P_DEFAULT_2.len)
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_MID_OFF), CHAT_MID_OFF.len)
+    let n_ptoks: u64 = tok_encode(cp, clen, ptr_of(t_ptoks), 2048, 0)
+    // Pad/extend to exact 32 tokens if shorter (by repeating prompt tokens)
+    loop {
+        if n_ptoks >= 32 { break }
+        t_ptoks[n_ptoks] = t_ptoks[n_ptoks % 16]
+        n_ptoks = n_ptoks + 1
+    }
+    let n_test: u64 = 32
+    let vocab: u64 = q4_cfg[5]
+
+    // 1. Reference single-token prefill
+    _ = q4_reset_state()
+    let lp_ref: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n_test { break }
+        lp_ref = q4_forward_token(u64(t_ptoks[i]), if i + 1 == n_test { 1 } else { 0 })
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= vocab { break }
+        t_ref_log[i] = bits_to_f32(u32(ptr_read_u32(lp_ref + (i << 2))))
+        i = i + 1
+    }
+    let ref_top1: u64 = sample_argmax(lp_ref, vocab)
+    buf ref_dec: [u32; 16]
+    let tok: u64 = ref_top1
+    i = 0
+    loop {
+        if i >= 16 { break }
+        ref_dec[i] = u32(tok)
+        if i + 1 < 16 {
+            let lp: u64 = q4_forward_token(tok, 1)
+            tok = sample_argmax(lp, vocab)
+        }
+        i = i + 1
+    }
+
+    // 2. Batched GEMM prefill
+    _ = q4_reset_state()
+    let lp_bat: u64 = q4_forward_batch(ptr_of(t_ptoks), n_test, 1)
+    let bat_top1: u64 = sample_argmax(lp_bat, vocab)
+    let max_err: f32 = 0.0
+    let sum_err: f32 = 0.0
+    let max_i: u64 = 0
+    let nan_cnt: u64 = 0
+    i = 0
+    loop {
+        if i >= vocab { break }
+        let v: f32 = bits_to_f32(u32(ptr_read_u32(lp_bat + (i << 2))))
+        let r: f32 = t_ref_log[i]
+        if v != v or r != r { nan_cnt = nan_cnt + 1 }
+        let d: f32 = v - r
+        let ad: f32 = if d < 0.0 { 0.0 - d } else { d }
+        sum_err = sum_err + ad
+        if ad > max_err { max_err = ad; max_i = i }
+        i = i + 1
+    }
+    let dec_match: u64 = 0
+    tok = bat_top1
+    i = 0
+    loop {
+        if i >= 16 { break }
+        if u32(tok) == ref_dec[i] { dec_match = dec_match + 1 }
+        if i + 1 < 16 {
+            let lp: u64 = q4_forward_token(tok, 1)
+            tok = sample_argmax(lp, vocab)
+        }
+        i = i + 1
+    }
+
+    let err_u: u64 = u64(i64(max_err * 1000000.0))
+    let mean_u: u64 = u64(i64((sum_err / f32(i64(vocab))) * 1000000.0))
+    _ = io_put_bytes(ptr_of(S_VB_HDR), S_VB_HDR.len)
+    _ = io_put_u64(n_test)
+    _ = io_put_bytes(ptr_of(S_VB_MAXE), S_VB_MAXE.len)
+    _ = io_put_u64(err_u)
+    _ = io_putc(32); _ = io_put_u64(mean_u); _ = io_putc(32); _ = io_put_u64(max_i)
+    _ = io_put_bytes(ptr_of(S_VB_TOP1), S_VB_TOP1.len)
+    _ = io_put_u64(ref_top1)
+    _ = io_put_bytes(ptr_of(S_VB_BTOP1), S_VB_BTOP1.len)
+    _ = io_put_u64(bat_top1)
+    _ = io_put_bytes(ptr_of(S_VB_DEC), S_VB_DEC.len)
+    _ = io_put_u64(dec_match)
+    if nan_cnt == 0 and max_err < 1.0e-3 and ref_top1 == bat_top1 and dec_match == 16 {
+        _ = io_put_bytes(ptr_of(S_VB_PASS), S_VB_PASS.len)
+        _ = io_flush()
+        return 0
+    }
+    _ = io_put_bytes(ptr_of(S_VB_FAIL), S_VB_FAIL.len)
+    _ = io_flush()
+    1
+
+// Pure prompt-prefill throughput benchmark (`pp32`, `pp128`, `pp512`)
+fn run_bench_pp(n_toks: u64) cap(io) -> u64 =
+    let cp: u64 = ptr_of(t_chat)
+    let clen: u64 = 0
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_PRE), CHAT_PRE.len)
+    clen = clen + copy_mem(cp + clen, ptr_of(P_DEFAULT_2), P_DEFAULT_2.len)
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_MID_OFF), CHAT_MID_OFF.len)
+    let base_n: u64 = tok_encode(cp, clen, ptr_of(t_ptoks), 2048, 0)
+    if base_n == 0 { return 0 }
+    let n: u64 = if n_toks > 1024 { 1024 } else { n_toks }
+    let i: u64 = base_n
+    loop {
+        if i >= n { break }
+        t_ptoks[i] = t_ptoks[i % base_n]
+        i = i + 1
+    }
+    // Warmup run (populates mmap pages / batch arena)
+    _ = q4_reset_state()
+    _ = q4_forward_batch(ptr_of(t_ptoks), n, 1)
+    // Measured run
+    q4_prof[10] = 0
+    _ = q4_reset_state()
+    let t0: u64 = now_ns()
+    _ = q4_forward_batch(ptr_of(t_ptoks), n, 1)
+    let t1: u64 = now_ns()
+    let dt: u64 = if t1 > t0 { t1 - t0 } else { 1 }
+    let tps_x100: u64 = (n * 100000000000) / dt
+    _ = io_put_bytes(ptr_of(S_BPP_1), S_BPP_1.len)
+    _ = io_put_u64(n)
+    _ = io_put_bytes(ptr_of(S_BPP_2), S_BPP_2.len)
+    _ = io_put_u64(dt / 1000000)
+    _ = io_put_bytes(ptr_of(S_BPP_3), S_BPP_3.len)
+    _ = put_fixed2(tps_x100)
+    _ = io_put_bytes(ptr_of(S_BPP_4), S_BPP_4.len)
+    _ = io_put_u64(read_vmhwm_kb() / 1024)
+    _ = io_nl()
+    _ = io_flush()
+    0
+
+// Speculative greedy decode verification + throughput benchmark on one prompt
+fn verify_spec_case(case_id: u64, prompt_p: u64, prompt_len: u64, max_new: u64, max_k: u64) cap(io) -> i64 =
+    let cp: u64 = ptr_of(t_chat)
+    let clen: u64 = 0
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_PRE), CHAT_PRE.len)
+    clen = clen + copy_mem(cp + clen, prompt_p, prompt_len)
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_MID_OFF), CHAT_MID_OFF.len)
+    let n_ptoks: u64 = tok_encode(cp, clen, ptr_of(t_ptoks), 2048, 0)
+    if n_ptoks == 0 { return -1 }
+    let vocab: u64 = q4_cfg[5]
+    let eos_id: u64 = q4_cfg[35]
+
+    // 1. Standard greedy baseline (and save prompt snapshot for snap test on case 0!)
+    _ = q4_reset_state()
+    let lp: u64 = q4_forward_batch(ptr_of(t_ptoks), n_ptoks, 1)
+    let tok0: u64 = sample_argmax(lp, vocab)
+    if case_id == 0 { _ = q4_snap_save(0, tok0) }
+    let tok: u64 = tok0
+    let n_std: u64 = 0
+    let t_s0: u64 = now_ns()
+    loop {
+        if n_std >= max_new { break }
+        if tok == eos_id or tok == 248044 or tok == 248046 { break }
+        t_std_tok[n_std] = u32(tok)
+        n_std = n_std + 1
+        if n_std >= max_new { break }
+        lp = q4_forward_token(tok, 1)
+        tok = sample_argmax(lp, vocab)
+    }
+    let t_s1: u64 = now_ns()
+    let std_ns: u64 = if t_s1 > t_s0 { t_s1 - t_s0 } else { 1 }
+
+    // 1b. Quick 2-slot prompt snapshot exactness check on case 0!
+    if case_id == 0 {
+        let tr0: u64 = now_ns()
+        let rtok: u64 = q4_snap_restore(0)
+        let tr1: u64 = now_ns()
+        let sdiff: u64 = 0
+        let rt: u64 = rtok
+        let si: u64 = 0
+        let chk: u64 = if n_std < 16 { n_std } else { 16 }
+        loop {
+            if si >= chk { break }
+            if u32(rt) != t_std_tok[si] { sdiff = sdiff + 1 }
+            si = si + 1
+            if si >= chk { break }
+            let rlp: u64 = q4_forward_token(rt, 1)
+            rt = sample_argmax(rlp, vocab)
+        }
+        _ = io_put_bytes(ptr_of(S_SNAP_1), S_SNAP_1.len)
+        _ = io_put_u64(sdiff)
+        _ = io_put_bytes(ptr_of(S_SNAP_2), S_SNAP_2.len)
+        _ = io_put_u64((tr1 - tr0) / 1000)
+        if sdiff == 0 {
+            _ = io_put_bytes(ptr_of(S_SNAP_PASS), S_SNAP_PASS.len)
+        } else {
+            _ = io_put_bytes(ptr_of(S_SNAP_FAIL), S_SNAP_FAIL.len)
+            _ = io_flush()
+            return 2
+        }
+        _ = io_flush()
+    }
+
+    // 2. Hybrid Speculative greedy decode (N-gram min_n=3 + Native Qwen4 MTP K=3 + batched verify + zero-replay rollback!)
+    _ = q4_reset_state()
+    lp = q4_forward_batch(ptr_of(t_ptoks), n_ptoks, 1)
+    _ = q4_mtp_prefill_kv_from_batch(ptr_of(t_ptoks), 0, n_ptoks, 0)
+    tok = sample_argmax(lp, vocab)
+    let hlen: u64 = 0
+    let pi: u64 = 0
+    loop {
+        if pi >= n_ptoks { break }
+        t_hist[hlen] = t_ptoks[pi]
+        hlen = hlen + 1
+        pi = pi + 1
+    }
+    buf d_toks: [u32; 8]
+    buf v_in:   [u32; 8]
+    buf v_out:  [u32; 8]
+    buf prev_h: [f32; 8192]
+    let n_spc: u64 = 0
+    let n_steps: u64 = 0
+    let tot_drafted: u64 = 0
+    let tot_acc: u64 = 0
+    let t_p0: u64 = now_ns()
+    loop {
+        if n_spc >= max_new { break }
+        if tok == eos_id or tok == 248044 or tok == 248046 { break }
+        t_spc_tok[n_spc] = u32(tok)
+        n_spc = n_spc + 1
+        if hlen < 4096 { t_hist[hlen] = u32(tok); hlen = hlen + 1 }
+        if n_spc >= max_new { break }
+
+        let rem: u64 = max_new - n_spc
+        let k_lim: u64 = if rem < max_k { rem } else { max_k }
+        let d_res: u64 = q4_draft_hybrid(ptr_of(t_hist), hlen, tok, k_lim, eos_id, ptr_of(d_toks))
+        let kd: u64 = d_res >> 1
+        let used_mtp: u64 = d_res & 1
+        if kd == 0 {
+            let pos_b1: u64 = q4_seq_pos[0]
+            if pos_b1 >= 1 { _ = q4_mtp_kv_only(tok, ptr_of(q4_mtp_h), pos_b1 - 1) }
+            lp = q4_forward_token(tok, 1)
+            tok = sample_argmax(lp, vocab)
+            n_steps = n_steps + 1
+        } else {
+            let pos0: u64 = q4_seq_pos[0]
+            if used_mtp == 0 {
+                _ = q4_memcpy_avx2(ptr_of(prev_h), ptr_of(q4_mtp_h), q4_cfg[14] << 2)
+            }
+            let B: u64 = kd + 1
+            v_in[0] = u32(tok)
+            let di: u64 = 0
+            loop {
+                if di >= kd { break }
+                v_in[1 + di] = d_toks[di]
+                di = di + 1
+            }
+            _ = q4_forward_batch_spec(ptr_of(v_in), B, ptr_of(v_out))
+            n_steps = n_steps + 1
+            tot_drafted = tot_drafted + kd
+
+            // Exact greedy acceptance check: accept d_toks[j] iff v_out[j] == d_toks[j]
+            let n_acc: u64 = 0
+            loop {
+                if n_acc >= kd { break }
+                if v_out[n_acc] != d_toks[n_acc] { break }
+                n_acc = n_acc + 1
+            }
+            tot_acc = tot_acc + n_acc
+
+            // Commit exact state for 1 (tok) + n_acc (accepted drafts) tokens!
+            _ = q4_spec_commit(1 + n_acc)
+            _ = q4_mtp_sync_kv_committed(ptr_of(v_in), pos0, n_acc, used_mtp, ptr_of(prev_h))
+
+            // Emit all accepted draft tokens
+            let ai: u64 = 0
+            let hit_eos: u64 = 0
+            loop {
+                if ai >= n_acc or n_spc >= max_new { break }
+                let dt: u64 = u64(d_toks[ai])
+                if dt == eos_id or dt == 248044 or dt == 248046 { hit_eos = 1; break }
+                t_spc_tok[n_spc] = u32(dt)
+                n_spc = n_spc + 1
+                if hlen < 4096 { t_hist[hlen] = u32(dt); hlen = hlen + 1 }
+                ai = ai + 1
+            }
+            if hit_eos == 1 or n_spc >= max_new { break }
+            // Bonus/correction token from position `n_acc`!
+            tok = u64(v_out[n_acc])
+        }
+    }
+    let t_p1: u64 = now_ns()
+    let spc_ns: u64 = if t_p1 > t_p0 { t_p1 - t_p0 } else { 1 }
+
+    let diff: u64 = if n_std != n_spc { 1000 } else { 0 }
+    let cmp_n: u64 = if n_std < n_spc { n_std } else { n_spc }
+    let ci: u64 = 0
+    loop {
+        if ci >= cmp_n { break }
+        if t_std_tok[ci] != t_spc_tok[ci] { diff = diff + 1 }
+        ci = ci + 1
+    }
+
+    let std_steps: u64 = if n_std > 1 { n_std - 1 } else { 1 }
+    let spc_toks: u64  = if n_spc > 1 { n_spc - 1 } else { 1 }
+    let std_tps_x100: u64 = (std_steps * 100000000000) / std_ns
+    let spc_tps_x100: u64 = (spc_toks * 100000000000) / spc_ns
+    let spd_x100: u64     = (spc_tps_x100 * 100) / (if std_tps_x100 > 0 { std_tps_x100 } else { 1 })
+
+    _ = io_put_bytes(ptr_of(S_VS_1), S_VS_1.len)
+    _ = io_put_u64(case_id)
+    _ = io_put_bytes(ptr_of(S_VS_2), S_VS_2.len)
+    _ = io_put_u64(n_std)
+    _ = io_put_bytes(ptr_of(S_VS_3), S_VS_3.len)
+    _ = io_put_u64(diff)
+    _ = io_put_bytes(ptr_of(S_VS_4), S_VS_4.len)
+    _ = put_fixed2(std_tps_x100)
+    _ = io_put_bytes(ptr_of(S_VS_5), S_VS_5.len)
+    _ = put_fixed2(spc_tps_x100)
+    _ = io_put_bytes(ptr_of(S_VS_6), S_VS_6.len)
+    _ = put_fixed2(spd_x100)
+    _ = io_put_bytes(ptr_of(S_VS_7), S_VS_7.len)
+    _ = io_put_u64(n_steps)
+    _ = io_put_bytes(ptr_of(S_VS_8), S_VS_8.len)
+    _ = io_put_u64(tot_acc)
+    _ = io_put_bytes(ptr_of(S_VS_9), 1)
+    _ = io_put_u64(tot_drafted)
+    if diff == 0 {
+        _ = io_put_bytes(ptr_of(S_VS_PASS), S_VS_PASS.len)
+        _ = io_flush()
+        return 0
+    }
+    _ = io_put_bytes(ptr_of(S_VS_FAIL), S_VS_FAIL.len)
+    _ = io_flush()
+    1
+
+// Probe native Qwen4 MTP head (`blk.40.*`) with KV prefill, pos_off=0 vs 1, K=1..3 chaining, AND B=1..5 timing!
+fn run_probe_mtp() cap(io) -> i64 =
+    let cp: u64 = ptr_of(t_chat)
+    let clen: u64 = 0
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_PRE), CHAT_PRE.len)
+    clen = clen + copy_mem(cp + clen, ptr_of(P_DEFAULT_2), P_DEFAULT_2.len)
+    clen = clen + copy_mem(cp + clen, ptr_of(CHAT_MID_OFF), CHAT_MID_OFF.len)
+    let n_ptoks: u64 = tok_encode(cp, clen, ptr_of(t_ptoks), 2048, 0)
+    let vocab: u64 = q4_cfg[5]
+    let n_steps: u64 = 32
+
+    // 1. Test pos_off=0 (pos=t) vs pos_off=1 (pos=t+1) WITH prefilled blk.40 KV cache, K=1,2,3!
+    let pos_off: u64 = 0
+    loop {
+        if pos_off >= 2 { break }
+        _ = q4_reset_state()
+        let lp: u64 = q4_forward_batch(ptr_of(t_ptoks), n_ptoks, 1)
+        _ = q4_mtp_prefill_kv_from_batch(ptr_of(t_ptoks), 0, n_ptoks, pos_off)
+        let cur_tok: u64 = sample_argmax(lp, vocab)
+        // Generate ground truth sequence of 36 tokens first so we can check K=1,2,3!
+        buf gt_seq: [u32; 40]
+        gt_seq[0] = u32(cur_tok)
+        // We need trunk h at each step, so run step-by-step and save MTP preds for k=0,1,2
+        buf p1: [u32; 40]
+        buf p2: [u32; 40]
+        buf p3: [u32; 40]
+        let mtp_ns: u64 = 0
+        let s: u64 = 0
+        loop {
+            if s >= n_steps { break }
+            let pos: u64 = q4_seq_pos[0] - 1 + pos_off
+            let t0: u64 = now_ns()
+            let d1: u64 = q4_mtp_draft_fast(cur_tok, pos, 0)
+            let t1: u64 = now_ns()
+            mtp_ns = mtp_ns + (t1 - t0)
+            let d2: u64 = q4_mtp_draft_fast(d1, pos + 1, 1)
+            let d3: u64 = q4_mtp_draft_fast(d2, pos + 2, 1)
+            p1[s] = u32(d1); p2[s] = u32(d2); p3[s] = u32(d3)
+            lp = q4_forward_token(cur_tok, 1)
+            cur_tok = sample_argmax(lp, vocab)
+            gt_seq[s + 1] = u32(cur_tok)
+            s = s + 1
+        }
+        let h1: u64 = 0; let h2: u64 = 0; let h3: u64 = 0
+        s = 0
+        loop {
+            if s >= n_steps - 2 { break }
+            if p1[s] == gt_seq[s + 1] {
+                h1 = h1 + 1
+                if p2[s] == gt_seq[s + 2] {
+                    h2 = h2 + 1
+                    if p3[s] == gt_seq[s + 3] { h3 = h3 + 1 }
+                }
+            }
+            s = s + 1
+        }
+        _ = io_put_bytes(ptr_of(S_MTP_1), S_MTP_1.len)
+        _ = io_put_u64(pos_off)
+        _ = io_put_bytes(ptr_of(S_MTP_3), S_MTP_3.len)
+        _ = io_put_u64(h1); _ = io_putc(44); _ = io_put_u64(h2); _ = io_putc(44); _ = io_put_u64(h3)
+        _ = io_put_bytes(ptr_of(S_MTP_4), 1)
+        _ = io_put_u64(n_steps - 2)
+        _ = io_put_bytes(ptr_of(S_MTP_5), S_MTP_5.len)
+        _ = io_put_u64((mtp_ns / n_steps) / 1000000)
+        _ = io_nl()
+        _ = io_flush()
+        pos_off = pos_off + 1
+    }
+
+    // 2. Measure exact B=1, 2, 3, 4, 5 forward + spec latency!
+    _ = q4_reset_state()
+    _ = q4_forward_batch(ptr_of(t_ptoks), n_ptoks, 1)
+    buf v_in:  [u32; 8]
+    buf v_out: [u32; 8]
+    let bi: u64 = 0
+    loop {
+        if bi >= 6 { break }
+        v_in[bi] = t_ptoks[bi]
+        bi = bi + 1
+    }
+    let t1_0: u64 = now_ns()
+    _ = q4_forward_token(u64(v_in[0]), 1)
+    let t1_1: u64 = now_ns()
+    _ = io_put_u64(1); _ = io_putc(58); _ = io_put_u64((t1_1 - t1_0) / 1000000); _ = io_putc(32)
+    let B: u64 = 2
+    loop {
+        if B > 5 { break }
+        let tb0: u64 = now_ns()
+        _ = q4_forward_batch_spec(ptr_of(v_in), B, ptr_of(v_out))
+        let tb1: u64 = now_ns()
+        _ = q4_spec_commit(1)
+        let tb2: u64 = now_ns()
+        _ = io_put_u64(B); _ = io_putc(58); _ = io_put_u64((tb1 - tb0) / 1000000)
+        _ = io_putc(43); _ = io_put_u64((tb2 - tb1) / 1000000); _ = io_putc(32)
+        B = B + 1
+    }
+    _ = io_nl()
+    _ = io_flush()
+    0
+
 fn main() cap(io) -> i64 =
     t_s1[0] = 0
     t_s2[0] = 0
@@ -318,6 +1130,10 @@ fn main() cap(io) -> i64 =
     let n_threads: u64 = 14
     let thinking: u64 = 0
     let do_selftest: u64 = 0
+    let do_verify: u64 = 0
+    let do_verify_spec: u64 = 0
+    let do_probe_mtp: u64 = 0
+    let bench_pp: u64 = 0
 
     let ai: u64 = 1
     loop {
@@ -328,6 +1144,16 @@ fn main() cap(io) -> i64 =
             do_selftest = 1
         } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_THINKING), F_THINKING.len) == 1 {
             thinking = 1
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_VERIFY_BATCH), F_VERIFY_BATCH.len) == 1 {
+            do_verify = 1
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_VERIFY_SPEC), F_VERIFY_SPEC.len) == 1 {
+            do_verify_spec = 1
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_PROBE_MTP), F_PROBE_MTP.len) == 1 {
+            do_probe_mtp = 1
+        } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_BENCH_PP), F_BENCH_PP.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, t_arg, 64)
+            if vl > 0 { bench_pp = parse_u64_s(ptr_of(t_arg), u64(vl)) }
         } else if gguf_str_eq(ptr_of(t_arg), al, ptr_of(F_PROMPT), F_PROMPT.len) == 1 {
             ai = ai + 1
             let pl: i64 = sys_argv_copy(ai, t_prompt, 4090)
@@ -396,7 +1222,19 @@ fn main() cap(io) -> i64 =
     _ = io_nl()
     _ = io_flush()
 
-    if prompt_len > 0 {
+    let exit_rc: i64 = 0
+    if do_verify == 1 {
+        exit_rc = run_verify_batch()
+    } else if do_verify_spec == 1 {
+        let rc0: i64 = verify_spec_case(0, ptr_of(P_DEFAULT_2), P_DEFAULT_2.len, 64, 5)
+        let rc1: i64 = verify_spec_case(1, ptr_of(P_CODE_EDIT), P_CODE_EDIT.len, 128, 5)
+        let rc2: i64 = verify_spec_case(2, ptr_of(P_PROSE),     P_PROSE.len,     96,  5)
+        exit_rc = if rc0 != 0 or rc1 != 0 or rc2 != 0 { 1 } else { 0 }
+    } else if do_probe_mtp == 1 {
+        exit_rc = run_probe_mtp()
+    } else if bench_pp > 0 {
+        _ = run_bench_pp(bench_pp)
+    } else if prompt_len > 0 {
         _ = run_chat_prompt(ptr_of(t_prompt), prompt_len, max_new, thinking)
     } else {
         _ = run_chat_prompt(ptr_of(P_DEFAULT_1), P_DEFAULT_1.len, 32, thinking)
@@ -404,4 +1242,4 @@ fn main() cap(io) -> i64 =
     }
 
     _ = q4_close()
-    0
+    exit_rc

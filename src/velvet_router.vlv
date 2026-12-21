@@ -35,6 +35,8 @@ include "io_util.vlv"
 include "paged_kv_proof.vlv"
 include "paged_kv.vlv"
 include "pd_disagg.vlv"
+include "http_frame_proof.vlv"
+include "router_proof.vlv"
 
 // ---------------------------------------------------------------------------
 // 1. Constants & Wire Literals
@@ -63,6 +65,7 @@ const S_FO:            [u8] = " failovers="
 const S_ERR:           [u8] = "VELVET_ROUTER_ERR rc="
 
 const H_CL:            [u8] = "content-length"
+const H_TE:            [u8] = "transfer-encoding"
 const H_TENANT:        [u8] = "x-tenant-id"
 const P_HEALTH:        [u8] = "/health"
 const P_METRICS:       [u8] = "/metrics"
@@ -137,6 +140,8 @@ state rtr_key_tmp:      [u8; 64].align(64)
 state rtr_ev_pairs:     [u64; 128].align(64)
 state rtr_cli_arg:      [u8; 2048].align(64)
 state rtr_sig_buf:      [u8; 128].align(64)
+// Header scan telemetry for certified `http_proof_validate_frame`: [0]=cl_seen, [1]=has_te, [2]=err
+state rtr_hdr_meta:     [u64; 4].align(64)
 
 // ---------------------------------------------------------------------------
 // 3. Low-Level Syscall & Buffer Helpers
@@ -390,10 +395,14 @@ fn rtr_find_hdr_end(p: u64, n: u64) cap(io) -> u64 =
 // Writes parsed tenant ID into `rtr_tenant[slot]`, returns Content-Length (or 65536 on error).
 fn rtr_parse_headers(buf_p: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
     let cl: u64 = 0
+    let cl_seen: u64 = 0
+    rtr_hdr_meta[0] = 0
+    rtr_hdr_meta[1] = 0
+    rtr_hdr_meta[2] = 0
     rtr_tenant[slot] = 1
     let pos: u64 = 0
     loop {
-        if pos + 1 >= hdr_end { return 65536 }
+        if pos + 1 >= hdr_end { rtr_hdr_meta[2] = 1; return 65536 }
         if u8(ptr_read_u8(buf_p + pos)) == 13 and u8(ptr_read_u8(buf_p + pos + 1)) == 10 {
             pos = pos + 2
             break
@@ -417,7 +426,7 @@ fn rtr_parse_headers(buf_p: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
             }
             k = k + 1
         }
-        if colon == 0 or le >= hdr_end { return 65536 }
+        if colon == 0 or le >= hdr_end { rtr_hdr_meta[2] = 1; return 65536 }
         let nlen: u64 = colon - ls
         let vs: u64 = colon + 1
         loop {
@@ -433,9 +442,15 @@ fn rtr_parse_headers(buf_p: u64, hdr_end: u64, slot: u64) cap(io) -> u64 =
         }
         let vlen: u64 = ve - vs
 
-        if nlen == H_CL.len and rtr_mem_ieq(buf_p + ls, ptr_of(H_CL), H_CL.len) == 1 {
+        if nlen == H_TE.len and rtr_mem_ieq(buf_p + ls, ptr_of(H_TE), H_TE.len) == 1 {
+            rtr_hdr_meta[1] = 1
+            return 65536
+        } else if nlen == H_CL.len and rtr_mem_ieq(buf_p + ls, ptr_of(H_CL), H_CL.len) == 1 {
+            cl_seen = cl_seen + 1
+            rtr_hdr_meta[0] = cl_seen
+            if cl_seen > 1 { rtr_hdr_meta[2] = 1; return 65536 }
             let v: u64 = rtr_parse_u64(buf_p + vs, vlen)
-            if v > 30000 { return 65536 }
+            if v > 30000 { rtr_hdr_meta[2] = 1; return 65536 }
             cl = v
         } else if nlen == H_TENANT.len and rtr_mem_ieq(buf_p + ls, ptr_of(H_TENANT), H_TENANT.len) == 1 {
             if vlen > 0 {
@@ -809,25 +824,57 @@ fn rtr_slot_close(slot: u64, count_completed: u64) cap(io) -> u64 =
     rtr_tx_off[slot] = 0
     1
 
+// Build live healthy backend bitmask for certified `router_proof.vlv` gatekeepers.
+fn rtr_build_healthy_mask(role: u64) cap(io) -> u64 =
+    let nb: u64 = fleet_n_backends[0]
+    let mask: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= nb or i >= 32 { break }
+        if fleet_be_healthy[i] == 1 and (role == 255 or u64(fleet_be_role[i]) == role) {
+            mask = mask | (u64(1) << i)
+        }
+        i = i + 1
+    }
+    mask
+
 // Pick a healthy backend for `slot` and initiate non-blocking TCP connect.
 // Automatically fails over on immediate `ECONNREFUSED`.
+// Wired with certified `router_proof.vlv` tenant-isolation & healthy-backend bounds guards!
 fn rtr_connect_next_backend(slot: u64) cap(io) -> u64 =
     let epfd: i64 = rtr_srv[1]
     let pfx_p: u64 = ptr_of(rtr_pfx_buf) + slot * 128
     let pfx_n: u64 = u64(rtr_pfx_len[slot])
     let tenant: u64 = rtr_tenant[slot]
     let pd_mode: i64 = rtr_srv[6]
+    let nb: u64 = fleet_n_backends[0]
+    let pfx_hash: u64 = if pfx_n > 0 { hash_bytes64(pfx_p, pfx_n) } else { 0x517cc1b727220a95 }
+    let tid32: u64 = if (tenant & 0xFFFFFFFF) != 0 { tenant & 0xFFFFFFFF } else { 1 }
+    let aff_key: u64 = router_proof_affinity_key(pfx_hash, tid32)
+    if router_proof_key_matches_tenant(aff_key, tid32) == 0 {
+        _ = rtr_send_framed(rtr_cfd[slot], ptr_of(HDR_503_JSON), HDR_503_JSON.len, ptr_of(BODY_503), BODY_503.len)
+        _ = rtr_slot_close(slot, 0)
+        return 0
+    }
 
     loop {
-        if u64(rtr_attempts[slot]) >= fleet_n_backends[0] { break }
+        if u64(rtr_attempts[slot]) >= nb { break }
         rtr_attempts[slot] = rtr_attempts[slot] + 1
 
         let role: u64 = if pd_mode == 1 { 1 } else { 0 }
+        let hmask: u64 = rtr_build_healthy_mask(role)
         let be: i64 = fleet_ring_select(tenant, pfx_p, pfx_n, role)
+        // Formally certified backend-bounds & health guard (falls back to certified selector if needed)
+        if be < 0 or router_proof_backend_ok(u64(be), nb, hmask) == 0 {
+            let safe_be: u64 = router_proof_select_backend(pfx_hash, tid32, nb, hmask)
+            if safe_be >= nb or router_proof_backend_ok(safe_be, nb, hmask) == 0 { break }
+            be = i64(safe_be)
+        }
         if pd_mode == 1 and be >= 0 {
             // Also select decode replica on decode ring in P/D coordinator mode
             let dec_be: i64 = fleet_ring_select(tenant, pfx_p, pfx_n, 2)
-            if dec_be >= 0 {
+            let dmask: u64 = rtr_build_healthy_mask(2)
+            if dec_be >= 0 and router_proof_backend_ok(u64(dec_be), nb, dmask) == 1 {
                 fleet_metrics[7] = fleet_metrics[7] + 1
             }
         }
@@ -882,7 +929,7 @@ fn rtr_connect_next_backend(slot: u64) cap(io) -> u64 =
 // Read incoming HTTP request from client `slot`, answer local endpoints directly,
 // or route & connect to prefix-affine backend replica.
 fn rtr_handle_client_read(slot: u64) cap(io) -> u64 =
-    if slot >= RTR_MAX_CONNS or rtr_state[slot] != 1 { return 0 }
+    if http_proof_slot_in_bounds(slot, RTR_MAX_CONNS) == 0 or rtr_state[slot] != 1 { return 0 }
     let cfd: i64 = rtr_cfd[slot]
     let rx_base: u64 = ptr_of(rtr_rx_buf) + slot * RTR_RX_CAP
 
@@ -911,7 +958,8 @@ fn rtr_handle_client_read(slot: u64) cap(io) -> u64 =
         if hend == 0 { return 0 }
         rtr_hdr_end[slot] = u32(hend)
         let bl: u64 = rtr_parse_headers(rx_base, hend, slot)
-        if bl == 65536 or hend + bl > RTR_RX_CAP {
+        if rtr_hdr_meta[2] != 0
+           or http_proof_validate_frame(hend, bl, RTR_RX_CAP, RTR_RX_CAP, rtr_hdr_meta[0], rtr_hdr_meta[1]) == 0 {
             _ = rtr_send_framed(cfd, ptr_of(HDR_400_JSON), HDR_400_JSON.len, ptr_of(BODY_400), BODY_400.len)
             _ = rtr_slot_close(slot, 0)
             return 0

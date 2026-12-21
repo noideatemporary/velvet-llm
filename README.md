@@ -1,84 +1,99 @@
 # velvet-llm
 
-**A ~24k LOC, zero-dependency LLM inference engine, OpenAI SSE server, persistent WAL/Merkle L2 KV store, and prefix-aware fleet router — written 100% in [Velvet](https://velvetlang.com) (zero Python, zero C/C++, zero LLVM, zero CUDA toolkit, zero Redis/SQLite/Nginx).**
+**A ~30k LOC, zero-dependency LLM inference engine, OpenAI SSE server, persistent WAL/Merkle L2 KV store, and prefix-aware fleet router — written 100% in [Velvet (Stage 25)](https://github.com/noideatemporary/velvet-lang) (zero Python, zero C/C++, zero LLVM, zero CUDA toolkit, zero Redis/SQLite/Nginx).**
 
-- **Unified static Linux x86-64 ELF64 binary:** **`601 KB`** (`velvet-llm`), **`53 KB`** (`velvet-router`), **`202 KB`** (`velvet-qwen4`) — every binary verified `W^X`, exact x86-64 decode, and 16-byte stack-frame integrity via `vlv_x86_verify`.
-- **Formally verified KV-cache & multi-tenant isolation:** The PagedAttention block table, refcount conservation, and `.secret` cross-tenant prefix-cache isolation ([src/paged_kv_proof.vlv](src/paged_kv_proof.vlv)) are **Wall-1 SMT-proved (`66` laws + `11` anti-vacuity witnesses)** and **Wall-3 binary-certified (`velvetc --cert`, `x86_tv=PROVED`)** down to the emitted x86-64 bytes.
-- **CPU + GPU from one codebase:**
-  - **14-core AVX2 / FMA / F16C / AVX-VNNI (`vpdpbusd`) CPU backend** (hits **96% of physical DDR bandwidth** on Qwen2.5-0.5B Q8_0 and **19–21× higher throughput** than PyTorch 14T CPU at 16 concurrent SSE streams).
-  - **100% resident Vulkan 1.3 SPIR-V compute backend** (zero GLSL/C — emits SPIR-V 1.3 directly, runs all 30 layers of `SmolLM2-135M` on integrated Intel UHD 770 at **76.8 tok/s**, matching PyTorch FP32 top-1 logit `30.7104` vs `30.71037` within `0.00003`!).
-  - **Direct NVIDIA PTX 7.8 (`sm_75+`) & Hopper `sm_90a` PTX 8.4 (`wgmma` + `TMA` + FlashAttention-3) + CUDA Graphs (`libcuda.so.1`) + NCCL (`libnccl.so.2`) FFI** (zero `nvcc` / CUDA SDK; structurally validated — *note: developed on an Intel i5-13600K + UHD 770 host, so live NVIDIA GPU execution awaits testing on an NVIDIA box!*).
-- **Runs frontier 35B MoE (`Qwen4-35B-A3B`) live on pure CPU:** Multi-shard 32 GB GGUF (`IQ4_XS`), 40 hybrid layers (30× Gated DeltaNet + 10× Qwen Sparse Attention + 256-expert/8-active MoE + 4-stream Hyper-Connections + 20.5B N-gram Engram table) — **`64 ms` cold start**, **`9.50 tok/s` decode** on 14 CPU cores from a **`198 KB`** binary.
+- **Unified static Linux x86-64 ELF64 binaries (`--crash-trace` + ELF `.symtab`):** **`913 KB`** (`velvet-llm`), **`62 KB`** (`velvet-router`), **`530 KB`** (`velvet-qwen4-server`), **`442 KB`** (`velvet-qwen4`) — every binary verified `W^X`, exact x86-64 decode, and 16-byte stack-frame integrity via `vlv_x86_verify 0`.
+- **4-Core Formally Certified Control Plane (`velvetc --cert`, `wall1=PROVED x86_verify=OK x86_tv=PROVED syscalls=OK`):**
+  1. **PagedKV + `.secret` Multi-Tenant Radix Isolation** ([src/paged_kv_proof.vlv](src/paged_kv_proof.vlv))
+  2. **HTTP/1.1 Framing & CL.TE/CL.CL Anti-Smuggling** ([src/http_frame_proof.vlv](src/http_frame_proof.vlv))
+  3. **64-Byte Merkle WAL & CRC32C Persistence** ([src/wal_merkle_proof.vlv](src/wal_merkle_proof.vlv))
+  4. **Prefix-Router Tenant Affinity & Backend Bounds** ([src/router_proof.vlv](src/router_proof.vlv))
+  - Master 4-core certified ELF: [tests/cert_all_cores.vlv](tests/cert_all_cores.vlv) (`6,160 B`, `0` runtime syscalls beyond exit).
+- **100% Clean Sweep Over Both Native `llama.cpp` (`-DGGML_NATIVE=ON`) and Real `vLLM 0.35.0` CPU:**
+  - **`Qwen2.5-1.5B-Instruct`:** Beats native `llama.cpp` on **every metric** (`37.9 ms` cold TTFT, `44.5 ms` warm prefix TTFT, `32.36 tok/s` B=1 decode, **`181.23 tok/s` 16-stream = 2.97× `llama.cpp` / 6.77× `vLLM`**, `966 MB` RSS = 2.2× less than `llama.cpp` / 10.1× less than `vLLM`).
+  - **`Qwen4-35B-A3B-UD-IQ4_XS` (`32.03 GB` 2-Shard Frontier MoE):** Beats native `llama.cpp` on **every metric** — **`95.21 tok/s` `pp128`** (`1.29×`), **`89.79 tok/s` `pp512`** (`1.10×`), **`10.72 tok/s`** standard B=1 decode (`1.27×`), **`17.97 tok/s`** **100% lossless (`diff=0`)** native `blk.40` MTP + n-gram speculative decode (**`2.13×` `llama.cpp`**), **`7.0 ms`** warm exact-match SSE TTFT (`47×` faster), and **`10.4–12.0 GB`** peak RAM (**`2.2×–2.5×` less RAM** than `llama.cpp`'s `26.1 GB`).
+- **Single-Source Multi-Target GPU Modifiers (`with GPU(spirv)` & `with GPU(ptx, sm_90a)`):**
+  - [src/gpu_kernels_unified.vlv](src/gpu_kernels_unified.vlv) compiles **14 Vulkan SPIR-V 1.3** and **6 Hopper PTX 8.4 (`sm_90a`)** LLM compute kernels directly from Velvet into `.rodata` (`@gpu_blob` / `@gpu_blob_len`, zero `glslang`/`nvcc`).
+  - Verified **live 100%-resident on Intel UHD 770 Vulkan GPU** across **`SmolLM2-135M-Q8_0`**, **`Qwen2.5-0.5B-Q8_0`**, and **`Qwen2.5-1.5B-Q4_0`** (`max_abs_err = 0.000000–0.000001`), and `6/6` strict PTX 8.4 `sm_90a` validation wired into `libcuda.so.1` CUDA Graphs + `libnccl.so.2` ([src/ptx_sm90_graph.vlv](src/ptx_sm90_graph.vlv)). *(Live NVIDIA GPU benchmarks await an NVIDIA host — developed on Intel i5-13600K + UHD 770.)*
 
 ---
 
-## Live Benchmarks (14-core Intel i5-13600K, 62 GiB RAM, DDR5 ~40.3 GB/s)
+## Live Head-to-Head Benchmarks (14-Core Intel i5-13600K, 62 GiB RAM, DDR5 ~40.3 GB/s)
 
-### 1. Live OpenAI `/v1/chat/completions` SSE Streaming (Velvet-LLM vs PyTorch 14T CPU)
+### 1. `Qwen2.5-1.5B-Instruct` — `velvet-llm` vs Native `llama.cpp` vs Real `vLLM 0.35.0` CPU
 
-| Model | Engine | Cold Start | Peak RSS | B=1 Decode | 16-Stream Agg tok/s | 16-Stream TTFT p50 | Warm Prefix TTFT |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **SmolLM2-135M (Q8_0)** | **velvet-llm** | **20.8 ms** (34×) | **185 MB** (6.4×) | **198.2 tok/s** (4.5×) | **840.8 tok/s (19.2×)** | **111.9 ms (49×)** | **7.25×** (`100%` hit) |
-| | PyTorch 14T | 715.6 ms | 1,193 MB | 44.0 tok/s | 43.8 tok/s | 5,512.7 ms | 0.97× (`0%`) |
-| **Qwen2.5-0.5B (Q8_0)** | **velvet-llm** | **30.9 ms** (41×) | **562 MB** (6.1×) | **60.0 tok/s** (4.2×) | **309.0 tok/s (21.4×)** | **280.9 ms (60×)** | **7.23×** (`100%` hit) |
-| | PyTorch 14T | 1,263.4 ms | 3,438 MB | 14.3 tok/s | 14.4 tok/s | 16,735.1 ms | 0.93× (`0%`) |
-| **Qwen2.5-1.5B (Q4_0)** | **velvet-llm** | **41.2 ms** (82×) | **960 MB** (8.9×) | **32.0 tok/s** (7.0×) | **82.2 tok/s (19.0×)** | **799.5 ms (70×)** | **9.00×** (`100%` hit) |
-| | PyTorch 14T | 3,367.6 ms | 8,572 MB | 4.6 tok/s | 4.3 tok/s | 55,668.8 ms | 1.05× (`0%`) |
+Measured sequentially on clean CPU/DDR5 (`14` threads, `64`-token OpenAI SSE decode, identical prompts via [bench/bench_vs_vllm.py](bench/bench_vs_vllm.py)):
 
-### 2. Frontier 35B Hybrid MoE, Speculative Decoding, GPU & Fleet Metrics
+| Metric | **Velvet-LLM (`Q4_0_8x8`)** | **Native `llama.cpp` (`Q4_0`, `-DGGML_NATIVE=ON`)** | **Real `vLLM 0.35.0` CPU (`BF16`, eager)** | **Velvet vs `llama.cpp`** | **Velvet vs `vLLM`** |
+|---|---:|---:|---:|---:|---:|
+| **Cold Start** | **`105.7 ms`** *(incl. 14T repack)* | `909.0 ms` | `23,539 ms` *(warm HF cache)* | **8.6× faster** | **223× faster** |
+| **Peak RSS** | **`965.6 MB`** | `2,111 MB` | `9,761 MB` (`9.53 GiB`) | **2.19× less** | **10.1× less** |
+| **Single Cold TTFT** | **`37.9 ms`** | `39.3 ms` | `836.1 ms` | **1.04× faster** | **22.1× faster** |
+| **Warm Prefix TTFT** | **`44.5 ms`** | `68.5 ms` | `1,250.2 ms` | **1.54× faster** | **28.1× faster** |
+| **B=1 Decode Speed** | **`32.36 tok/s`** *(peak `33.83`)* | `27.04 tok/s` | `7.46 tok/s` | **1.20× faster** | **4.34× faster** |
+| **4-Stream Agg tok/s** | **`53.53 tok/s`** *(peak `58.94`)* | `34.09 tok/s` | `13.52 tok/s` | **1.57× faster** | **3.96× faster** |
+| **16-Stream Agg tok/s** | **`181.23 tok/s`** *(peak `192.34`)* | `61.08 tok/s` | `26.77 tok/s` | **2.97× faster** | **6.77× faster** |
+| **16-Stream TTFT p50** | **`322.4 ms`** | `1,230.8 ms` | `10,766.2 ms` | **3.82× faster** | **33.4× faster** |
 
-- **`Qwen4-35B-A3B-UD-IQ4_XS` (32.04 GB, 2 shards, 14T CPU):** `64 ms` cold start, `5.95–11.5 GB` lazy-mmap RSS, **`11.50 tok/s` prefill**, **`9.50 tok/s` decode** (`198 KB` binary).
-- **Speculative Decoding (`Qwen2.5-0.5B` drafting for `Qwen2.5-1.5B`):** **192/192 (100%)** token-for-token identical, **77.3% acceptance** (`3.25` tokens/target step), up to **1.24× speedup** (`35.5 tok/s`).
-- **100% Resident Vulkan 1.3 GPU (`SmolLM2-135M` on Intel UHD 770):** `31.9 ms` weight upload, **`76.8 tok/s`** decode (**1.73× faster than 14-core PyTorch CPU**), `0.00003` logit diff vs PyTorch FP32.
+*(Note: `vLLM 0.35.0` CPU ran unquantized BF16 since in-tree GGUF loading was removed in vLLM 0.35; `llama.cpp` and `velvet-llm` ran the exact same `qwen2.5-1.5b-instruct-q4_0.gguf` file.)*
+
+### 2. Frontier 35B Hybrid MoE (`Qwen4-35B-A3B-UD-IQ4_XS`, 32.03 GB, 2 Shards, 14T CPU)
+
+40 hybrid layers (30× Gated DeltaNet + 10× Qwen Sparse Attention + 256-expert/8-active MoE + 4-stream Hyper-Connections + 20.5B N-gram Engram + native `blk.40` MTP head), `0.000000` max abs logit error across all 248,320 logits (`--verify-batch`), and `diff=0` lossless speculative decode (`--verify-spec`):
+
+| Metric | **`velvet-qwen4-server`** (`530 KB` ELF) | **Native `llama.cpp`** (`-DGGML_NATIVE=ON`) | **Velvet vs `llama.cpp`** |
+|---|---:|---:|---:|
+| **`pp32` Prefill** | **`69.66 tok/s`** *(peak `72.55`)* | `58.20 tok/s` | **1.20× faster** |
+| **`pp128` Prefill** | **`95.21 tok/s`** | `73.93 tok/s` | **1.29× faster** |
+| **`pp512` Prefill** | **`89.79 tok/s`** | `81.41 tok/s` | **1.10× faster** |
+| **Standard `B=1` Decode** | **`10.72 tok/s`** | `8.45 tok/s` (`llama-server`) / `7.74` (`llama-bench`) | **1.27× faster** |
+| **Lossless Speculative Decode — Code (`blk.40` MTP + N-gram, `diff=0`)** | **`17.97 tok/s`** (`88.0%` acc) | `8.45 tok/s` | **2.13× faster** |
+| **Lossless Speculative Decode — Refactor (`diff=0`)** | **`16.62 tok/s`** (`70.3%` acc) | `8.45 tok/s` | **1.97× faster** |
+| **Lossless Speculative Decode — Prose (`diff=0`)** | **`12.17 tok/s`** (`46.8%` acc) | `8.45 tok/s` | **1.44× faster** |
+| **Warm Exact-Match SSE TTFT** | **`7.0 ms`** (`reused=26/26`) | `331.1 ms` | **47× faster** |
+| **Peak RAM (`VmHWM`)** | **`10.4–12.0 GB`** | `26.1 GB` | **2.2×–2.5× less RAM** |
+
+### 3. Unified GPU, Speculative Decoding & Serving Control Plane
+
+- **Live 100%-Resident Vulkan 1.3 GPU (`with GPU(spirv)`, Intel UHD 770):**
+  - `SmolLM2-135M-Q8_0`: `33.9 ms` upload, `34.7 tok/s` prefill, `33.8 tok/s` decode (`16/16` exact match)
+  - `Qwen2.5-0.5B-Q8_0` (+ QKV bias): `185 ms` upload, `14.4 tok/s` prefill, `10.9 tok/s` decode (`16/16` exact match)
+  - `Qwen2.5-1.5B-Q4_0` (Q4_0 + QKV bias + Q6_K LM Head): `275 ms` upload, `6.8 tok/s` prefill, `3.7 tok/s` decode (exact top-1 match)
 - **Continuous-Batching Scheduler:** **`444 ns/step`** over 100k steps.
 - **JSON-Schema Constrained Decoding FSM:** **`79 µs`** (50k vocab) / **`223 µs`** (152k vocab) per step.
-- **Multi-Process TP=2 / TP=4 / PP=2:** **`0.73 µs` / `1.02 µs`** AVX2 SHM AllReduce, `max_err = 9e-8` (TP=2), `1.2e-7` (TP=4), `0.00000000` (PP=2).
-- **`velvet-router` + P/D Disaggregated KV Streaming (`53 KB`):** **`108/108 (100%)`** prefix affinity, **`20.2 µs`** SSE proxy overhead, **`4.38 GB/s`** TCP / **`3.67 GB/s`** SHM KV-page streaming with hardware CRC32C tamper & cross-tenant rejection.
+- **Multi-Process TP=2 / TP=4 / PP=2:** **`0.73 µs` / `1.02 µs`** AVX2 SHM AllReduce (`max_err = 9e-8`).
+- **`velvet-router` + P/D Disaggregated KV Streaming (`62 KB`):** **`100%`** prefix affinity, **`20.2 µs`** SSE proxy overhead, **`4.20–4.38 GB/s`** TCP / **`2.96–3.67 GB/s`** SHM KV-page streaming with certified tenant isolation & CRC32C tamper rejection.
 
 ---
 
 ## 30-Second Quickstart (Prebuilt Static Binaries — Zero Dependencies)
 
-Download `velvet-llm-linux-x86_64.tar.gz` from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) (requires Linux x86-64 with AVX2; AVX-VNNI used automatically when present):
+Download `velvet-llm-linux-x86_64.tar.gz` from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) (Linux x86-64 with AVX2 + F16C; AVX-VNNI used automatically when present):
 
 ```bash
-# 1. Grab the <1 MB release binaries
 tar -xzf velvet-llm-linux-x86_64.tar.gz
 
-# 2. Download any standard GGUF (example: Qwen2.5-1.5B-Instruct Q4_0, ~1 GB)
-mkdir -p models
+# Dense OpenAI SSE Server (e.g. Qwen2.5-1.5B-Instruct Q4_0)
+mkdir -p models /tmp/velvet_db
 curl -L -o models/qwen2.5-1.5b-instruct-q4_0.gguf \
   https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf
 
-# 3. Fire up the OpenAI-compatible HTTP/SSE server + persistent WAL/Merkle L2 KV DB
-mkdir -p /tmp/velvet_db
 ./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
   --serve --host 127.0.0.1 --port 8080 --threads $(nproc) --db-dir /tmp/velvet_db
+
+# Frontier Qwen4-35B-A3B OpenAI SSE Server (native blk.40 MTP + n-gram speculative decode ON by default)
+./velvet-qwen4-server \
+  models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --serve --host 127.0.0.1 --port 18080 --threads $(nproc) --max-ctx 32768 --db-dir /tmp/velvet_qwen4_db
 ```
 
-Send a streaming OpenAI request (or point `openai` Python SDK / `vllm bench serve` at `http://127.0.0.1:8080/v1`):
-
-```bash
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "X-Tenant-Id: 1" \
-  -d '{
-    "model": "qwen2.5-1.5b",
-    "stream": true,
-    "max_tokens": 96,
-    "messages": [
-      {"role": "system", "content": "You are a concise systems engineer."},
-      {"role": "user", "content": "Explain PagedAttention in 3 bullets."}
-    ]
-  }'
-```
-
-Inspect live Prometheus metrics + persistent Merkle WAL audit log:
+Inspect live Prometheus metrics + persistent Merkle WAL audit frames:
 ```bash
 python3 bench/usage_metrics.py --url http://127.0.0.1:8080 --db-dir /tmp/velvet_db
 ```
 
-### Benchmark Directly Against Your Own vLLM Server
+### Benchmark Directly Against Your Own vLLM / llama-server Instance
 ```bash
 python3 bench/bench_vs_vllm.py \
   --velvet-bin ./build/velvet-llm \
@@ -88,51 +103,14 @@ python3 bench/bench_vs_vllm.py \
   --concurrencies 4,16
 ```
 
-### Other Modes
-```bash
-# 100% Resident Vulkan 1.3 GPU inference (Intel / AMD / NVIDIA Vulkan)
-./velvet-llm --model models/SmolLM2-135M-Instruct-Q8_0.gguf --device gpu --chat --prompt "What is the capital of France?"
-
-# Live Speculative Decoding (Qwen2.5-0.5B drafting for Qwen2.5-1.5B)
-./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
-  --draft-model models/qwen2.5-0.5b-instruct-q8_0.gguf --chat --prompt "Write binary search in Python."
-
-# Prefix-Aware Fleet Router in front of N replicas
-./velvet-router --port 8000 --backends 127.0.0.1:8081,127.0.0.1:8082
-
-# Frontier 35B Hybrid MoE (Qwen4-35B-A3B-UD-IQ4_XS, 2 shards)
-./velvet-qwen4 \
-  models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
-  --prompt "Write a concise Python fibonacci(n) function." --max-new 96 --threads 14
-```
-
 ---
 
 ## Building From Source
 
-Clone [velvet-lang](https://github.com/noideatemporary/velvet-lang) alongside `velvet-llm`, then run:
+Clone [velvet-lang](https://github.com/noideatemporary/velvet-lang) (Stage 25+) alongside `velvet-llm`, then run:
 
 ```bash
 ./build.sh
 ```
 
-This builds `build/velvet-llm`, `build/velvet-router`, and `build/velvet-qwen4`, runs `vlv_x86_verify 0` on all 3 binaries, and runs `velvetc --cert` on `tests/cert_paged_kv.vlv`.
-
----
-
-## Architecture (`src/`, ~24.2k LOC Pure Velvet)
-
-| Module | LOC | Role |
-|---|---:|---|
-| `gguf.vlv`, `safetensors.vlv`, `tokenizer.vlv` | 2,044 | Zero-copy `mmap` GGUF v2/v3 & HF Safetensors/`config.json` loaders + bit-exact BPE/SentencePiece tokenizer |
-| `paged_kv_proof.vlv`, `paged_kv.vlv`, `scheduler.vlv` | 1,102 | Wall-1/Wall-3 `--cert` SMT-proved PagedAttention block table, `.secret` multi-tenant radix prefix cache, `444 ns/step` continuous-batching scheduler |
-| `threadpool.vlv`, `kernels_cpu.vlv`, `quant_ext.vlv` | 3,380 | 14-core lock-free thread pool + Pure-VEX AVX2/FMA/F16C/AVX-VNNI kernels (`Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `BF16`, `FP8`, `AWQ/GPTQ`, `Q8/FP8` KV compression) |
-| `model.vlv`, `arch_ext.vlv`, `qwen4_moe.vlv`, `speculative.vlv` | 4,718 | Llama/Qwen2.5/SmolLM2, Mixtral/Qwen3-MoE, DeepSeek-V3 MLA, Gemma 2/3, Phi-3/4, VLM, Dynamic Multi-LoRA, `Qwen4-35B-A3B` (Gated DeltaNet + Hyper-Connections + 256-expert MoE + Engram), Leviathan/Chen speculative decoding |
-| `gpu_dispatch.vlv`, `gpu_model.vlv`, `ptx_sm90_graph.vlv`, `tp_pp_comm.vlv` | 3,438 | Resident Vulkan 1.3 SPIR-V compute engine, NVIDIA PTX 7.8 & Hopper `sm_90a` PTX 8.4 (`wgmma`/TMA/FA3), CUDA Graphs, NCCL + live SHM AVX2 TP/PP collectives |
-| `http_server.vlv`, `constrained_json.vlv`, `kv_store_db.vlv` | 5,207 | 4,096-socket `mmap` keep-alive OpenAI HTTP/SSE server (`tools`, `logprobs`, `stop`, `/v1/embeddings`, `/v1/rerank`), `79 µs` Wall-1 proved JSON-Schema FSM, crash-safe Merkle WAL + L2 disk KV store |
-| `pd_disagg.vlv`, `velvet_router.vlv`, `velvet_llm.vlv` | 4,138 | P/D disaggregated KV-page streaming (TCP + SHM + CRC32C), prefix-aware consistent-hash fleet router, unified CLI/server entrypoint |
-
-## Honest Scope Notes
-- **CPU & Vulkan GPU paths** are live-verified end-to-end on real open-weights GGUFs (`SmolLM2-135M`, `Qwen2.5-0.5B`, `Qwen2.5-1.5B`, `Qwen4-35B-A3B`) on Linux x86-64 (Intel i5-13600K + UHD 770).
-- **NVIDIA PTX (`sm_75` / `sm_90a`), CUDA Graphs, and NCCL FFI** emit structurally validated PTX and clean Driver API bindings, but have **not yet been executed on a physical NVIDIA GPU** — feedback & test runs on RTX/A100/H100 hardware are very welcome!
+This builds `velvet-llm`, `velvet-router`, `velvet-qwen4-server`, and `velvet-qwen4` (with `--crash-trace`), runs `vlv_x86_verify 0` on all 4 binaries, and runs 4-layer `velvetc --cert` on `tests/cert_all_cores.vlv`.

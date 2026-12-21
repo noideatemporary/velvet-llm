@@ -1,40 +1,40 @@
 // ===========================================================================
 // Velvet-LLM Multi-Backend GPU Compute Dispatch (`src/gpu_dispatch.vlv`)
 // ---------------------------------------------------------------------------
-// Wires `/home/jan/velvet-lang/gpu/{vk_compute,spirv_llm_kernels,cuda_driver,
-// ptx_llm_kernels}.vlv` cleanly into the unified `velvet-llm` binary!
+// Uses Stage 25 Unified Single-Source GPU Kernels (`gpu_kernels_unified.vlv`)
+// compiled directly into `.rodata` via `with GPU(spirv)` & `with GPU(ptx, sm_90a)`
+// (`@gpu_blob(...)` / `@gpu_blob_len(...)`), paired with Vulkan 1.3 compute
+// (`gpu/vk_compute.vlv`) and CUDA driver probing (`gpu/cuda_driver.vlv`)!
 //
 // Expects caller to include:
 //   `std/linux.vlv`, `std/arena.vlv`, `src/io_util.vlv`,
 //   `platform/hw_gpu.vlv`, `velvetc/vlv_spirv_backend.vlv`,
 //   `gpu/vk_compute.vlv`, `gpu/spirv_llm_kernels.vlv`,
 //   `gpu/cuda_driver.vlv`, `gpu/ptx_llm_kernels.vlv`.
-//
-// Modes:
-//   - `--device cpu`  (0): zero GPU dlopen overhead; full 14-core AVX-VNNI CPU.
-//   - `--device gpu`  (1): initializes Vulkan 1.3 compute (Intel UHD 770 UMA,
-//                          AMD RADV, NVIDIA Vulkan) + probes CUDA PTX 7.8.
-//   - `--device auto` (2): probes GPU; selects GPU on discrete GPU / CUDA,
-//                          selects 14-core AVX-VNNI CPU on Intel iGPU.
-//   - `--gpu-selftest`:    runs live hardware Vulkan 1.3 SPIR-V validation,
-//                          numerical verification (<1e-4 vs CPU f64), and live
-//                          throughput benchmarks (qgemv_q8_0, qgemv_q4_0, qgemm)
-//                          + CUDA PTX 7.8 probe right from `build/velvet-llm`!
 // ===========================================================================
+
+import "gpu_kernels_unified.vlv" as gku_d
 
 // gpu_st:
 //   [0] = active_device (0=CPU, 1=Vulkan GPU)
 //   [1] = vk_inited (0/1)
 //   [2] = cuda_avail (0/1)
-//   [3] = ptx_bytes
+//   [3] = ptx_bytes (compiler-emitted sm_90a PTX 8.4 total bytes)
 //   [4] = vk_dev_type (1=iGPU, 2=dGPU, 3=vGPU, 4=CPU)
 //   [5] = vk_is_uma (0/1)
 //   [6] = vk_qfam
-//   [7] = dset handle
-state gpu_st:    [u64; 16].align(64)
-// Pipelines: [0]=rmsnorm, [1]=swiglu, [2]=qgemv_q8_0, [3]=qgemv_q4_0,
-//            [4]=paged_attention, [5]=residual_add, [6]=qgemm
-state gpu_pipes: [u64; 8].align(64)
+//   [7] = dset0 handle
+//   [8] = dset1 handle (for 2-pass unified rmsnorm / split-K reduce)
+state gpu_st:      [u64; 16].align(64)
+// Core pipelines:
+//   [0]=vk_rmsnorm (unified), [1]=vk_swiglu (unified), [2]=vk_q8_0_gemv (unified),
+//   [3]=vk_q4_0_gemv (unified), [4]=paged_attention, [5]=vk_residual_add (unified),
+//   [6]=qgemm
+state gpu_pipes:   [u64; 8].align(64)
+// Auxiliary unified Stage 25 pipelines:
+//   [0]=vk_rmsnorm_sq, [1]=vk_splitk_reduce, [2]=vk_rope, [3]=vk_vec_add_off,
+//   [4]=vk_q6_k_gemv, [5]=vk_rmsnorm_inv
+state gpu_u_pipes: [u64; 8].align(64)
 
 // Selftest scratch buffers (static .bss, zero runtime heap)
 state gd_pc:     [u32; 16].align(64)
@@ -96,6 +96,11 @@ fn gd_build_pipe(spv_bytes: u32) cap(io) -> u64 =
     if spv_bytes == 0 or spv_validate() != 0 { return 0 }
     vkc_create_pipeline(ptr_of(spv_words), u64(spv_bytes))
 
+fn gd_build_unified_pipe(kind: u32) cap(io) -> u64 =
+    let (sp, sn) = gku_d.vk_stage_aligned(kind)
+    if sp == 0 or sn == 0 { return 0 }
+    vkc_create_pipeline(sp, sn)
+
 fn gpu_shutdown() cap(io) -> u64 =
     if gpu_st[1] == 1 {
         let i: u64 = 0
@@ -107,9 +112,20 @@ fn gpu_shutdown() cap(io) -> u64 =
             }
             i = i + 1
         }
+        i = 0
+        loop {
+            if i >= 6 { break }
+            if gpu_u_pipes[i] != 0 {
+                _ = vkc_destroy_pipeline(gpu_u_pipes[i])
+                gpu_u_pipes[i] = 0
+            }
+            i = i + 1
+        }
         _ = vkc_destroy()
         gpu_st[1] = 0
         gpu_st[7] = 0
+        gpu_st[8] = 0
+        gpu_st[9] = 0
     }
     gpu_st[0] = 0
     0
@@ -118,21 +134,19 @@ fn gpu_shutdown() cap(io) -> u64 =
 // Returns 0 on success (with `gpu_st[0]` indicating selected backend), or <0 if `--device gpu` failed.
 fn gpu_init_backend(dev_mode: u64) cap(io) -> i64 =
     for i in 0..16 { gpu_st[i] = 0 }
-    for i in 0..8  { gpu_pipes[i] = 0 }
+    for i in 0..8  { gpu_pipes[i] = 0; gpu_u_pipes[i] = 0 }
     if dev_mode == 0 {
         return 0
     }
 
-    // Emit PTX 7.8 module & probe libcuda.so.1 gracefully
-    let plen: u32 = ptx_emit_all_llm_kernels()
-    gpu_st[3] = u64(plen)
+    // Report compiler-emitted PTX 8.4 (`sm_90a`) bytes & probe libcuda.so.1 gracefully
+    gpu_st[3] = gku_d.ptx_total_bytes()
     gpu_st[2] = u64(cuda_available())
 
     // Initialize Vulkan 1.3 compute runtime
     let vrc: u32 = vkc_init()
     if vrc != 0 {
         if dev_mode == 1 { return -i64(vrc) }
-        // Auto mode: fall back to CPU cleanly
         gpu_st[0] = 0
         return 0
     }
@@ -141,15 +155,23 @@ fn gpu_init_backend(dev_mode: u64) cap(io) -> i64 =
     gpu_st[5] = vkc_h[13]
     gpu_st[6] = vkc_h[12]
 
-    // Compile core SPIR-V 1.3 LLM pipelines
-    gpu_pipes[0] = gd_build_pipe(spv_emit_rmsnorm())
-    gpu_pipes[1] = gd_build_pipe(spv_emit_swiglu())
-    gpu_pipes[2] = gd_build_pipe(spv_emit_qgemv_q8_0())
-    gpu_pipes[3] = gd_build_pipe(spv_emit_qgemv_q4_0())
-    gpu_pipes[4] = gd_build_pipe(spv_emit_paged_attention())
-    gpu_pipes[5] = gd_build_pipe(spv_emit_residual_add())
-    gpu_pipes[6] = gd_build_pipe(spv_emit_qgemm())
+    // Create Vulkan pipelines directly from Stage 25 `@gpu_blob(...)` `.rodata` SPIR-V!
+    gpu_pipes[0]   = gd_build_unified_pipe(6)  // vk_rmsnorm
+    gpu_pipes[1]   = gd_build_unified_pipe(2)  // vk_swiglu
+    gpu_pipes[2]   = gd_build_unified_pipe(7)  // vk_q8_0_gemv
+    gpu_pipes[3]   = gd_build_unified_pipe(8)  // vk_q4_0_gemv
+    gpu_pipes[4]   = gd_build_pipe(spv_emit_paged_attention())
+    gpu_pipes[5]   = gd_build_unified_pipe(0)  // vk_residual_add
+    gpu_pipes[6]   = gd_build_pipe(spv_emit_qgemm())
+    gpu_u_pipes[0] = gd_build_unified_pipe(4)  // vk_rmsnorm_sq
+    gpu_u_pipes[1] = gd_build_unified_pipe(10) // vk_splitk_reduce
+    gpu_u_pipes[2] = gd_build_unified_pipe(3)  // vk_rope
+    gpu_u_pipes[3] = gd_build_unified_pipe(1)  // vk_vec_add_off
+    gpu_u_pipes[4] = gd_build_unified_pipe(9)  // vk_q6_k_gemv
+    gpu_u_pipes[5] = gd_build_unified_pipe(5)  // vk_rmsnorm_inv
     gpu_st[7] = vkc_alloc_dset()
+    gpu_st[8] = vkc_alloc_dset()
+    gpu_st[9] = vkc_alloc_dset()
 
     let ok_pipes: u64 = 1
     let p: u64 = 0
@@ -158,15 +180,18 @@ fn gpu_init_backend(dev_mode: u64) cap(io) -> i64 =
         if gpu_pipes[p] == 0 { ok_pipes = 0 }
         p = p + 1
     }
-    if ok_pipes == 0 or gpu_st[7] == 0 {
+    p = 0
+    loop {
+        if p >= 6 { break }
+        if gpu_u_pipes[p] == 0 { ok_pipes = 0 }
+        p = p + 1
+    }
+    if ok_pipes == 0 or gpu_st[7] == 0 or gpu_st[8] == 0 or gpu_st[9] == 0 {
         _ = gpu_shutdown()
         if dev_mode == 1 { return -50 }
         return 0
     }
 
-    // Device selection:
-    // - `--device gpu`  -> activate Vulkan GPU
-    // - `--device auto` -> activate GPU on discrete GPU (type==2), CPU on Intel iGPU (14-core AVX-VNNI faster)
     if dev_mode == 1 {
         gpu_st[0] = 1
     } else if gpu_st[4] == 2 {
@@ -200,25 +225,36 @@ fn gpu_print_info() cap(io) -> u64 =
     _ = io_nl()
     0
 
-// Dispatch single GPU RMSNorm op (rows x dim) via Vulkan 1.3 SPIR-V compute
+// Dispatch unified `@gpu_blob(vk_rmsnorm_sq)` + `@gpu_blob(vk_rmsnorm_inv)` + `@gpu_blob(vk_rmsnorm)`
 fn gpu_op_rmsnorm(out_p: u64, x_p: u64, w_p: u64, rows: u32, dim: u32, eps: f32) cap(io) -> i64 =
-    if gpu_st[1] == 0 or gpu_pipes[0] == 0 { return -1 }
+    if gpu_st[1] == 0 or gpu_pipes[0] == 0 or gpu_u_pipes[0] == 0 or gpu_u_pipes[5] == 0 { return -1 }
+    let n_chunks: u32 = (dim + 63) / 64
     let b_out: u32 = vkc_buf_alloc(u64(rows * dim) * 4, 0)
     let b_x:   u32 = vkc_buf_alloc(u64(rows * dim) * 4, 0)
     let b_w:   u32 = vkc_buf_alloc(u64(dim) * 4, 0)
-    if b_out == VKC_BUF_NONE or b_x == VKC_BUF_NONE or b_w == VKC_BUF_NONE { return -2 }
+    let b_p:   u32 = vkc_buf_alloc(u64(rows) * 64 * 4, 0)
+    let b_inv: u32 = vkc_buf_alloc(u64(rows) * 4 + 64, 0)
+    if b_out == VKC_BUF_NONE or b_x == VKC_BUF_NONE or b_w == VKC_BUF_NONE or b_p == VKC_BUF_NONE or b_inv == VKC_BUF_NONE { return -2 }
     _ = vkc_buf_upload(b_x, x_p, u64(rows * dim) * 4)
     _ = vkc_buf_upload(b_w, w_p, u64(dim) * 4)
-    _ = vkc_bind_dset6(gpu_st[7], b_out, b_x, b_w, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
-    gd_pc[0] = dim; gd_pc[1] = f32_to_bits(eps); gd_pc[2] = 0; gd_pc[3] = 0
+    _ = vkc_bind_dset6(gpu_st[7], b_p, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    _ = vkc_bind_dset6(gpu_st[8], b_inv, b_p, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    _ = vkc_bind_dset6(gpu_st[9], b_out, b_x, b_w, b_inv, VKC_BUF_NONE, VKC_BUF_NONE)
     _ = vkc_cmd_begin()
-    _ = vkc_cmd_dispatch(gpu_pipes[0], gpu_st[7], ptr_of(gd_pc), 16, rows, 1, 1)
+    gd_pc[0] = dim
+    _ = vkc_cmd_dispatch(gpu_u_pipes[0], gpu_st[7], ptr_of(gd_pc), 4, n_chunks, rows, 1)
+    _ = vkc_cmd_barrier()
+    gd_pc[0] = dim; gd_pc[1] = f32_to_bits(eps)
+    _ = vkc_cmd_dispatch(gpu_u_pipes[5], gpu_st[8], ptr_of(gd_pc), 8, 1, rows, 1)
+    _ = vkc_cmd_barrier()
+    gd_pc[0] = dim; gd_pc[1] = 0
+    _ = vkc_cmd_dispatch(gpu_pipes[0], gpu_st[9], ptr_of(gd_pc), 8, n_chunks, rows, 1)
     let rc: u32 = vkc_cmd_end_and_wait()
     if rc == 0 { _ = vkc_buf_download(b_out, out_p, u64(rows * dim) * 4) }
-    _ = vkc_buf_free(b_out); _ = vkc_buf_free(b_x); _ = vkc_buf_free(b_w)
+    _ = vkc_buf_free(b_out); _ = vkc_buf_free(b_x); _ = vkc_buf_free(b_w); _ = vkc_buf_free(b_p); _ = vkc_buf_free(b_inv)
     if rc == 0 { 0 } else { -3 }
 
-// Dispatch single GPU SwiGLU op (n elements) via Vulkan 1.3 SPIR-V compute
+// Dispatch unified `@gpu_blob(vk_swiglu)` (n elements)
 fn gpu_op_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) cap(io) -> i64 =
     if gpu_st[1] == 0 or gpu_pipes[1] == 0 { return -1 }
     let bytes: u64 = u64(n) * 4
@@ -237,42 +273,92 @@ fn gpu_op_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) cap(io) -> i64 =
     _ = vkc_buf_free(b_o); _ = vkc_buf_free(b_g); _ = vkc_buf_free(b_u)
     if rc == 0 { 0 } else { -3 }
 
-// Dispatch single GPU Q8_0 GEMV (M x K) via Vulkan 1.3 SPIR-V compute
+// Dispatch unified `@gpu_blob(vk_residual_add)` (n elements: y += x)
+fn gpu_op_residual_add(y_p: u64, x_p: u64, n: u32) cap(io) -> i64 =
+    if gpu_st[1] == 0 or gpu_pipes[5] == 0 { return -1 }
+    let bytes: u64 = u64(n) * 4
+    let b_y: u32 = vkc_buf_alloc(bytes, 0)
+    let b_x: u32 = vkc_buf_alloc(bytes, 0)
+    if b_y == VKC_BUF_NONE or b_x == VKC_BUF_NONE { return -2 }
+    _ = vkc_buf_upload(b_y, y_p, bytes)
+    _ = vkc_buf_upload(b_x, x_p, bytes)
+    _ = vkc_bind_dset6(gpu_st[7], b_y, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    gd_pc[0] = n
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(gpu_pipes[5], gpu_st[7], ptr_of(gd_pc), 4, (n + 63) / 64, 1, 1)
+    let rc: u32 = vkc_cmd_end_and_wait()
+    if rc == 0 { _ = vkc_buf_download(b_y, y_p, bytes) }
+    _ = vkc_buf_free(b_y); _ = vkc_buf_free(b_x)
+    if rc == 0 { 0 } else { -3 }
+
+// Dispatch unified `@gpu_blob(vk_rope)` (in-place RoPE for NeoX mode=0 or Interleaved mode=1)
+fn gpu_op_rope(x_p: u64, rope_p: u64, rope_elems: u32, n_heads: u32, hd: u32, pos: u32, sin_base: u32, mode: u32) cap(io) -> i64 =
+    if gpu_st[1] == 0 or gpu_u_pipes[2] == 0 { return -1 }
+    let x_bytes: u64 = u64(n_heads * hd) * 4
+    let r_bytes: u64 = u64(rope_elems) * 4
+    let b_x: u32 = vkc_buf_alloc(x_bytes, 0)
+    let b_r: u32 = vkc_buf_alloc(r_bytes, 0)
+    if b_x == VKC_BUF_NONE or b_r == VKC_BUF_NONE { return -2 }
+    _ = vkc_buf_upload(b_x, x_p, x_bytes)
+    _ = vkc_buf_upload(b_r, rope_p, r_bytes)
+    _ = vkc_bind_dset6(gpu_st[7], b_x, b_r, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    let half: u32 = hd >> 1
+    gd_pc[0] = (hd << 1) + (mode & 1); gd_pc[1] = pos; gd_pc[2] = sin_base
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(gpu_u_pipes[2], gpu_st[7], ptr_of(gd_pc), 12, (half + 63) / 64, n_heads, 1)
+    let rc: u32 = vkc_cmd_end_and_wait()
+    if rc == 0 { _ = vkc_buf_download(b_x, x_p, x_bytes) }
+    _ = vkc_buf_free(b_x); _ = vkc_buf_free(b_r)
+    if rc == 0 { 0 } else { -3 }
+
+// Dispatch unified `@gpu_blob(vk_q8_0_gemv)` + `@gpu_blob(vk_splitk_reduce)` (M x K)
 fn gpu_op_qgemv_q8(y_p: u64, w_p: u64, x_p: u64, m: u32, k: u32) cap(io) -> i64 =
-    if gpu_st[1] == 0 or gpu_pipes[2] == 0 { return -1 }
+    if gpu_st[1] == 0 or gpu_pipes[2] == 0 or gpu_u_pipes[1] == 0 { return -1 }
     let nb: u32 = k / 32
+    let n_tiles: u32 = (nb + 7) / 8
     let b_y: u32 = vkc_buf_alloc(u64(m) * 4, 0)
     let b_w: u32 = vkc_buf_alloc(u64(m * nb) * 34 + 64, 0)
     let b_x: u32 = vkc_buf_alloc(u64(k) * 4, 0)
-    if b_y == VKC_BUF_NONE or b_w == VKC_BUF_NONE or b_x == VKC_BUF_NONE { return -2 }
+    let b_p: u32 = vkc_buf_alloc(u64(m * n_tiles) * 4 + 64, 0)
+    if b_y == VKC_BUF_NONE or b_w == VKC_BUF_NONE or b_x == VKC_BUF_NONE or b_p == VKC_BUF_NONE { return -2 }
     _ = vkc_buf_upload(b_w, w_p, u64(m * nb) * 34)
     _ = vkc_buf_upload(b_x, x_p, u64(k) * 4)
-    _ = vkc_bind_dset6(gpu_st[7], b_y, b_w, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
-    gd_pc[0] = m; gd_pc[1] = k; gd_pc[2] = nb
+    _ = vkc_bind_dset6(gpu_st[7], b_p, b_w, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    _ = vkc_bind_dset6(gpu_st[8], b_y, b_p, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
     _ = vkc_cmd_begin()
-    _ = vkc_cmd_dispatch(gpu_pipes[2], gpu_st[7], ptr_of(gd_pc), 12, m, 1, 1)
+    gd_pc[0] = nb; gd_pc[1] = 0; gd_pc[2] = n_tiles
+    _ = vkc_cmd_dispatch(gpu_pipes[2], gpu_st[7], ptr_of(gd_pc), 12, m, n_tiles, 1)
+    _ = vkc_cmd_barrier()
+    gd_pc[0] = n_tiles; gd_pc[1] = n_tiles
+    _ = vkc_cmd_dispatch(gpu_u_pipes[1], gpu_st[8], ptr_of(gd_pc), 8, m, 1, 1)
     let rc: u32 = vkc_cmd_end_and_wait()
     if rc == 0 { _ = vkc_buf_download(b_y, y_p, u64(m) * 4) }
-    _ = vkc_buf_free(b_y); _ = vkc_buf_free(b_w); _ = vkc_buf_free(b_x)
+    _ = vkc_buf_free(b_y); _ = vkc_buf_free(b_w); _ = vkc_buf_free(b_x); _ = vkc_buf_free(b_p)
     if rc == 0 { 0 } else { -3 }
 
-// Dispatch single GPU Q4_0 GEMV (M x K) via Vulkan 1.3 SPIR-V compute
+// Dispatch unified `@gpu_blob(vk_q4_0_gemv)` + `@gpu_blob(vk_splitk_reduce)` (M x K)
 fn gpu_op_qgemv_q4(y_p: u64, w_p: u64, x_p: u64, m: u32, k: u32) cap(io) -> i64 =
-    if gpu_st[1] == 0 or gpu_pipes[3] == 0 { return -1 }
+    if gpu_st[1] == 0 or gpu_pipes[3] == 0 or gpu_u_pipes[1] == 0 { return -1 }
     let nb: u32 = k / 32
+    let n_tiles: u32 = (nb + 15) / 16
     let b_y: u32 = vkc_buf_alloc(u64(m) * 4, 0)
     let b_w: u32 = vkc_buf_alloc(u64(m * nb) * 18 + 64, 0)
     let b_x: u32 = vkc_buf_alloc(u64(k) * 4, 0)
-    if b_y == VKC_BUF_NONE or b_w == VKC_BUF_NONE or b_x == VKC_BUF_NONE { return -2 }
+    let b_p: u32 = vkc_buf_alloc(u64(m * n_tiles) * 4 + 64, 0)
+    if b_y == VKC_BUF_NONE or b_w == VKC_BUF_NONE or b_x == VKC_BUF_NONE or b_p == VKC_BUF_NONE { return -2 }
     _ = vkc_buf_upload(b_w, w_p, u64(m * nb) * 18)
     _ = vkc_buf_upload(b_x, x_p, u64(k) * 4)
-    _ = vkc_bind_dset6(gpu_st[7], b_y, b_w, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
-    gd_pc[0] = m; gd_pc[1] = k; gd_pc[2] = nb
+    _ = vkc_bind_dset6(gpu_st[7], b_p, b_w, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    _ = vkc_bind_dset6(gpu_st[8], b_y, b_p, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
     _ = vkc_cmd_begin()
-    _ = vkc_cmd_dispatch(gpu_pipes[3], gpu_st[7], ptr_of(gd_pc), 12, m, 1, 1)
+    gd_pc[0] = nb; gd_pc[1] = 0; gd_pc[2] = n_tiles
+    _ = vkc_cmd_dispatch(gpu_pipes[3], gpu_st[7], ptr_of(gd_pc), 12, m, n_tiles, 1)
+    _ = vkc_cmd_barrier()
+    gd_pc[0] = n_tiles; gd_pc[1] = n_tiles
+    _ = vkc_cmd_dispatch(gpu_u_pipes[1], gpu_st[8], ptr_of(gd_pc), 8, m, 1, 1)
     let rc: u32 = vkc_cmd_end_and_wait()
     if rc == 0 { _ = vkc_buf_download(b_y, y_p, u64(m) * 4) }
-    _ = vkc_buf_free(b_y); _ = vkc_buf_free(b_w); _ = vkc_buf_free(b_x)
+    _ = vkc_buf_free(b_y); _ = vkc_buf_free(b_w); _ = vkc_buf_free(b_x); _ = vkc_buf_free(b_p)
     if rc == 0 { 0 } else { -3 }
 
 // Dispatch single GPU GQA PagedAttention op via Vulkan 1.3 SPIR-V compute
@@ -325,7 +411,7 @@ fn gpu_run_selftest() cap(io) -> i64 =
 
     let fails: u64 = 0
 
-    // 1. RMSNorm (8x512)
+    // 1. Unified RMSNorm (8x512)
     let eps: f32 = 0.00001
     let i: u32 = 0
     loop { if i >= 512 { break }; gd_c[i] = 0.5 + f32(i64(i % 19)) * 0.05; i = i + 1 }
@@ -353,11 +439,11 @@ fn gpu_run_selftest() cap(io) -> i64 =
     if gpu_op_rmsnorm(ptr_of(gd_out), ptr_of(gd_a), ptr_of(gd_c), 8, 512, eps) != 0 { fails = fails + 1 }
     let e_rms: f32 = gd_max_err(4096)
     if e_rms > 0.0001 { fails = fails + 1 }
-    _ = io_put_cstr("GPU_CHECK rmsnorm_8x512 max_err=")
+    _ = io_put_cstr("GPU_CHECK unified_rmsnorm_8x512 max_err=")
     _ = gd_put_f32_4(e_rms)
     _ = io_put_cstr(if e_rms <= 0.0001 { " PASS\n" } else { " FAIL\n" })
 
-    // 2. SwiGLU (4096)
+    // 2. Unified SwiGLU (4096)
     i = 0
     loop {
         if i >= 4096 { break }
@@ -371,11 +457,11 @@ fn gpu_run_selftest() cap(io) -> i64 =
     if gpu_op_swiglu(ptr_of(gd_out), ptr_of(gd_a), ptr_of(gd_b), 4096) != 0 { fails = fails + 1 }
     let e_swi: f32 = gd_max_err(4096)
     if e_swi > 0.0001 { fails = fails + 1 }
-    _ = io_put_cstr("GPU_CHECK swiglu_4096 max_err=")
+    _ = io_put_cstr("GPU_CHECK unified_swiglu_4096 max_err=")
     _ = gd_put_f32_4(e_swi)
     _ = io_put_cstr(if e_swi <= 0.0001 { " PASS\n" } else { " FAIL\n" })
 
-    // 3. Q8_0 GEMV (128x512 GGUF 34B blocks)
+    // 3. Unified Q8_0 GEMV (128x512 GGUF 34B blocks)
     let qm: u32 = 128; let qk: u32 = 512; let qnb: u32 = 16
     r = 0
     loop {
@@ -425,11 +511,11 @@ fn gpu_run_selftest() cap(io) -> i64 =
     if gpu_op_qgemv_q8(ptr_of(gd_out), ptr_of(gd_wbytes), ptr_of(gd_a), qm, qk) != 0 { fails = fails + 1 }
     let e_q8: f32 = gd_max_err(qm)
     if e_q8 > 0.0001 { fails = fails + 1 }
-    _ = io_put_cstr("GPU_CHECK qgemv_q8_0_128x512 max_err=")
+    _ = io_put_cstr("GPU_CHECK unified_qgemv_q8_0_128x512 max_err=")
     _ = gd_put_f32_4(e_q8)
     _ = io_put_cstr(if e_q8 <= 0.0001 { " PASS\n" } else { " FAIL\n" })
 
-    // 4. Q4_0 GEMV (128x512 GGUF 18B blocks)
+    // 4. Unified Q4_0 GEMV (128x512 GGUF 18B blocks)
     r = 0
     loop {
         if r >= qm { break }
@@ -479,11 +565,11 @@ fn gpu_run_selftest() cap(io) -> i64 =
     if gpu_op_qgemv_q4(ptr_of(gd_out), ptr_of(gd_wbytes), ptr_of(gd_a), qm, qk) != 0 { fails = fails + 1 }
     let e_q4: f32 = gd_max_err(qm)
     if e_q4 > 0.0001 { fails = fails + 1 }
-    _ = io_put_cstr("GPU_CHECK qgemv_q4_0_128x512 max_err=")
+    _ = io_put_cstr("GPU_CHECK unified_qgemv_q4_0_128x512 max_err=")
     _ = gd_put_f32_4(e_q4)
     _ = io_put_cstr(if e_q4 <= 0.0001 { " PASS\n" } else { " FAIL\n" })
 
-    // 5. GQA PagedAttention (n_heads=8, n_kv=2, hd=64, bsz=16, seq=37, non-contiguous pages 2,0,1)
+    // 5. GQA PagedAttention (n_heads=8, n_kv=2, hd=64, bsz=16, seq=37)
     gd_blktbl[0] = 2; gd_blktbl[1] = 0; gd_blktbl[2] = 1
     let seq_len: u32 = 37; let hd: u32 = 64; let nh: u32 = 8; let nkv: u32 = 2; let bsz: u32 = 16
     let cache_elems: u32 = 3 * nkv * bsz * hd
@@ -564,45 +650,79 @@ fn gpu_run_selftest() cap(io) -> i64 =
     _ = gd_put_f32_4(e_pa)
     _ = io_put_cstr(if e_pa <= 0.0001 { " PASS\n" } else { " FAIL\n" })
 
-    // 6. Live GPU throughput microbenchmarks (Q8_0 GEMV, Q4_0 GEMV, QGEMM)
+    // 6. Live GPU throughput microbenchmarks (Unified Q8_0 GEMV, Unified Q4_0 GEMV, QGEMM)
     let bm: u32 = 4096; let bk: u32 = 4096; let bnb: u32 = 128
+    let nt8: u32 = (bnb + 7) / 8
+    let nt4: u32 = (bnb + 15) / 16
     let b_y: u32 = vkc_buf_alloc(u64(bm) * 4, 0)
+    let b_p: u32 = vkc_buf_alloc(u64(bm * nt8) * 4 + 64, 0)
     let b_w8: u32 = vkc_buf_alloc(u64(bm * bnb) * 34 + 64, 0)
     let b_x: u32 = vkc_buf_alloc(u64(bk) * 4, 0)
-    if b_y != VKC_BUF_NONE and b_w8 != VKC_BUF_NONE and b_x != VKC_BUF_NONE {
-        _ = vkc_bind_dset6(gpu_st[7], b_y, b_w8, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
-        gd_pc[0] = bm; gd_pc[1] = bk; gd_pc[2] = bnb
-        _ = vkc_cmd_begin(); _ = vkc_cmd_dispatch(gpu_pipes[2], gpu_st[7], ptr_of(gd_pc), 12, bm, 1, 1); _ = vkc_cmd_end_and_wait()
+    if b_y != VKC_BUF_NONE and b_p != VKC_BUF_NONE and b_w8 != VKC_BUF_NONE and b_x != VKC_BUF_NONE {
+        _ = vkc_bind_dset6(gpu_st[7], b_p, b_w8, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+        _ = vkc_bind_dset6(gpu_st[8], b_y, b_p, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+        _ = vkc_cmd_begin()
+        gd_pc[0] = bnb; gd_pc[1] = 0; gd_pc[2] = nt8
+        _ = vkc_cmd_dispatch(gpu_pipes[2], gpu_st[7], ptr_of(gd_pc), 12, bm, nt8, 1)
+        _ = vkc_cmd_barrier()
+        gd_pc[0] = nt8; gd_pc[1] = nt8
+        _ = vkc_cmd_dispatch(gpu_u_pipes[1], gpu_st[8], ptr_of(gd_pc), 8, bm, 1, 1)
+        _ = vkc_cmd_end_and_wait()
         let t0: u64 = now_ns()
         _ = vkc_cmd_begin()
         let rep: u32 = 0
-        loop { if rep >= 20 { break }; _ = vkc_cmd_dispatch(gpu_pipes[2], gpu_st[7], ptr_of(gd_pc), 12, bm, 1, 1); _ = vkc_cmd_barrier(); rep = rep + 1 }
+        loop {
+            if rep >= 20 { break }
+            gd_pc[0] = bnb; gd_pc[1] = 0; gd_pc[2] = nt8
+            _ = vkc_cmd_dispatch(gpu_pipes[2], gpu_st[7], ptr_of(gd_pc), 12, bm, nt8, 1)
+            _ = vkc_cmd_barrier()
+            gd_pc[0] = nt8; gd_pc[1] = nt8
+            _ = vkc_cmd_dispatch(gpu_u_pipes[1], gpu_st[8], ptr_of(gd_pc), 8, bm, 1, 1)
+            _ = vkc_cmd_barrier()
+            rep = rep + 1
+        }
         _ = vkc_cmd_end_and_wait()
         let dt_q8: u64 = now_ns() - t0
         let bw_q8: f32 = f32((f64_from_i64(i64(bm * bnb)) * 34.0 * 20.0) / f64_from_i64(i64(if dt_q8 > 0 { dt_q8 } else { 1 })))
         let gf_q8: f32 = f32((2.0 * f64_from_i64(i64(bm)) * f64_from_i64(i64(bk)) * 20.0) / f64_from_i64(i64(if dt_q8 > 0 { dt_q8 } else { 1 })))
-        _ = io_put_cstr("GPU_BENCH qgemv_q8_0_4096x4096 gb_s="); _ = gd_put_f32_4(bw_q8)
+        _ = io_put_cstr("GPU_BENCH unified_qgemv_q8_0_4096x4096 gb_s="); _ = gd_put_f32_4(bw_q8)
         _ = io_put_cstr(" gflops="); _ = gd_put_f32_4(gf_q8); _ = io_nl()
     }
     if b_w8 != VKC_BUF_NONE { _ = vkc_buf_free(b_w8) }
 
     let b_w4: u32 = vkc_buf_alloc(u64(bm * bnb) * 18 + 64, 0)
-    if b_y != VKC_BUF_NONE and b_w4 != VKC_BUF_NONE and b_x != VKC_BUF_NONE {
-        _ = vkc_bind_dset6(gpu_st[7], b_y, b_w4, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
-        gd_pc[0] = bm; gd_pc[1] = bk; gd_pc[2] = bnb
-        _ = vkc_cmd_begin(); _ = vkc_cmd_dispatch(gpu_pipes[3], gpu_st[7], ptr_of(gd_pc), 12, bm, 1, 1); _ = vkc_cmd_end_and_wait()
+    if b_y != VKC_BUF_NONE and b_p != VKC_BUF_NONE and b_w4 != VKC_BUF_NONE and b_x != VKC_BUF_NONE {
+        _ = vkc_bind_dset6(gpu_st[7], b_p, b_w4, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+        _ = vkc_bind_dset6(gpu_st[8], b_y, b_p, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+        _ = vkc_cmd_begin()
+        gd_pc[0] = bnb; gd_pc[1] = 0; gd_pc[2] = nt4
+        _ = vkc_cmd_dispatch(gpu_pipes[3], gpu_st[7], ptr_of(gd_pc), 12, bm, nt4, 1)
+        _ = vkc_cmd_barrier()
+        gd_pc[0] = nt4; gd_pc[1] = nt4
+        _ = vkc_cmd_dispatch(gpu_u_pipes[1], gpu_st[8], ptr_of(gd_pc), 8, bm, 1, 1)
+        _ = vkc_cmd_end_and_wait()
         let t0: u64 = now_ns()
         _ = vkc_cmd_begin()
         let rep: u32 = 0
-        loop { if rep >= 20 { break }; _ = vkc_cmd_dispatch(gpu_pipes[3], gpu_st[7], ptr_of(gd_pc), 12, bm, 1, 1); _ = vkc_cmd_barrier(); rep = rep + 1 }
+        loop {
+            if rep >= 20 { break }
+            gd_pc[0] = bnb; gd_pc[1] = 0; gd_pc[2] = nt4
+            _ = vkc_cmd_dispatch(gpu_pipes[3], gpu_st[7], ptr_of(gd_pc), 12, bm, nt4, 1)
+            _ = vkc_cmd_barrier()
+            gd_pc[0] = nt4; gd_pc[1] = nt4
+            _ = vkc_cmd_dispatch(gpu_u_pipes[1], gpu_st[8], ptr_of(gd_pc), 8, bm, 1, 1)
+            _ = vkc_cmd_barrier()
+            rep = rep + 1
+        }
         _ = vkc_cmd_end_and_wait()
         let dt_q4: u64 = now_ns() - t0
         let bw_q4: f32 = f32((f64_from_i64(i64(bm * bnb)) * 18.0 * 20.0) / f64_from_i64(i64(if dt_q4 > 0 { dt_q4 } else { 1 })))
         let gf_q4: f32 = f32((2.0 * f64_from_i64(i64(bm)) * f64_from_i64(i64(bk)) * 20.0) / f64_from_i64(i64(if dt_q4 > 0 { dt_q4 } else { 1 })))
-        _ = io_put_cstr("GPU_BENCH qgemv_q4_0_4096x4096 gb_s="); _ = gd_put_f32_4(bw_q4)
+        _ = io_put_cstr("GPU_BENCH unified_qgemv_q4_0_4096x4096 gb_s="); _ = gd_put_f32_4(bw_q4)
         _ = io_put_cstr(" gflops="); _ = gd_put_f32_4(gf_q4); _ = io_nl()
     }
     if b_y != VKC_BUF_NONE { _ = vkc_buf_free(b_y) }
+    if b_p != VKC_BUF_NONE { _ = vkc_buf_free(b_p) }
     if b_w4 != VKC_BUF_NONE { _ = vkc_buf_free(b_w4) }
     if b_x != VKC_BUF_NONE { _ = vkc_buf_free(b_x) }
 
