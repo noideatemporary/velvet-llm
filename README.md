@@ -1,8 +1,8 @@
 # velvet-llm
 
-A fast, standalone LLM inference engine and OpenAI-compatible server written in [Velvet](https://github.com/noideatemporary/velvet-lang).
+A fast, standalone LLM inference engine and OpenAI-compatible server written in Velvet.
 
-No Python, no C/C++, no CUDA toolkit, and no runtime dependencies — just a `<1 MB` Linux x86-64 binary that runs GGUF models directly on CPU, Vulkan GPU, NVIDIA CUDA GPU, or in the browser via WebAssembly.
+No Python, no C/C++, no CUDA toolkit, and no runtime dependencies — just a `<1 MB` Linux x86-64 binary that runs GGUF models directly on CPU, Vulkan GPU, NVIDIA CUDA GPU, or in the browser via WebGPU / WebAssembly.
 
 ---
 
@@ -103,6 +103,8 @@ curl http://127.0.0.1:8080/metrics
   --mega --vfuse --prompt "Explain formal verification." --max-new 64
 ```
 
+*(Note: `velvet-llm-cuda` compiles 31 PTX 8.4 kernels directly without `nvcc` and passes structural/invariant validation, but was developed on an Intel-only machine and has not yet been benchmarked on physical NVIDIA hardware — test reports on RTX 4090 / H100 are very welcome.)*
+
 ### 5. Run Locally in Your Browser (WebGPU + WebAssembly)
 
 ```bash
@@ -120,13 +122,8 @@ curl http://127.0.0.1:8080/metrics
 
 ---
 
-## Building from Source
+## Status & Notes
 
-Clone [velvet-lang](https://github.com/noideatemporary/velvet-lang) next to `velvet-llm` and compile with `velvetc`:
-
-```bash
-../velvet-lang/build/velvetc --allow-cap -I ../velvet-lang -I . -I src src/velvet_llm.vlv -o build/velvet-llm
-../velvet-lang/build/velvetc --allow-cap -I ../velvet-lang -I . -I src src/qwen4_server.vlv -o build/velvet-qwen4-server
-../velvet-lang/build/velvetc --allow-cap -I ../velvet-lang -I . -I src src/velvet_llm_cuda.vlv -o build/velvet-llm-cuda
-../velvet-lang/build/velvetc --allow-cap --target wasm wasm/velvet_llm_wasm.vlv -o build/velvet_llm_wasm.wasm
-```
+- **Prebuilt binaries** for Linux x86-64 (Intel & AMD) are in [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest).
+- **Source & compiler:** All engine code in `src/`, `tests/`, and `wasm/` is pure Velvet (`.vlv`). The `velvetc` compiler repo is not public yet, so use the prebuilt release binaries to benchmark right now.
+- **Platforms:** Linux x86-64 only (no macOS / Windows builds yet).
