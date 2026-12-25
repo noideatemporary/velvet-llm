@@ -3,15 +3,18 @@
 // ---------------------------------------------------------------------------
 // 100% Pure Velvet — Zero C/C++, Zero Python, Zero nvcc / CUDA Toolkit!
 //
-// Embeds 16 portable PTX 8.0 (`sm_80`) compute kernels compiled directly from
-// Velvet (`with GPU(ptx, sm_80)` -> runs on Ampere A100/RTX 30xx, Ada RTX
-// 40xx/L40S, Hopper H100/H200, Blackwell B200/RTX 50xx via `libcuda.so.1`),
-// including online-softmax GQA Flash PagedAttention, Q8_0/Q4_0/Q4_K/Q6_K/
-// F16/IQ4_XS GEMV, GPU-side argmax, and CUDA Graph capture/replay.
+// Embeds 25 portable PTX 8.0 (`sm_80`) compute kernels (16 core + 9 fused
+// vertical mega-kernels!) compiled directly from Velvet (`with GPU(ptx, sm_80)`
+// -> runs on Ampere A100/RTX 30xx, Ada RTX 40xx/L40S, Hopper H100/H200,
+// Blackwell B200/RTX 50xx via `libcuda.so.1`), including online-softmax +
+// KV-page bounding-box culled GQA Flash PagedAttention, Q8_0/Q4_0/Q4_K/Q6_K/
+// F16/IQ4_XS GEMV, 4-token weight-reusing GEMM4 (`--vfuse` lossless GPU
+// speculative decode), fused Residual+RMSNorm, fused QKV Bias+RoPE+KV Scatter,
+// fused Gate+Up+SwiGLU, GPU-side argmax, and CUDA Graph capture/replay.
 //
 // Usage:
 //   velvet-llm-cuda --info
-//   velvet-llm-cuda --model <model.gguf> [--prompt TEXT] [--max-new N] [--graph]
+//   velvet-llm-cuda --model <model.gguf> [--prompt TEXT] [--max-new N] [--mega] [--vfuse] [--graph]
 // ===========================================================================
 
 include "std/linux.vlv"
@@ -21,6 +24,7 @@ include "gguf.vlv"
 include "tokenizer.vlv"
 include "gpu/cuda_driver.vlv"
 include "gpu_kernels_ext.vlv"
+include "gpu_mega_kernels.vlv"
 include "cuda_model.vlv"
 
 state vc_model:  [u8; 512].align(64)
@@ -35,6 +39,8 @@ const VCF_PROMPT: [u8] = "--prompt"
 const VCF_MAXNEW: [u8] = "--max-new"
 const VCF_INFO:   [u8] = "--info"
 const VCF_GRAPH:  [u8] = "--graph"
+const VCF_MEGA:   [u8] = "--mega"
+const VCF_VFUSE:  [u8] = "--vfuse"
 
 fn vc_puts(s: slice[u8]) cap(io) -> u64 =
     io_put_bytes(ptr_of(s), s.len)
@@ -75,10 +81,19 @@ fn vc_arg_eq(p: u64, n: u64, q: u64, qn: u64) cap(io) -> u64 =
 fn vc_print_info() cap(io) -> i64 =
     let has_cuda: u32 = cm_probe()
     let inv_rc: u32 = cm_validate_invariants()
+    let tot_ptx: u32 = gke_ptx_count() + gmk_ptx_count()
+    let tot_ptx_b: u64 = gke_ptx_total_bytes() + gmk_ptx_total_bytes()
     _ = vc_puts("VELVET_CUDA_ENGINE ptx_arch=sm_80 kernels=")
-    _ = io_put_u64(u64(gke_ptx_count()))
-    _ = vc_puts(" ptx_bytes="); _ = io_put_u64(gke_ptx_total_bytes())
+    _ = io_put_u64(u64(tot_ptx))
+    _ = vc_puts(" base_ptx="); _ = io_put_u64(u64(gke_ptx_count()))
+    _ = vc_puts(" mega_ptx="); _ = io_put_u64(u64(gmk_ptx_count()))
+    _ = vc_puts(" ptx_bytes="); _ = io_put_u64(tot_ptx_b)
     _ = vc_puts(" vk_ext_kernels="); _ = io_put_u64(u64(gke_vk_count()))
+    _ = vc_puts(" vk_mega_kernels="); _ = io_put_u64(u64(gmk_vk_count()))
+    _ = vc_puts(" mega_launches="); _ = io_put_u64(u64(gmk_launches_mega()))
+    _ = io_putc(47); _ = io_put_u64(u64(gmk_launches_unfused(1)))
+    _ = vc_puts(" non_gemv="); _ = io_put_u64(u64(gmk_non_gemv_mega()))
+    _ = io_putc(47); _ = io_put_u64(u64(gmk_non_gemv_unfused(1)))
     _ = vc_puts(" cuda_available="); _ = io_put_u64(u64(has_cuda))
     _ = vc_puts(" invariants_ok="); _ = io_put_u64(if inv_rc == 0 { 1 } else { 0 })
     if has_cuda == 1 {
@@ -97,6 +112,8 @@ fn main() cap(io) -> i64 =
     let max_new: u64 = 64
     let do_info: u64 = 0
     let use_graph: u64 = 0
+    let use_mega: u64 = 0
+    let use_vfuse: u64 = 0
 
     let ai: u64 = 1
     loop {
@@ -120,6 +137,10 @@ fn main() cap(io) -> i64 =
             do_info = 1
         } else if vc_arg_eq(ap, an, ptr_of(VCF_GRAPH), VCF_GRAPH.len) == 1 {
             use_graph = 1
+        } else if vc_arg_eq(ap, an, ptr_of(VCF_MEGA), VCF_MEGA.len) == 1 {
+            use_mega = 1
+        } else if vc_arg_eq(ap, an, ptr_of(VCF_VFUSE), VCF_VFUSE.len) == 1 {
+            use_vfuse = 1; use_mega = 1
         } else if u8(ptr_read_u8(ap)) != 45 and model_len == 0 {
             model_len = vc_copy(ptr_of(vc_model), ap, an)
             vc_model[model_len] = 0
@@ -130,7 +151,7 @@ fn main() cap(io) -> i64 =
     if do_info == 1 or model_len == 0 {
         let rc: i64 = vc_print_info()
         if model_len == 0 and do_info == 0 {
-            _ = vc_puts("Usage: velvet-llm-cuda [--info] [--model <model.gguf>] [--prompt TEXT] [--max-new N] [--graph]\n")
+            _ = vc_puts("Usage: velvet-llm-cuda [--info] [--model <model.gguf>] [--prompt TEXT] [--max-new N] [--mega] [--vfuse] [--graph]\n")
             _ = io_flush()
         }
         return rc
@@ -151,12 +172,14 @@ fn main() cap(io) -> i64 =
     }
     let t_load: u64 = now_ns()
     let n_ptoks: u64 = tok_encode(ptr_of(vc_prompt), p_len, ptr_of(vc_ptoks), 2048, 0)
+    if use_vfuse == 1 { _ = cm_vfuse_reset() }
     let t_pf0: u64 = now_ns()
     let cur_tok: u64 = 0
     let pi: u64 = 0
     loop {
         if pi >= n_ptoks { break }
-        cur_tok = cm_forward_token(u64(vc_ptoks[pi]), pi)
+        if use_vfuse == 1 { _ = cm_vfuse_push_tok(vc_ptoks[pi]) }
+        cur_tok = if use_mega == 1 { cm_forward_token_mega(u64(vc_ptoks[pi]), pi) } else { cm_forward_token(u64(vc_ptoks[pi]), pi) }
         pi = pi + 1
     }
     let t_pf1: u64 = now_ns()
@@ -167,24 +190,39 @@ fn main() cap(io) -> i64 =
     let gi: u64 = 1
     loop {
         if gi >= gen_n { break }
-        cur_tok = cm_forward_token(cur_tok, n_ptoks + gi - 1)
-        vc_gtoks[gi] = u32(cur_tok)
-        gi = gi + 1
+        if use_vfuse == 1 {
+            let em: u64 = cm_vfuse_step_gpu(u32(cur_tok), n_ptoks + gi - 1, gen_n - gi, ptr_of(vc_gtoks) + (gi << 2))
+            if em == 0 { break }
+            gi = gi + em
+            cur_tok = u64(vc_gtoks[gi - 1])
+        } else {
+            cur_tok = if use_mega == 1 { cm_forward_token_mega(cur_tok, n_ptoks + gi - 1) } else { cm_forward_token(cur_tok, n_ptoks + gi - 1) }
+            vc_gtoks[gi] = u32(cur_tok)
+            gi = gi + 1
+        }
     }
     let t_d1: u64 = now_ns()
 
     let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
     let dc_ns: u64 = if t_d1 > t_d0 { t_d1 - t_d0 } else { 1 }
-    let dc_steps: u64 = if gen_n > 1 { gen_n - 1 } else { 0 }
+    let dc_steps: u64 = if gi > 1 { gi - 1 } else { 0 }
     _ = vc_puts("CUDA_LOAD cold_ms="); _ = vc_put_u64_2((t_load - t0) / 10000)
     _ = vc_puts(" sm="); _ = io_put_u64(u64(cm_device_sm_major()))
     _ = io_putc(46); _ = io_put_u64(u64(cm_device_sm_minor()))
+    _ = vc_puts(" mega="); _ = io_put_u64(use_mega)
+    _ = vc_puts(" vfuse="); _ = io_put_u64(use_vfuse)
     _ = vc_puts(" graph="); _ = io_put_u64(use_graph); _ = io_nl()
     _ = vc_puts("CUDA_PREFILL toks="); _ = io_put_u64(n_ptoks)
     _ = vc_puts(" tok_s="); _ = vc_put_u64_2((n_ptoks * 100000000000) / pf_ns); _ = io_nl()
     _ = vc_puts("CUDA_DECODE toks="); _ = io_put_u64(dc_steps)
-    _ = vc_puts(" tok_s="); _ = vc_put_u64_2((dc_steps * 100000000000) / dc_ns); _ = io_nl()
-    let dlen: u64 = tok_decode(ptr_of(vc_gtoks), gen_n, ptr_of(vc_decbuf), 4096)
+    _ = vc_puts(" tok_s="); _ = vc_put_u64_2((dc_steps * 100000000000) / dc_ns)
+    if use_vfuse == 1 {
+        _ = vc_puts(" vfuse_acc="); _ = io_put_u64(cm_vf_meta[3])
+        _ = io_putc(47); _ = io_put_u64(cm_vf_meta[2])
+        _ = vc_puts(" batch4="); _ = io_put_u64(cm_vf_meta[5])
+    }
+    _ = io_nl()
+    let dlen: u64 = tok_decode(ptr_of(vc_gtoks), gi, ptr_of(vc_decbuf), 4096)
     _ = vc_puts("CUDA_GEN |"); _ = io_put_bytes(ptr_of(vc_decbuf), dlen); _ = io_putc(124); _ = io_nl()
     _ = io_flush()
     _ = cm_close()

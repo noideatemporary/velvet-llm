@@ -31,6 +31,7 @@ include "io_util.vlv"
 include "gguf.vlv"
 include "gpu/cuda_driver.vlv"
 include "gpu_kernels_ext.vlv"
+include "gpu_mega_kernels.vlv"
 
 // ---------------------------------------------------------------------------
 // 1. Wall-1 Proved Pure CUDA & GGML Layout Helpers
@@ -99,6 +100,18 @@ const CM_K_FLASH_ATTN:    u32 = 14
 const CM_K_ARGMAX:        u32 = 15
 const CM_KERNEL_COUNT:    u32 = 16
 
+// Mega-kernel v2 IDs (`ptxm_*` from `src/gpu_mega_kernels.vlv`, slots 16..24)
+const CM_K_M_RES_RMSNORM:       u32 = 16
+const CM_K_M_QKV_BIAS_ROPE_KV:  u32 = 17
+const CM_K_M_FFN_GUS_Q4:        u32 = 18
+const CM_K_M_FFN_GUS_Q8:        u32 = 19
+const CM_K_M_Q4_0_GEMM4:        u32 = 20
+const CM_K_M_Q8_0_GEMM4:        u32 = 21
+const CM_K_M_Q4_K_GEMM4:        u32 = 22
+const CM_K_M_FLASH_ATTN_CULLED: u32 = 23
+const CM_K_M_KV_SUMMARIZE:      u32 = 24
+const CM_TOTAL_KERNELS:         u32 = 25
+
 const CM_MAX_LAYERS:      u64 = 64
 const CM_BIAS_NONE:       u32 = 0xFFFFFFFF
 
@@ -148,9 +161,9 @@ state cm_fp:        [u64; 16].align(64)
 //   [10]=graph_exec, [11]=graph_pos, [12]=kernels_loaded
 state cm_dev_info:  [u64; 16].align(64)
 
-// Loaded CUDA modules & function handles for all 16 `ptxe_*` kernels
-state cm_mods:      [u64; 16].align(64)
-state cm_funcs:     [u64; 16].align(64)
+// Loaded CUDA modules & function handles for all 25 (16 `ptxe_*` + 9 `ptxm_*`) kernels
+state cm_mods:      [u64; 32].align(64)
+state cm_funcs:     [u64; 32].align(64)
 
 // Model config (`cm_cfg` mirrors `gm_cfg` layout):
 //   [0]=loaded, [1]=arch_id, [2]=dim, [3]=hidden_dim, [4]=n_layers,
@@ -159,14 +172,25 @@ state cm_funcs:     [u64; 16].align(64)
 //   [13]=inv_sqrt_d_bits, [14]=embd_byte_off, [15]=out_norm_f32_off,
 //   [16]=lm_head_byte_off, [17]=max_kv_blks, [18]=layer_kv_elems,
 //   [19]=weight_bytes, [20]=upload_ns, [21]=emb_type, [22]=lm_head_type,
-//   [23]=has_qkv_bias
-state cm_cfg:       [u64; 24].align(64)
+//   [23]=has_qkv_bias, [24]=layer_sum_elems
+state cm_cfg:       [u64; 32].align(64)
 
-// Resident VRAM device pointers (CUdeviceptr, 16 buffers):
+// Resident VRAM device pointers (CUdeviceptr, 27 buffers):
 //   [0]=d_weights, [1]=d_x, [2]=d_xb, [3]=d_xb2, [4]=d_q, [5]=d_k, [6]=d_v,
 //   [7]=d_gate, [8]=d_up, [9]=d_logits, [10]=d_kcache, [11]=d_vcache,
-//   [12]=d_blktbl, [13]=d_rope, [14]=d_tok, [15]=d_argmax (8 bytes: u32 idx + f32 val)
-state cm_dptrs:     [u64; 16].align(64)
+//   [12]=d_blktbl, [13]=d_rope, [14]=d_tok, [15]=d_argmax (8B: u32 idx + f32 val),
+//   [16]=d_kv_sum (per-page [min_k, max_k]),
+//   [17]=d_x4, [18]=d_xb4, [19]=d_xb2_4, [20]=d_q4, [21]=d_k4, [22]=d_v4,
+//   [23]=d_gate4, [24]=d_up4, [25]=d_logits4, [26]=d_argmax4 (4x8B)
+state cm_dptrs:     [u64; 32].align(64)
+
+// GPU VFuse n-gram suffix drafter state (O(1) 2/3/4-gram lookup over history)
+state cm_vf_hist:   [u32; 8192].align(64)
+state cm_vf_hpos:   [u32; 4096].align(64) // 1-based last history idx for 3-gram hash
+state cm_vf_hpos2:  [u32; 4096].align(64) // 1-based last history idx for 2-gram hash
+state cm_vf_meta:   [u64; 8].align(64)    // [0]=hlen, [1]=steps, [2]=drafted, [3]=accepted, [4]=emitted, [5]=batch4_calls
+state cm_vf_draft:  [u32; 8].align(64)
+state cm_vf_tgt4:   [u32; 8].align(64)
 
 // Per-layer offsets & types (up to 64 layers, 64-bit byte offsets support >4 GiB models!)
 state cm_anorm_off: [u32; 64].align(64) // f32 element offsets
@@ -373,33 +397,46 @@ fn cm_set_arg_f32_bits(idx: u64, bits: u32) with Inline cap(io) -> u32 =
     cm_arg_val[idx] = u64(bits)
     0
 
-// Load all 16 embedded `with GPU(ptx, sm_80)` `@gpu_blob(...)` kernels into CUDA!
+// Load all 25 embedded `with GPU(ptx, sm_80)` `@gpu_blob(...)` kernels into CUDA!
+//   Slots 0..15  = `ptxe_*` from `gpu_kernels_ext.vlv`
+//   Slots 16..24 = `ptxm_*` from `gpu_mega_kernels.vlv`
+fn cm_load_one_ptx(slot: u32, bp: u64, bn: u64, nm: u64) cap(io) -> u32 =
+    if bp == 0 or bn == 0 or bn + 1 > 65536 { return 10 + slot }
+    let k: u64 = 0
+    loop {
+        if k >= bn { break }
+        cm_ptx_stg[k] = ptr_read_u8(bp + k)
+        k = k + 1
+    }
+    cm_ptx_stg[bn] = 0
+    cm_sc[0] = 0
+    if cm_cu_ok(ffi_invoke(cm_fp[6], ptr_of(cm_sc), ptr_of(cm_ptx_stg))) == 0 {
+        return 40 + slot
+    }
+    let mh: u64 = cm_sc[0]
+    cm_mods[slot] = mh
+    let fh: u64 = cuda_get_func(mh, nm)
+    if fh == 0 { return 80 + slot }
+    cm_funcs[slot] = fh
+    0
+
 fn cm_load_all_kernels() cap(io) -> u32 =
     if cu_h[5] == 0 or cm_fp[6] == 0 { return 1 }
     let cnt: u32 = gke_ptx_count()
     let i: u32 = 0
     loop {
         if i >= cnt { break }
-        let bp: u64 = gke_ptx_blob_ptr(i)
-        let bn: u64 = gke_ptx_blob_len(i)
-        if bp == 0 or bn == 0 or bn + 1 > 65536 { return 10 + i }
-        let k: u64 = 0
-        loop {
-            if k >= bn { break }
-            cm_ptx_stg[k] = ptr_read_u8(bp + k)
-            k = k + 1
-        }
-        cm_ptx_stg[bn] = 0
-        cm_sc[0] = 0
-        if cm_cu_ok(ffi_invoke(cm_fp[6], ptr_of(cm_sc), ptr_of(cm_ptx_stg))) == 0 {
-            return 30 + i
-        }
-        let mh: u64 = cm_sc[0]
-        cm_mods[i] = mh
-        let fh: u64 = cuda_get_func(mh, gke_ptx_name(i))
-        if fh == 0 { return 50 + i }
-        cm_funcs[i] = fh
+        let rc: u32 = cm_load_one_ptx(i, gke_ptx_blob_ptr(i), gke_ptx_blob_len(i), gke_ptx_name(i))
+        if rc != 0 { return rc }
         i = i + 1
+    }
+    let mcnt: u32 = gmk_ptx_count()
+    let j: u32 = 0
+    loop {
+        if j >= mcnt { break }
+        let rc: u32 = cm_load_one_ptx(CM_KERNEL_COUNT + j, gmk_ptx_blob_ptr(j), gmk_ptx_blob_len(j), gmk_ptx_name(j))
+        if rc != 0 { return rc }
+        j = j + 1
     }
     cm_dev_info[12] = 1
     0
@@ -407,7 +444,7 @@ fn cm_load_all_kernels() cap(io) -> u32 =
 fn cm_unload_all_kernels() cap(io) -> u32 =
     let i: u32 = 0
     loop {
-        if i >= CM_KERNEL_COUNT { break }
+        if i >= CM_TOTAL_KERNELS { break }
         if cm_mods[i] != 0 and cm_fp[7] != 0 {
             _ = ffi_invoke(cm_fp[7], cm_mods[i])
         }
@@ -544,6 +581,134 @@ fn cm_launch_argmax(vocab: u32) cap(io) -> u32 =
     _ = cm_set_arg_u32(3, vocab)
     cuda_launch(cm_funcs[CM_K_ARGMAX], 1, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
 
+fn cm_launch_argmax_at(d_out8: u64, d_logits: u64, vocab: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_out8)
+    _ = cm_set_arg_u64(1, d_out8 + 4)
+    _ = cm_set_arg_u64(2, d_logits)
+    _ = cm_set_arg_u32(3, vocab)
+    cuda_launch(cm_funcs[CM_K_ARGMAX], 1, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_embed_to(d_dst: u64, tok_idx: u32, dim: u32) cap(io) -> u32 =
+    let k_id: u32 = if cm_cfg[21] == 2 { CM_K_EMBED_Q4_0 } else { CM_K_EMBED_Q8_0 }
+    _ = cm_set_arg_u64(0, d_dst)
+    _ = cm_set_arg_u64(1, cm_dptrs[0])
+    _ = cm_set_arg_u64(2, cm_dptrs[14])
+    _ = cm_set_arg_u32(3, dim)
+    _ = cm_set_arg_u64(4, cm_cfg[14])
+    _ = cm_set_arg_u32(5, tok_idx)
+    let gx: u32 = cm_grid_div_up(dim, 256)
+    cuda_launch(cm_funcs[k_id], gx, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_rmsnorm_rows(d_out: u64, d_x: u64, w_f32_off: u32, dim: u32, eps_bits: u32, rows: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_out)
+    _ = cm_set_arg_u64(1, d_x)
+    _ = cm_set_arg_u64(2, cm_dptrs[0])
+    _ = cm_set_arg_u32(3, w_f32_off)
+    _ = cm_set_arg_u32(4, dim)
+    _ = cm_set_arg_f32_bits(5, eps_bits)
+    cuda_launch(cm_funcs[CM_K_RMSNORM], rows, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+// Mega-Kernel v2 Launch Wrappers (`ptxm_*`)
+fn cm_launch_res_rmsnorm(d_out: u64, d_res: u64, d_x: u64, w_f32_off: u32, dim: u32, eps_bits: u32, rows: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_out)
+    _ = cm_set_arg_u64(1, d_res)
+    _ = cm_set_arg_u64(2, d_x)
+    _ = cm_set_arg_u64(3, cm_dptrs[0])
+    _ = cm_set_arg_u32(4, w_f32_off)
+    _ = cm_set_arg_u32(5, dim)
+    _ = cm_set_arg_f32_bits(6, eps_bits)
+    cuda_launch(cm_funcs[CM_K_M_RES_RMSNORM], rows, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_qkv_bias_rope_kv(
+    d_q: u64, d_k: u64, d_v: u64, l: u64, n_heads: u32, n_kv: u32,
+    hd: u32, pos: u32, sin_base: u32, mode: u32, lay_off: u64
+) cap(io) -> u32 =
+    let cfg_nhm: u32 = (hd & 1023) | ((n_kv & 1023) << 10) | ((mode & 1) << 20)
+    _ = cm_set_arg_u64(0, d_q)
+    _ = cm_set_arg_u64(1, d_k)
+    _ = cm_set_arg_u64(2, d_v)
+    _ = cm_set_arg_u64(3, cm_dptrs[0])
+    _ = cm_set_arg_u64(4, cm_dptrs[13])
+    _ = cm_set_arg_u64(5, cm_dptrs[10])
+    _ = cm_set_arg_u64(6, cm_dptrs[11])
+    _ = cm_set_arg_u64(7, cm_dptrs[12])
+    _ = cm_set_arg_u32(8, cm_bq_off[l])
+    _ = cm_set_arg_u32(9, cm_bk_off[l])
+    _ = cm_set_arg_u32(10, cm_bv_off[l])
+    _ = cm_set_arg_u32(11, cfg_nhm)
+    _ = cm_set_arg_u32(12, pos)
+    _ = cm_set_arg_u32(13, sin_base)
+    _ = cm_set_arg_u64(14, lay_off)
+    cuda_launch(cm_funcs[CM_K_M_QKV_BIAS_ROPE_KV], 1, n_heads, 1, 64, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_ffn_gus(wtype: u32, d_out: u64, d_x: u64, hdim: u32, dim: u32, wg_off: u64, wu_off: u64) cap(io) -> u32 =
+    let k_id: u32 = if wtype == 2 { CM_K_M_FFN_GUS_Q4 } else { CM_K_M_FFN_GUS_Q8 }
+    _ = cm_set_arg_u64(0, d_out)
+    _ = cm_set_arg_u64(1, cm_dptrs[0])
+    _ = cm_set_arg_u64(2, d_x)
+    _ = cm_set_arg_u32(3, dim >> 5)
+    _ = cm_set_arg_u64(4, wg_off)
+    _ = cm_set_arg_u64(5, wu_off)
+    cuda_launch(cm_funcs[k_id], hdim, 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_gemm4(wtype: u32, d_y4: u64, d_x4: u64, m: u32, k: u32, w_byte_off: u64) cap(io) -> u32 =
+    if wtype == 2 or wtype == 8 or wtype == 12 {
+        let k_id: u32 =
+            if wtype == 2 { CM_K_M_Q4_0_GEMM4 }
+            else if wtype == 8 { CM_K_M_Q8_0_GEMM4 }
+            else { CM_K_M_Q4_K_GEMM4 }
+        let p3: u32 = if wtype == 12 { k >> 8 } else { k >> 5 }
+        _ = cm_set_arg_u64(0, d_y4)
+        _ = cm_set_arg_u64(1, cm_dptrs[0])
+        _ = cm_set_arg_u64(2, d_x4)
+        _ = cm_set_arg_u32(3, p3)
+        _ = cm_set_arg_u32(4, m)
+        _ = cm_set_arg_u64(5, w_byte_off)
+        return cuda_launch(cm_funcs[k_id], m, 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+    }
+    // Graceful fallback for Q6_K / F16 / IQ4_XS: 4 consecutive single-token GEMVs
+    let t: u64 = 0
+    loop {
+        if t >= 4 { break }
+        if cm_launch_gemv(wtype, d_y4 + t * u64(m) * 4, d_x4 + t * u64(k) * 4, m, k, w_byte_off) != 0 {
+            return 1
+        }
+        t = t + 1
+    }
+    0
+
+fn cm_launch_flash_attn_culled(
+    d_out: u64, d_q: u64, n_heads: u32, n_kv: u32, hd: u32, seq_len: u32,
+    inv_sd_bits: u32, margin_bits: u32, lay_off: u64, sum_lay_off: u64
+) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_out)
+    _ = cm_set_arg_u64(1, d_q)
+    _ = cm_set_arg_u64(2, cm_dptrs[10])
+    _ = cm_set_arg_u64(3, cm_dptrs[11])
+    _ = cm_set_arg_u64(4, cm_dptrs[12])
+    _ = cm_set_arg_u64(5, cm_dptrs[16])
+    _ = cm_set_arg_u32(6, n_heads)
+    _ = cm_set_arg_u32(7, n_kv)
+    _ = cm_set_arg_u32(8, hd)
+    _ = cm_set_arg_u32(9, seq_len)
+    _ = cm_set_arg_f32_bits(10, inv_sd_bits)
+    _ = cm_set_arg_f32_bits(11, margin_bits)
+    _ = cm_set_arg_u64(12, lay_off)
+    _ = cm_set_arg_u64(13, sum_lay_off)
+    cuda_launch(cm_funcs[CM_K_M_FLASH_ATTN_CULLED], n_heads, 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_kv_summarize(page_idx: u32, hd: u32, n_kv: u32, lay_off: u64, sum_lay_off: u64) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, cm_dptrs[16])
+    _ = cm_set_arg_u64(1, cm_dptrs[10])
+    _ = cm_set_arg_u64(2, cm_dptrs[12])
+    _ = cm_set_arg_u32(3, page_idx)
+    _ = cm_set_arg_u32(4, hd)
+    _ = cm_set_arg_u32(5, n_kv)
+    _ = cm_set_arg_u64(6, lay_off)
+    _ = cm_set_arg_u64(7, sum_lay_off)
+    let gx: u32 = cm_grid_div_up(hd, 64)
+    cuda_launch(cm_funcs[CM_K_M_KV_SUMMARIZE], gx, n_kv, 1, 64, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
 // ---------------------------------------------------------------------------
 // 6. GGUF Tensor Resolution, RoPE Upload & VRAM Model Loader (`cm_load_model`)
 // ---------------------------------------------------------------------------
@@ -631,7 +796,7 @@ fn cm_close() cap(io) -> u64 =
     if cm_dev_info[2] != 0 {
         let i: u64 = 0
         loop {
-            if i >= 16 { break }
+            if i >= 27 { break }
             if cm_dptrs[i] != 0 {
                 _ = cuda_free(cm_dptrs[i])
                 cm_dptrs[i] = 0
@@ -651,10 +816,10 @@ fn cm_close() cap(io) -> u64 =
     0
 
 // Load any Q8_0 / Q4_0 / Q4_K / Q6_K / F16 / IQ4_XS GGUF model 100% resident
-// into NVIDIA VRAM and JIT-load all 16 `ptxe_*` PTX `sm_80` kernels!
+// into NVIDIA VRAM and JIT-load all 25 (16 `ptxe_*` + 9 `ptxm_*`) PTX `sm_80` kernels!
 fn cm_load_model(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
-    for i in 0..24 { cm_cfg[i] = 0 }
-    for i in 0..16 { cm_dptrs[i] = 0 }
+    for i in 0..32 { cm_cfg[i] = 0 }
+    for i in 0..32 { cm_dptrs[i] = 0 }
     _ = cm_init_arg_ptrs()
 
     if cm_probe() == 0 { return -50 }
@@ -762,9 +927,11 @@ fn cm_load_model(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
         return -420 - i64(krc)
     }
 
-    // Allocate resident VRAM buffers
+    // Allocate resident VRAM buffers (16 core + 1 KV-summary + 10 batched-4 VFuse buffers = 27)
     let layer_kv_elems: u64 = max_kv_blks * n_kv_heads * 16 * head_dim
+    let layer_sum_elems: u64 = max_kv_blks * n_kv_heads * 2 * head_dim
     let total_kv_bytes: u64 = n_layers * layer_kv_elems * 4
+    let total_sum_bytes: u64 = n_layers * layer_sum_elems * 4
     let rope_bytes: u64 = max_ctx * (head_dim >> 1) * 2 * 4
 
     cm_dptrs[0]  = cuda_malloc(w_bytes + 64)
@@ -783,10 +950,21 @@ fn cm_load_model(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     cm_dptrs[13] = cuda_malloc(rope_bytes)
     cm_dptrs[14] = cuda_malloc(256)
     cm_dptrs[15] = cuda_malloc(64)
+    cm_dptrs[16] = cuda_malloc(total_sum_bytes + 64)
+    cm_dptrs[17] = cuda_malloc(4 * dim * 4)
+    cm_dptrs[18] = cuda_malloc(4 * dim * 4)
+    cm_dptrs[19] = cuda_malloc(4 * dim * 4)
+    cm_dptrs[20] = cuda_malloc(4 * dim * 4)
+    cm_dptrs[21] = cuda_malloc(4 * kv_dim * 4)
+    cm_dptrs[22] = cuda_malloc(4 * kv_dim * 4)
+    cm_dptrs[23] = cuda_malloc(4 * hdim * 4)
+    cm_dptrs[24] = cuda_malloc(4 * hdim * 4)
+    cm_dptrs[25] = cuda_malloc(4 * vocab * 4)
+    cm_dptrs[26] = cuda_malloc(64)
 
     let bi: u64 = 0
     loop {
-        if bi >= 16 { break }
+        if bi >= 27 { break }
         if cm_dptrs[bi] == 0 {
             _ = cm_close()
             return -440 - i64(bi)
@@ -843,6 +1021,7 @@ fn cm_load_model(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     cm_cfg[21] = emb_t
     cm_cfg[22] = lm_t
     cm_cfg[23] = has_bias
+    cm_cfg[24] = layer_sum_elems
     cm_cfg[0]  = 1
     0
 
@@ -994,6 +1173,329 @@ fn cm_launch_decode_graph(tok_id: u64) cap(io) -> u64 =
     u64(ptr_read_u32(ptr_of(cm_sc) + 24))
 
 // ---------------------------------------------------------------------------
+// 7B. Vertical Mega-Kernel Fused Forward Pass (`--mega`, 10 launches/layer!)
+//     & 4-Token Batched GPU Speculative Verifier (`--vfuse`, diff == 0!)
+// ---------------------------------------------------------------------------
+
+fn cm_record_forward_mega(tok_idx: u32, pos: u32, compute_logits: u64, do_argmax: u64) cap(io) -> u32 =
+    let dim: u32 = u32(cm_cfg[2])
+    let hdim: u32 = u32(cm_cfg[3])
+    let n_layers: u64 = cm_cfg[4]
+    let n_heads: u32 = u32(cm_cfg[5])
+    let n_kv: u32 = u32(cm_cfg[6])
+    let hd: u32 = u32(cm_cfg[7])
+    let kv_dim: u32 = u32(cm_cfg[8])
+    let vocab: u32 = u32(cm_cfg[9])
+    let sin_base: u32 = u32(cm_cfg[10] * (cm_cfg[7] >> 1))
+    let rope_mode: u32 = u32(cm_cfg[11])
+    let eps_bits: u32 = u32(cm_cfg[12])
+    let inv_sd_bits: u32 = u32(cm_cfg[13])
+    let lay_kv_st: u64 = cm_cfg[18]
+    let lay_sum_st: u64 = cm_cfg[24]
+    // Enable GPU KV-page bounding-box culling once >= 4 pages (>= 64 tokens) exist!
+    let cull_margin_bits: u32 = if pos >= 64 { f32_to_bits(12.0) } else { 0 }
+
+    // 0. Embedding + Layer 0 initial RMSNorm
+    if cm_launch_embed(tok_idx, dim) != 0 { return 1 }
+    if cm_launch_rmsnorm(cm_dptrs[2], cm_dptrs[1], cm_anorm_off[0], dim, eps_bits) != 0 { return 2 }
+
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let lay_off: u64 = l * lay_kv_st
+        let sum_off: u64 = l * lay_sum_st
+
+        // 1..3. Q, K, V projections
+        if cm_launch_gemv(cm_wq_t[l], cm_dptrs[4], cm_dptrs[2], dim, dim, cm_wq_off[l]) != 0 { return 3 }
+        if cm_launch_gemv(cm_wk_t[l], cm_dptrs[5], cm_dptrs[2], kv_dim, dim, cm_wk_off[l]) != 0 { return 4 }
+        if cm_launch_gemv(cm_wv_t[l], cm_dptrs[6], cm_dptrs[2], kv_dim, dim, cm_wv_off[l]) != 0 { return 5 }
+
+        // 4. FUSED QKV Bias + NeoX/Interleaved RoPE + PagedKV Scatter (replaces 6 launches -> 1!)
+        if cm_launch_qkv_bias_rope_kv(
+            cm_dptrs[4], cm_dptrs[5], cm_dptrs[6], l, n_heads, n_kv, hd, pos, sin_base, rope_mode, lay_off
+        ) != 0 { return 6 }
+
+        // 4b. When a 16-token KV page fills, summarize [min_k, max_k] directly on GPU!
+        if (pos & 15) == 15 {
+            if cm_launch_kv_summarize(pos >> 4, hd, n_kv, lay_off, sum_off) != 0 { return 7 }
+        }
+
+        // 5. GPU KV-Page Bounding-Box Visibility-Culled GQA Flash PagedAttention -> d_xb
+        if cm_launch_flash_attn_culled(
+            cm_dptrs[2], cm_dptrs[4], n_heads, n_kv, hd, pos + 1,
+            inv_sd_bits, cull_margin_bits, lay_off, sum_off
+        ) != 0 { return 8 }
+
+        // 6. Output projection Wo -> d_xb2
+        if cm_launch_gemv(cm_wo_t[l], cm_dptrs[3], cm_dptrs[2], dim, dim, cm_wo_off[l]) != 0 { return 9 }
+
+        // 7. FUSED Residual Add + FFN RMSNorm (replaces 2 launches -> 1!)
+        if cm_launch_res_rmsnorm(cm_dptrs[2], cm_dptrs[1], cm_dptrs[3], cm_fnorm_off[l], dim, eps_bits, 1) != 0 { return 10 }
+
+        // 8. FUSED FFN Gate + Up + SwiGLU in registers (replaces 3 launches -> 1!)
+        if (cm_wgate_t[l] == 2 or cm_wgate_t[l] == 8) and cm_wgate_t[l] == cm_wup_t[l] {
+            if cm_launch_ffn_gus(cm_wgate_t[l], cm_dptrs[7], cm_dptrs[2], hdim, dim, cm_wgate_off[l], cm_wup_off[l]) != 0 { return 11 }
+        } else {
+            if cm_launch_gemv(cm_wgate_t[l], cm_dptrs[7], cm_dptrs[2], hdim, dim, cm_wgate_off[l]) != 0 { return 11 }
+            if cm_launch_gemv(cm_wup_t[l], cm_dptrs[8], cm_dptrs[2], hdim, dim, cm_wup_off[l]) != 0 { return 12 }
+            if cm_launch_swiglu(cm_dptrs[7], cm_dptrs[7], cm_dptrs[8], hdim) != 0 { return 13 }
+        }
+
+        // 9. Down projection -> d_xb2
+        if cm_launch_gemv(cm_wdown_t[l], cm_dptrs[3], cm_dptrs[7], dim, hdim, cm_wdown_off[l]) != 0 { return 14 }
+
+        // 10. FUSED FFN Residual Add + Next Layer Attn RMSNorm (or Final Output RMSNorm!)
+        let next_norm_off: u32 = if l + 1 < n_layers { cm_anorm_off[l + 1] } else { u32(cm_cfg[15]) }
+        if cm_launch_res_rmsnorm(cm_dptrs[2], cm_dptrs[1], cm_dptrs[3], next_norm_off, dim, eps_bits, 1) != 0 { return 15 }
+
+        l = l + 1
+    }
+
+    // Final LM Head + GPU-side Argmax (output_norm was already fused into last layer's step 10!)
+    if compute_logits == 1 {
+        if cm_launch_gemv(u32(cm_cfg[22]), cm_dptrs[9], cm_dptrs[2], vocab, dim, cm_cfg[16]) != 0 { return 16 }
+        if do_argmax == 1 {
+            if cm_launch_argmax(vocab) != 0 { return 17 }
+        }
+    }
+    0
+
+// Execute ONE full token forward pass using fused Vertical Mega-Kernels!
+fn cm_forward_token_mega(tok_id: u64, pos: u64) cap(io) -> u64 =
+    if cm_cfg[0] == 0 or pos >= cm_cfg[10] { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_record_forward_mega(0, u32(pos), 1, 1) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[3] = 0
+    if cm_dtoh_async(ptr_of(cm_sc) + 24, cm_dptrs[15], 8) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_stream_sync() != 0 { return 0xFFFFFFFFFFFFFFFF }
+    u64(ptr_read_u32(ptr_of(cm_sc) + 24))
+
+// Capture Mega-Kernel forward pass at `pos` into a CUDA Graph!
+fn cm_capture_decode_graph_mega(pos: u32) cap(io) -> i64 =
+    if cm_cfg[0] == 0 or cm_dev_info[8] == 0 or u64(pos) >= cm_cfg[10] { return -1 }
+    if cm_fp[8] == 0 or cm_fp[9] == 0 or cm_fp[10] == 0 { return -2 }
+    _ = cm_destroy_decode_graph()
+    let st: u64 = cm_dev_info[8]
+    if cm_cu_ok(ffi_invoke(cm_fp[8], st, 0)) == 0 { return -3 }
+    let rrc: u32 = cm_record_forward_mega(0, pos, 1, 1)
+    cm_sc[0] = 0
+    let erc: u32 = cm_cu_ok(ffi_invoke(cm_fp[9], st, ptr_of(cm_sc)))
+    if rrc != 0 or erc == 0 or cm_sc[0] == 0 { return -4 }
+    let g: u64 = cm_sc[0]
+    cm_dev_info[9] = g
+    cm_sc[1] = 0
+    if cm_cu_ok(ffi_invoke(cm_fp[10], ptr_of(cm_sc) + 8, g, 0)) == 0 {
+        _ = cm_destroy_decode_graph()
+        return -5
+    }
+    cm_dev_info[10] = cm_sc[1]
+    cm_dev_info[11] = u64(pos)
+    0
+
+// 4-Token Batched GPU Forward Pass (`--vfuse` verifier!)
+// Reads EVERY weight matrix ONCE for 4 tokens (`ptxm_*_gemm4`), writes 4 greedy
+// argmax token IDs into `out_toks_4[0..3]` (u32 array pointer). Returns 0 on success.
+fn cm_forward_batch4(tok0: u64, tok1: u64, tok2: u64, tok3: u64, base_pos: u64, out_toks_4: u64) cap(io) -> i64 =
+    if cm_cfg[0] == 0 or base_pos + 3 >= cm_cfg[10] or out_toks_4 == 0 { return -1 }
+    let dim: u32 = u32(cm_cfg[2])
+    let hdim: u32 = u32(cm_cfg[3])
+    let n_layers: u64 = cm_cfg[4]
+    let n_heads: u32 = u32(cm_cfg[5])
+    let n_kv: u32 = u32(cm_cfg[6])
+    let hd: u32 = u32(cm_cfg[7])
+    let kv_dim: u32 = u32(cm_cfg[8])
+    let vocab: u32 = u32(cm_cfg[9])
+    let sin_base: u32 = u32(cm_cfg[10] * (cm_cfg[7] >> 1))
+    let rope_mode: u32 = u32(cm_cfg[11])
+    let eps_bits: u32 = u32(cm_cfg[12])
+    let inv_sd_bits: u32 = u32(cm_cfg[13])
+    let lay_kv_st: u64 = cm_cfg[18]
+    let lay_sum_st: u64 = cm_cfg[24]
+    let cull_margin_bits: u32 = if base_pos >= 64 { f32_to_bits(12.0) } else { 0 }
+
+    // Upload 4 token IDs to d_tok[0..3]
+    _ = ptr_write_u32(ptr_of(cm_sc) + 32, tok0 & 0xFFFFFFFF)
+    _ = ptr_write_u32(ptr_of(cm_sc) + 36, tok1 & 0xFFFFFFFF)
+    _ = ptr_write_u32(ptr_of(cm_sc) + 40, tok2 & 0xFFFFFFFF)
+    _ = ptr_write_u32(ptr_of(cm_sc) + 44, tok3 & 0xFFFFFFFF)
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 32, 16) != 0 { return -2 }
+
+    // 0. Gather 4 token embeddings -> d_x4[0..4*dim) + Layer 0 batched RMSNorm (grid.x = 4!)
+    let t: u32 = 0
+    loop {
+        if t >= 4 { break }
+        if cm_launch_embed_to(cm_dptrs[17] + u64(t) * u64(dim) * 4, t, dim) != 0 { return -3 }
+        t = t + 1
+    }
+    if cm_launch_rmsnorm_rows(cm_dptrs[18], cm_dptrs[17], cm_anorm_off[0], dim, eps_bits, 4) != 0 { return -4 }
+
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let lay_off: u64 = l * lay_kv_st
+        let sum_off: u64 = l * lay_sum_st
+
+        // Batched 4-token Q, K, V GEMM4 (each weight matrix read ONCE for all 4 tokens!)
+        if cm_launch_gemm4(cm_wq_t[l], cm_dptrs[20], cm_dptrs[18], dim, dim, cm_wq_off[l]) != 0 { return -5 }
+        if cm_launch_gemm4(cm_wk_t[l], cm_dptrs[21], cm_dptrs[18], kv_dim, dim, cm_wk_off[l]) != 0 { return -6 }
+        if cm_launch_gemm4(cm_wv_t[l], cm_dptrs[22], cm_dptrs[18], kv_dim, dim, cm_wv_off[l]) != 0 { return -7 }
+
+        // Per-slot fused QKV Bias + RoPE + KV Scatter + Causal Culled FlashAttention
+        t = 0
+        loop {
+            if t >= 4 { break }
+            let pos_t: u32 = u32(base_pos) + t
+            let dq_t: u64 = cm_dptrs[20] + u64(t) * u64(dim) * 4
+            let dk_t: u64 = cm_dptrs[21] + u64(t) * u64(kv_dim) * 4
+            let dv_t: u64 = cm_dptrs[22] + u64(t) * u64(kv_dim) * 4
+            let do_t: u64 = cm_dptrs[18] + u64(t) * u64(dim) * 4
+            if cm_launch_qkv_bias_rope_kv(dq_t, dk_t, dv_t, l, n_heads, n_kv, hd, pos_t, sin_base, rope_mode, lay_off) != 0 { return -8 }
+            if (pos_t & 15) == 15 {
+                if cm_launch_kv_summarize(pos_t >> 4, hd, n_kv, lay_off, sum_off) != 0 { return -9 }
+            }
+            if cm_launch_flash_attn_culled(do_t, dq_t, n_heads, n_kv, hd, pos_t + 1, inv_sd_bits, cull_margin_bits, lay_off, sum_off) != 0 { return -10 }
+            t = t + 1
+        }
+
+        // Batched Wo GEMM4 + Fused 4-row Residual Add + FFN RMSNorm
+        if cm_launch_gemm4(cm_wo_t[l], cm_dptrs[19], cm_dptrs[18], dim, dim, cm_wo_off[l]) != 0 { return -11 }
+        if cm_launch_res_rmsnorm(cm_dptrs[18], cm_dptrs[17], cm_dptrs[19], cm_fnorm_off[l], dim, eps_bits, 4) != 0 { return -12 }
+
+        // Batched FFN Gate & Up GEMM4 + Batched SwiGLU + Batched Down GEMM4
+        if cm_launch_gemm4(cm_wgate_t[l], cm_dptrs[23], cm_dptrs[18], hdim, dim, cm_wgate_off[l]) != 0 { return -13 }
+        if cm_launch_gemm4(cm_wup_t[l], cm_dptrs[24], cm_dptrs[18], hdim, dim, cm_wup_off[l]) != 0 { return -14 }
+        if cm_launch_swiglu(cm_dptrs[23], cm_dptrs[23], cm_dptrs[24], hdim * 4) != 0 { return -15 }
+        if cm_launch_gemm4(cm_wdown_t[l], cm_dptrs[19], cm_dptrs[23], dim, hdim, cm_wdown_off[l]) != 0 { return -16 }
+
+        // Fused 4-row FFN Residual Add + Next Attn RMSNorm (or Final Output RMSNorm)
+        let next_norm_off: u32 = if l + 1 < n_layers { cm_anorm_off[l + 1] } else { u32(cm_cfg[15]) }
+        if cm_launch_res_rmsnorm(cm_dptrs[18], cm_dptrs[17], cm_dptrs[19], next_norm_off, dim, eps_bits, 4) != 0 { return -17 }
+
+        l = l + 1
+    }
+
+    // Batched LM Head GEMM4 + 4x GPU-side Argmax (only 32B readback!)
+    if cm_launch_gemm4(u32(cm_cfg[22]), cm_dptrs[25], cm_dptrs[18], vocab, dim, cm_cfg[16]) != 0 { return -18 }
+    t = 0
+    loop {
+        if t >= 4 { break }
+        if cm_launch_argmax_at(cm_dptrs[26] + u64(t) * 8, cm_dptrs[25] + u64(t) * u64(vocab) * 4, vocab) != 0 { return -19 }
+        t = t + 1
+    }
+    if cm_dtoh_async(ptr_of(cm_sc) + 48, cm_dptrs[26], 32) != 0 { return -20 }
+    if cm_stream_sync() != 0 { return -21 }
+
+    // Unpack 4 winning token IDs from the 4x (u32 idx, f32 val) pairs
+    t = 0
+    loop {
+        if t >= 4 { break }
+        let win: u32 = ptr_read_u32(ptr_of(cm_sc) + 48 + u64(t) * 8)
+        _ = ptr_write_u32(out_toks_4 + u64(t) * 4, u64(win))
+        t = t + 1
+    }
+    0
+
+// GPU VFuse O(1) N-Gram Suffix Drafter + Lossless (`diff == 0`) 4-Token Speculative Step!
+fn cm_vfuse_reset() cap(io) -> u32 =
+    for i in 0..8 { cm_vf_meta[i] = 0 }
+    for i in 0..4096 { cm_vf_hpos[i] = 0; cm_vf_hpos2[i] = 0 }
+    0
+
+fn cm_vfuse_push_tok(tok: u32) cap(io) -> u32 =
+    let n: u64 = cm_vf_meta[0]
+    if n < 8192 {
+        cm_vf_hist[n] = tok
+        if n >= 2 {
+            let h2: u64 = ((u64(cm_vf_hist[n - 2]) * 2654435761) ^ u64(cm_vf_hist[n - 1])) & 4095
+            cm_vf_hpos2[h2] = u32(n)
+        }
+        if n >= 3 {
+            let h3: u64 = (((u64(cm_vf_hist[n - 3]) * 2654435761) ^ (u64(cm_vf_hist[n - 2]) * 40503)) ^ u64(cm_vf_hist[n - 1])) & 4095
+            cm_vf_hpos[h3] = u32(n)
+        }
+        cm_vf_meta[0] = n + 1
+    }
+    0
+
+// Draft up to 3 continuation tokens via O(1) 3-gram -> 2-gram suffix match. Returns k_draft in 0..=3.
+fn cm_vfuse_ngram_draft3(cur_tok: u32) cap(io) -> u32 =
+    let n: u64 = cm_vf_meta[0]
+    let m_pos: u64 = 0
+    if n >= 2 {
+        let a: u32 = cm_vf_hist[n - 2]
+        let b: u32 = cm_vf_hist[n - 1]
+        let h3: u64 = (((u64(a) * 2654435761) ^ (u64(b) * 40503)) ^ u64(cur_tok)) & 4095
+        let p3: u64 = u64(cm_vf_hpos[h3])
+        if p3 >= 3 and p3 < n and cm_vf_hist[p3 - 3] == a and cm_vf_hist[p3 - 2] == b and cm_vf_hist[p3 - 1] == cur_tok {
+            m_pos = p3
+        }
+    }
+    if m_pos == 0 and n >= 1 {
+        let b: u32 = cm_vf_hist[n - 1]
+        let h2: u64 = ((u64(b) * 2654435761) ^ u64(cur_tok)) & 4095
+        let p2: u64 = u64(cm_vf_hpos2[h2])
+        if p2 >= 2 and p2 < n and cm_vf_hist[p2 - 2] == b and cm_vf_hist[p2 - 1] == cur_tok {
+            m_pos = p2
+        }
+    }
+    if m_pos == 0 { return 0 }
+    let k: u32 = 0
+    loop {
+        if k >= 3 or m_pos + u64(k) >= n { break }
+        cm_vf_draft[k] = cm_vf_hist[m_pos + u64(k)]
+        k = k + 1
+    }
+    k
+
+// Execute ONE 100% lossless (`diff == 0`) GPU `--vfuse` speculative decode step!
+// Emits `1..=4` exact target tokens into `out_toks_dst` (u32 array) and returns count emitted (or 0 on error).
+fn cm_vfuse_step_gpu(cur_tok: u32, pos: u64, max_emit: u64, out_toks_dst: u64) cap(io) -> u64 =
+    if max_emit == 0 or cm_cfg[0] == 0 { return 0 }
+    let kd: u32 = cm_vfuse_ngram_draft3(cur_tok)
+    if kd == 0 or max_emit == 1 or pos + 3 >= cm_cfg[10] {
+        // Fallback to single-token fused mega-kernel forward pass
+        let nxt: u64 = cm_forward_token_mega(u64(cur_tok), pos)
+        if nxt == 0xFFFFFFFFFFFFFFFF { return 0 }
+        _ = ptr_write_u32(out_toks_dst, nxt & 0xFFFFFFFF)
+        _ = cm_vfuse_push_tok(cur_tok)
+        cm_vf_meta[1] = cm_vf_meta[1] + 1
+        cm_vf_meta[4] = cm_vf_meta[4] + 1
+        return 1
+    }
+    // Pad unused draft slots with cur_tok (ignored by gmk_vfuse_accept_count_3 via kd)
+    let d0: u32 = cm_vf_draft[0]
+    let d1: u32 = if kd >= 2 { cm_vf_draft[1] } else { d0 }
+    let d2: u32 = if kd >= 3 { cm_vf_draft[2] } else { d1 }
+    if cm_forward_batch4(u64(cur_tok), u64(d0), u64(d1), u64(d2), pos, ptr_of(cm_vf_tgt4)) != 0 {
+        return 0
+    }
+    let t0: u32 = cm_vf_tgt4[0]
+    let t1: u32 = cm_vf_tgt4[1]
+    let t2: u32 = cm_vf_tgt4[2]
+    let t3: u32 = cm_vf_tgt4[3]
+    let acc: u32 = gmk_vfuse_accept_count_3(d0, t0, d1, t1, d2, t2, kd)
+    let want: u64 = u64(acc) + 1
+    if want > max_emit { want = max_emit }
+
+    // Emit exact Wall-1 proved lossless tokens (every token == target argmax!)
+    _ = cm_vfuse_push_tok(cur_tok)
+    let e: u64 = 0
+    loop {
+        if e >= want { break }
+        let tok_e: u32 = cm_vf_tgt4[e]
+        _ = ptr_write_u32(out_toks_dst + (e << 2), u64(tok_e))
+        if e + 1 < want { _ = cm_vfuse_push_tok(tok_e) }
+        e = e + 1
+    }
+    cm_vf_meta[1] = cm_vf_meta[1] + 1
+    cm_vf_meta[2] = cm_vf_meta[2] + u64(kd)
+    cm_vf_meta[3] = cm_vf_meta[3] + u64(acc)
+    cm_vf_meta[4] = cm_vf_meta[4] + want
+    cm_vf_meta[5] = cm_vf_meta[5] + 1
+    want
+
+// ---------------------------------------------------------------------------
 // 8. Static Symbol & Layout Invariant Verification (Host-Independent!)
 // ---------------------------------------------------------------------------
 
@@ -1003,6 +1505,7 @@ fn cm_launch_decode_graph(tok_id: u64) cap(io) -> u64 =
 fn cm_validate_invariants() cap(io) -> u32 =
     _ = cm_init_arg_ptrs()
     if gke_ptx_count() != CM_KERNEL_COUNT { return 1 }
+    if gke_ptx_count() + gmk_ptx_count() != CM_TOTAL_KERNELS { return 16 }
     if cm_wtype_ok(1) != 1 or cm_wtype_ok(2) != 1 or cm_wtype_ok(8) != 1 { return 2 }
     if cm_wtype_ok(12) != 1 or cm_wtype_ok(14) != 1 or cm_wtype_ok(23) != 1 { return 3 }
     if cm_wtype_ok(99) != 0 { return 4 }
@@ -1027,4 +1530,19 @@ fn cm_validate_invariants() cap(io) -> u32 =
     if s0 < -0.000001 or s0 > 0.000001 { return 14 }
     let e_ln: f64 = cm_exp_f64(cm_ln_f64(10000.0))
     if e_ln < 9999.9 or e_ln > 10000.1 { return 15 }
+    // Verify Mega-Kernel v2 launch reduction, KV culling safety & VFuse lossless laws
+    if gmk_launches_mega() >= gmk_launches_unfused(0) or gmk_launches_saved(1) != 9 { return 17 }
+    if gmk_non_gemv_mega() * 2 >= gmk_non_gemv_unfused(1) { return 18 }
+    if gmk_kv_page_should_cull(0, 32, 1, 2, -999999, 0) != 0 { return 19 }
+    if gmk_kv_page_should_cull(31, 32, 1, 2, -999999, 0) != 0 { return 20 }
+    if gmk_kv_page_should_cull(10, 32, 1, 2, -1000000, -100000) != 1 { return 21 }
+    if gmk_vfuse_accept_count_3(11, 11, 22, 22, 33, 99, 3) != 2 { return 22 }
+    // Verify GPU VFuse n-gram suffix drafter round-trip
+    _ = cm_vfuse_reset()
+    _ = cm_vfuse_push_tok(10); _ = cm_vfuse_push_tok(20); _ = cm_vfuse_push_tok(30)
+    _ = cm_vfuse_push_tok(40); _ = cm_vfuse_push_tok(50); _ = cm_vfuse_push_tok(60)
+    _ = cm_vfuse_push_tok(10); _ = cm_vfuse_push_tok(20)
+    let dk: u32 = cm_vfuse_ngram_draft3(30)
+    if dk != 3 or cm_vf_draft[0] != 40 or cm_vf_draft[1] != 50 or cm_vf_draft[2] != 60 { return 23 }
+    _ = cm_vfuse_reset()
     0

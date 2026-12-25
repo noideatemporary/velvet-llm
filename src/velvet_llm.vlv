@@ -166,6 +166,7 @@ const PROC_STATUS:  [u8] = "/proc/self/status\u0000"
 const K_VMHWM:      [u8] = "VmHWM:"
 
 const F_MODEL:      [u8] = "--model"
+const F_M_SHORT:    [u8] = "-m"
 const F_DRAFT:      [u8] = "--draft-model"
 const F_DRAFT_K:    [u8] = "--draft-k"
 const F_SERVE:      [u8] = "--serve"
@@ -174,15 +175,19 @@ const F_HOST:       [u8] = "--host"
 const F_MAXREQS:    [u8] = "--max-requests"
 const F_DBDIR:      [u8] = "--db-dir"
 const F_DEVICE:     [u8] = "--device"
+const F_NGL:        [u8] = "-ngl"
 const F_GPUSELF:    [u8] = "--gpu-selftest"
 const F_TP:         [u8] = "--tp"
 const F_PP:         [u8] = "--pp"
 const F_SM90_INFO:  [u8] = "--sm90-info"
 const F_PD_ROLE:    [u8] = "--pd-role"
 const F_PROMPT:     [u8] = "--prompt"
+const F_P_SHORT:    [u8] = "-p"
 const F_CHAT:       [u8] = "--chat"
 const F_MAXNEW:     [u8] = "--max-new"
+const F_N_SHORT:    [u8] = "-n"
 const F_THREADS:    [u8] = "--threads"
+const F_T_SHORT:    [u8] = "-t"
 const F_BATCH:      [u8] = "--batch"
 const F_TOP5:       [u8] = "--top5"
 const F_PREFIX:     [u8] = "--prefix-test"
@@ -194,9 +199,10 @@ const V_DEV_AUTO:   [u8] = "auto"
 const V_PD_PREFILL: [u8] = "prefill"
 const V_PD_DECODE:  [u8] = "decode"
 
-const S_USAGE:   [u8] = "Usage: velvet-llm [--model] <model.gguf> [--serve] [--port P] [--host IP] [--max-requests N] [--db-dir DIR] [--device cpu|gpu|auto] [--gpu-selftest] [--draft-model GGUF] [--draft-k K] [--vfuse] [--no-vnni] [--tp N] [--pp N] [--sm90-info] [--pd-role prefill|decode] [--prompt TEXT] [--chat] [--max-new N] [--threads T] [--batch B] [--top5] [--prefix-test]\n"
+const S_USAGE:   [u8] = "Usage: velvet-llm [-m|--model] <model.gguf> [-p|--prompt TEXT] [-n|--max-new N] [-t|--threads T] [-ngl N] [--serve] [--port P] [--host IP] [--max-requests N] [--db-dir DIR] [--device cpu|gpu|auto] [--gpu-selftest] [--draft-model GGUF] [--draft-k K] [--vfuse] [--no-vnni] [--tp N] [--pp N] [--sm90-info] [--pd-role prefill|decode] [--chat] [--batch B] [--top5] [--prefix-test]\n"
 const S_ERR:     [u8] = "VELVET_LLM_ERR rc="
 const S_LOAD:    [u8] = "MODEL_LOADED arch="
+const S_ARCH_ID: [u8] = " id="
 const S_DIM:     [u8] = " dim="
 const S_HID:     [u8] = " hidden="
 const S_LAY:     [u8] = " layers="
@@ -1574,7 +1580,7 @@ fn main() cap(io) -> i64 =
         let an: u64 = u64(al)
         let ap: u64 = ptr_of(cli_arg)
 
-        if arg_eq(ap, an, ptr_of(F_MODEL), F_MODEL.len) == 1 {
+        if arg_eq(ap, an, ptr_of(F_MODEL), F_MODEL.len) == 1 or arg_eq(ap, an, ptr_of(F_M_SHORT), F_M_SHORT.len) == 1 {
             ai = ai + 1
             let vl: i64 = sys_argv_copy(ai, cli_model, 510)
             if vl > 0 { model_len = u64(vl); cli_model[model_len] = 0 }
@@ -1614,6 +1620,13 @@ fn main() cap(io) -> i64 =
                 else if arg_eq(ptr_of(cli_arg), vn, ptr_of(V_DEV_AUTO), V_DEV_AUTO.len) == 1 { dev_mode = 2 }
                 else { dev_mode = 0 }
             }
+        } else if arg_eq(ap, an, ptr_of(F_NGL), F_NGL.len) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
+            if vl > 0 {
+                let ngl_v: u64 = parse_u64_buf(ptr_of(cli_arg), u64(vl))
+                if ngl_v > 0 { dev_mode = 1 }
+            }
         } else if arg_eq(ap, an, ptr_of(F_GPUSELF), F_GPUSELF.len) == 1 {
             do_gpu_self = 1
         } else if arg_eq(ap, an, ptr_of(F_SM90_INFO), F_SM90_INFO.len) == 1 {
@@ -1634,17 +1647,17 @@ fn main() cap(io) -> i64 =
                 if arg_eq(ptr_of(cli_arg), vn, ptr_of(V_PD_PREFILL), V_PD_PREFILL.len) == 1 { pd_role = 1 }
                 else if arg_eq(ptr_of(cli_arg), vn, ptr_of(V_PD_DECODE), V_PD_DECODE.len) == 1 { pd_role = 2 }
             }
-        } else if arg_eq(ap, an, ptr_of(F_PROMPT), F_PROMPT.len) == 1 {
+        } else if arg_eq(ap, an, ptr_of(F_PROMPT), F_PROMPT.len) == 1 or arg_eq(ap, an, ptr_of(F_P_SHORT), F_P_SHORT.len) == 1 {
             ai = ai + 1
             let vl: i64 = sys_argv_copy(ai, cli_prompt, 2000)
             if vl > 0 { p_len = u64(vl) }
         } else if arg_eq(ap, an, ptr_of(F_CHAT), F_CHAT.len) == 1 {
             use_chat = 1
-        } else if arg_eq(ap, an, ptr_of(F_MAXNEW), F_MAXNEW.len) == 1 {
+        } else if arg_eq(ap, an, ptr_of(F_MAXNEW), F_MAXNEW.len) == 1 or arg_eq(ap, an, ptr_of(F_N_SHORT), F_N_SHORT.len) == 1 {
             ai = ai + 1
             let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
             if vl > 0 { max_new = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
-        } else if arg_eq(ap, an, ptr_of(F_THREADS), F_THREADS.len) == 1 {
+        } else if arg_eq(ap, an, ptr_of(F_THREADS), F_THREADS.len) == 1 or arg_eq(ap, an, ptr_of(F_T_SHORT), F_T_SHORT.len) == 1 {
             ai = ai + 1
             let vl: i64 = sys_argv_copy(ai, cli_arg, 64)
             if vl > 0 { n_threads = parse_u64_buf(ptr_of(cli_arg), u64(vl)) }
@@ -1758,7 +1771,9 @@ fn main() cap(io) -> i64 =
     let t_loaded: u64 = now_ns()
     let cold_ms_x100: u64 = (t_loaded - t_prog0) / 10000
 
-    _ = io_put_bytes(ptr_of(S_LOAD), S_LOAD.len); _ = io_put_u64(m_cfg[1])
+    _ = io_put_bytes(ptr_of(S_LOAD), S_LOAD.len)
+    _ = io_put_bytes(gguf_arch_name_ptr(), gguf_arch_name_len())
+    _ = io_put_bytes(ptr_of(S_ARCH_ID), S_ARCH_ID.len); _ = io_put_u64(m_cfg[1])
     _ = io_put_bytes(ptr_of(S_DIM), S_DIM.len); _ = io_put_u64(m_cfg[2])
     _ = io_put_bytes(ptr_of(S_HID), S_HID.len); _ = io_put_u64(m_cfg[3])
     _ = io_put_bytes(ptr_of(S_LAY), S_LAY.len); _ = io_put_u64(m_cfg[4])

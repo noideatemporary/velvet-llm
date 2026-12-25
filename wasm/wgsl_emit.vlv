@@ -3,26 +3,34 @@
 // (`wasm/wgsl_emit.vlv` -> `build/wgsl_emit`)
 // ---------------------------------------------------------------------------
 // 100% Pure Velvet — ZERO hand-written .wgsl files, ZERO Python, ZERO JS!
-// Programmatically emits 12 spec-compliant WebGPU 1.0 WGSL compute shaders
-// matching our verified Vulkan SPIR-V 1.3 & PTX 8.0 LLM kernel mathematics:
+// Programmatically emits 19 spec-compliant WebGPU 1.0 WGSL compute shaders
+// for 100% GPU-resident end-to-end Transformer inference in Chrome (single
+// command encoder per token, 16B uniform write + 8B argmax readback):
 //   0. wgsl_rmsnorm        (@workgroup_size(64))  — 1-pass RMSNorm
 //   1. wgsl_rope           (@workgroup_size(64))  — NeoX & Interleaved RoPE
-//   2. wgsl_swiglu         (@workgroup_size(64))  — SiLU(gate) * up
+//   2. wgsl_swiglu         (@workgroup_size(64))  — In-place SiLU(gate) * up
 //   3. wgsl_residual_add   (@workgroup_size(64))  — y[i] += x[i]
 //   4. wgsl_vec_add_off    (@workgroup_size(64))  — y[i] += x[x_off + i]
 //   5. wgsl_q8_0_gemv      (@workgroup_size(64))  — GGUF 34B-block Q8_0 GEMV
 //   6. wgsl_q4_0_gemv      (@workgroup_size(64))  — GGUF 18B-block Q4_0 GEMV
 //   7. wgsl_q4_k_gemv      (@workgroup_size(64))  — GGUF 144B-sb Q4_K GEMV
 //   8. wgsl_q6_k_gemv      (@workgroup_size(64))  — GGUF 210B-sb Q6_K GEMV
-//   9. wgsl_kv_scatter     (@workgroup_size(64))  — Layer-offset KV scatter
-//  10. wgsl_gqa_attention  (@workgroup_size(64))  — Online-softmax GQA Attn
-//  11. wgsl_argmax         (@workgroup_size(256)) — Parallel vocab argmax
+//   9. wgsl_f16_gemv       (@workgroup_size(64))  — GGUF F16 GEMV
+//  10. wgsl_f32_gemv       (@workgroup_size(64))  — GGUF F32 GEMV
+//  11. wgsl_embed_q8_0     (@workgroup_size(64))  — GPU Q8_0 token embed
+//  12. wgsl_embed_q4_0     (@workgroup_size(64))  — GPU Q4_0 token embed
+//  13. wgsl_embed_q6_k     (@workgroup_size(64))  — GPU Q6_K token embed
+//  14. wgsl_embed_f16      (@workgroup_size(64))  — GPU F16 token embed
+//  15. wgsl_embed_f32      (@workgroup_size(64))  — GPU F32 token embed
+//  16. wgsl_kv_scatter     (@workgroup_size(64))  — Layer-offset KV scatter
+//  17. wgsl_gqa_attention  (@workgroup_size(64))  — Online-softmax GQA Attn
+//  18. wgsl_argmax         (@workgroup_size(256)) — Parallel vocab argmax
 //
 // CLI:
-//   wgsl_emit --selftest          Validate all 12 shaders & print size table
-//   wgsl_emit -o <file.wgsl>      Write full 12-shader WGSL bundle to file
+//   wgsl_emit --selftest          Validate all 19 shaders & print size table
+//   wgsl_emit -o <file.wgsl>      Write full 19-shader WGSL bundle to file
 //   wgsl_emit --shader <name>     Emit a single standalone WGSL shader to stdout
-//   wgsl_emit                     Emit full 12-shader WGSL bundle to stdout
+//   wgsl_emit                     Emit full 19-shader WGSL bundle to stdout
 // ===========================================================================
 
 include "std/linux.vlv"
@@ -36,6 +44,8 @@ state w_arg:      [u8; 512].align(64)
 state w_out_path: [u8; 512].align(64)
 state w_sh_arg:   [u8; 128].align(64)
 
+const N_SHADERS: u64 = 19
+
 // Shader names
 const SN_0:  [u8] = "wgsl_rmsnorm"
 const SN_1:  [u8] = "wgsl_rope"
@@ -46,15 +56,21 @@ const SN_5:  [u8] = "wgsl_q8_0_gemv"
 const SN_6:  [u8] = "wgsl_q4_0_gemv"
 const SN_7:  [u8] = "wgsl_q4_k_gemv"
 const SN_8:  [u8] = "wgsl_q6_k_gemv"
-const SN_9:  [u8] = "wgsl_kv_scatter"
-const SN_10: [u8] = "wgsl_gqa_attention"
-const SN_11: [u8] = "wgsl_argmax"
+const SN_9:  [u8] = "wgsl_f16_gemv"
+const SN_10: [u8] = "wgsl_f32_gemv"
+const SN_11: [u8] = "wgsl_embed_q8_0"
+const SN_12: [u8] = "wgsl_embed_q4_0"
+const SN_13: [u8] = "wgsl_embed_q6_k"
+const SN_14: [u8] = "wgsl_embed_f16"
+const SN_15: [u8] = "wgsl_embed_f32"
+const SN_16: [u8] = "wgsl_kv_scatter"
+const SN_17: [u8] = "wgsl_gqa_attention"
+const SN_18: [u8] = "wgsl_argmax"
 
 // Validation needles
 const NEED_COMPUTE: [u8] = "@compute"
 const NEED_WGS:     [u8] = "@workgroup_size("
 const NEED_BIND:    [u8] = "@group(0) @binding("
-const NEED_FN_PFX:  [u8] = "fn "
 
 // CLI flags
 const FL_SELFTEST: [u8] = "--selftest"
@@ -149,26 +165,43 @@ fn we_params_uniform(idx: u64) cap(io) -> u64 =
     _ = we_u32(idx)
     we_ln(ptr_of(l2), l2.len)
 
-// Helper: exact byte/u16/f16 readers over `w_buf: array<u32>` (zero extensions required!)
+// Shared 16-byte dynamic per-token step uniform (`tok_id`, `pos`, `seq_len`, `pad`)
+// Updated ONCE per token before submitting the single GPUCommandEncoder!
+fn we_step_uniform(idx: u64) cap(io) -> u64 =
+    let l0: [u8] = "struct Step { tok_id: u32, pos: u32, seq_len: u32, pad: u32 };"
+    let l1: [u8] = "@group(0) @binding("
+    let l2: [u8] = ") var<uniform> step: Step;"
+    _ = we_ln(ptr_of(l0), l0.len)
+    _ = we_puts(ptr_of(l1), l1.len)
+    _ = we_u32(idx)
+    we_ln(ptr_of(l2), l2.len)
+
+// Helper: exact byte/u16/u32(2B-aligned)/f16 readers over `w_buf: array<u32>` (zero extensions!)
 fn we_emit_u32_pack_helpers() cap(io) -> u64 =
-    let h0: [u8] = "fn read_u8(boff: u32) -> u32 {"
-    let h1: [u8] = "    let w: u32 = w_buf[boff >> 2u];"
-    let h2: [u8] = "    return (w >> ((boff & 3u) << 3u)) & 0xFFu;"
-    let h3: [u8] = "}"
-    let h4: [u8] = "fn read_u16(boff: u32) -> u32 {"
-    let h5: [u8] = "    let w: u32 = w_buf[boff >> 2u];"
-    let h6: [u8] = "    return (w >> ((boff & 2u) << 3u)) & 0xFFFFu;"
-    let h7: [u8] = "}"
-    let h8: [u8] = "fn read_f16(boff: u32) -> f32 {"
-    let h9: [u8] = "    return unpack2x16float(read_u16(boff)).x;"
-    let h10: [u8] = "}"
-    let h11: [u8] = "fn i8_to_f32(b: u32) -> f32 {"
-    let h12: [u8] = "    return f32(i32(b) - i32((b & 128u) << 1u));"
-    let h13: [u8] = "}"
+    let h0:  [u8] = "fn read_u8(boff: u32) -> u32 {"
+    let h1:  [u8] = "    let w: u32 = w_buf[boff >> 2u];"
+    let h2:  [u8] = "    return (w >> ((boff & 3u) << 3u)) & 0xFFu;"
+    let h3:  [u8] = "}"
+    let h4:  [u8] = "fn read_u16(boff: u32) -> u32 {"
+    let h5:  [u8] = "    let w: u32 = w_buf[boff >> 2u];"
+    let h6:  [u8] = "    return (w >> ((boff & 2u) << 3u)) & 0xFFFFu;"
+    let h7:  [u8] = "}"
+    let h8:  [u8] = "fn read_u32_2(boff: u32) -> u32 {"
+    let h9:  [u8] = "    let idx: u32 = boff >> 2u;"
+    let h10: [u8] = "    if ((boff & 2u) == 0u) { return w_buf[idx]; }"
+    let h11: [u8] = "    return (w_buf[idx] >> 16u) | (w_buf[idx + 1u] << 16u);"
+    let h12: [u8] = "}"
+    let h13: [u8] = "fn read_f16(boff: u32) -> f32 {"
+    let h14: [u8] = "    return unpack2x16float(read_u16(boff)).x;"
+    let h15: [u8] = "}"
+    let h16: [u8] = "fn i8_to_f32(b: u32) -> f32 {"
+    let h17: [u8] = "    return f32(i32(b) - i32((b & 128u) << 1u));"
+    let h18: [u8] = "}"
     _ = we_ln(ptr_of(h0), h0.len); _ = we_ln(ptr_of(h1), h1.len); _ = we_ln(ptr_of(h2), h2.len); _ = we_ln(ptr_of(h3), h3.len)
     _ = we_ln(ptr_of(h4), h4.len); _ = we_ln(ptr_of(h5), h5.len); _ = we_ln(ptr_of(h6), h6.len); _ = we_ln(ptr_of(h7), h7.len)
-    _ = we_ln(ptr_of(h8), h8.len); _ = we_ln(ptr_of(h9), h9.len); _ = we_ln(ptr_of(h10), h10.len)
-    _ = we_ln(ptr_of(h11), h11.len); _ = we_ln(ptr_of(h12), h12.len); _ = we_ln(ptr_of(h13), h13.len)
+    _ = we_ln(ptr_of(h8), h8.len); _ = we_ln(ptr_of(h9), h9.len); _ = we_ln(ptr_of(h10), h10.len); _ = we_ln(ptr_of(h11), h11.len); _ = we_ln(ptr_of(h12), h12.len)
+    _ = we_ln(ptr_of(h13), h13.len); _ = we_ln(ptr_of(h14), h14.len); _ = we_ln(ptr_of(h15), h15.len)
+    _ = we_ln(ptr_of(h16), h16.len); _ = we_ln(ptr_of(h17), h17.len); _ = we_ln(ptr_of(h18), h18.len)
     0
 
 // Helper: uniform-control-flow 64-thread workgroup sum reduction in `smem[0..64)`
@@ -185,7 +218,7 @@ fn we_emit_reduce64() cap(io) -> u64 =
     we_ln(ptr_of(r4), r4.len)
 
 // ---------------------------------------------------------------------------
-// 2. Individual WGSL Compute Shader Generators (0..11)
+// 2. Individual WGSL Compute Shader Generators (0..18)
 // ---------------------------------------------------------------------------
 
 // 0. wgsl_rmsnorm: p0=dim, p1=eps_bits, p2=w_off
@@ -228,7 +261,7 @@ fn emit_wgsl_rmsnorm() cap(io) -> u64 =
     _ = we_ln(ptr_of(b17), b17.len); _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len)
     0
 
-// 1. wgsl_rope: p0=head_dim, p1=pos, p2=sin_base, p3=mode (0=NeoX, 1=Interleaved)
+// 1. wgsl_rope: p0=head_dim, p1=sin_base, p2=mode (0=NeoX, 1=Interleaved); step.pos
 fn emit_wgsl_rope() cap(io) -> u64 =
     let tf: [u8] = "f32"
     let n0: [u8] = "x_buf"
@@ -236,12 +269,13 @@ fn emit_wgsl_rope() cap(io) -> u64 =
     _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
     _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tf), tf.len)
     _ = we_params_uniform(2)
+    _ = we_step_uniform(3)
     let b0: [u8] = "@compute @workgroup_size(64)"
     let b1: [u8] = "fn wgsl_rope(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
     let b2: [u8] = "    let hd: u32 = params.p0;"
-    let b3: [u8] = "    let pos: u32 = params.p1;"
-    let b4: [u8] = "    let sin_base: u32 = params.p2;"
-    let b5: [u8] = "    let mode: u32 = params.p3;"
+    let b3: [u8] = "    let pos: u32 = step.pos;"
+    let b4: [u8] = "    let sin_base: u32 = params.p1;"
+    let b5: [u8] = "    let mode: u32 = params.p2;"
     let b6: [u8] = "    let half: u32 = hd >> 1u;"
     let b7: [u8] = "    let d: u32 = gid.x;"
     let b8: [u8] = "    if (d >= half) { return; }"
@@ -266,16 +300,14 @@ fn emit_wgsl_rope() cap(io) -> u64 =
     _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len); _ = we_ln(ptr_of(b20), b20.len)
     0
 
-// 2. wgsl_swiglu: p0=n
+// 2. wgsl_swiglu: in-place gate[i] = silu(gate[i]) * up[i] (ZERO buffer aliasing!); p0=n
 fn emit_wgsl_swiglu() cap(io) -> u64 =
     let tf: [u8] = "f32"
-    let n0: [u8] = "out_buf"
-    let n1: [u8] = "gate_buf"
-    let n2: [u8] = "up_buf"
+    let n0: [u8] = "gate_buf"
+    let n1: [u8] = "up_buf"
     _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
     _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tf), tf.len)
-    _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
-    _ = we_params_uniform(3)
+    _ = we_params_uniform(2)
     let b0: [u8] = "@compute @workgroup_size(64)"
     let b1: [u8] = "fn wgsl_swiglu(@builtin(global_invocation_id) gid: vec3<u32>) {"
     let b2: [u8] = "    let idx: u32 = gid.x;"
@@ -283,7 +315,7 @@ fn emit_wgsl_swiglu() cap(io) -> u64 =
     let b4: [u8] = "    let g: f32 = gate_buf[idx];"
     let b5: [u8] = "    let u: f32 = up_buf[idx];"
     let b6: [u8] = "    let silu: f32 = g / (1.0 + exp(-g));"
-    let b7: [u8] = "    out_buf[idx] = silu * u;"
+    let b7: [u8] = "    gate_buf[idx] = silu * u;"
     let b8: [u8] = "}"
     _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
     _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
@@ -327,7 +359,7 @@ fn emit_wgsl_vec_add_off() cap(io) -> u64 =
     0
 
 // 5. wgsl_q8_0_gemv: GGUF 34B-block Q8_0 GEMV (1 WG = 64 threads per output row)
-//    p0=nb (K/32), p1=w_byte_off, p2=n_rows
+//    p0=nb (K/32), p1=w_byte_off, p2=n_rows, p3=grid_x, p4=out_row_off
 fn emit_wgsl_q8_0_gemv() cap(io) -> u64 =
     let tf: [u8] = "f32"
     let tu: [u8] = "u32"
@@ -339,29 +371,30 @@ fn emit_wgsl_q8_0_gemv() cap(io) -> u64 =
     _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
     _ = we_params_uniform(3)
     _ = we_emit_u32_pack_helpers()
-    let b0: [u8] = "var<workgroup> smem: array<f32, 64>;"
-    let b1: [u8] = "@compute @workgroup_size(64)"
-    let b2: [u8] = "fn wgsl_q8_0_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
-    let b3: [u8] = "    let tid: u32 = lid.x;"
-    let b4: [u8] = "    let row: u32 = wid.x;"
-    let b5: [u8] = "    let nb: u32 = params.p0;"
-    let b6: [u8] = "    let w_off: u32 = params.p1;"
-    let b7: [u8] = "    var acc: f32 = 0.0;"
-    let b8: [u8] = "    let row_base: u32 = w_off + row * nb * 34u;"
-    let b9: [u8] = "    let g: u32 = tid & 7u;"
-    let b10: [u8] = "    let g4: u32 = g << 2u;"
-    let b11: [u8] = "    for (var b: u32 = tid >> 3u; b < nb; b = b + 8u) {"
-    let b12: [u8] = "        let boff: u32 = row_base + b * 34u;"
-    let b13: [u8] = "        let d_sc: f32 = read_f16(boff);"
-    let b14: [u8] = "        let qoff: u32 = boff + 2u + g4;"
-    let b15: [u8] = "        let xb: u32 = (b << 5u) + g4;"
-    let b16: [u8] = "        var bs: f32 = i8_to_f32(read_u8(qoff)) * x_buf[xb];"
-    let b17: [u8] = "        bs = fma(i8_to_f32(read_u8(qoff + 1u)), x_buf[xb + 1u], bs);"
-    let b18: [u8] = "        bs = fma(i8_to_f32(read_u8(qoff + 2u)), x_buf[xb + 2u], bs);"
-    let b19: [u8] = "        bs = fma(i8_to_f32(read_u8(qoff + 3u)), x_buf[xb + 3u], bs);"
-    let b20: [u8] = "        acc = fma(d_sc, bs, acc);"
-    let b21: [u8] = "    }"
-    let b22: [u8] = "    smem[tid] = acc;"
+    let b0:  [u8] = "var<workgroup> smem: array<f32, 64>;"
+    let b1:  [u8] = "@compute @workgroup_size(64)"
+    let b2:  [u8] = "fn wgsl_q8_0_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b3:  [u8] = "    let row: u32 = wid.y * params.p3 + wid.x;"
+    let b4:  [u8] = "    if (row >= params.p2) { return; }"
+    let b5:  [u8] = "    let tid: u32 = lid.x;"
+    let b6:  [u8] = "    let nb: u32 = params.p0;"
+    let b7:  [u8] = "    let w_off: u32 = params.p1;"
+    let b8:  [u8] = "    var acc: f32 = 0.0;"
+    let b9:  [u8] = "    let row_base: u32 = w_off + row * nb * 34u;"
+    let b10: [u8] = "    let g: u32 = tid & 7u;"
+    let b11: [u8] = "    let g4: u32 = g << 2u;"
+    let b12: [u8] = "    for (var b: u32 = tid >> 3u; b < nb; b = b + 8u) {"
+    let b13: [u8] = "        let boff: u32 = row_base + b * 34u;"
+    let b14: [u8] = "        let d_sc: f32 = read_f16(boff);"
+    let b15: [u8] = "        let pk: u32 = read_u32_2(boff + 2u + g4);"
+    let b16: [u8] = "        let xb: u32 = (b << 5u) + g4;"
+    let b17: [u8] = "        var bs: f32 = i8_to_f32(pk & 0xFFu) * x_buf[xb];"
+    let b18: [u8] = "        bs = fma(i8_to_f32((pk >> 8u) & 0xFFu), x_buf[xb + 1u], bs);"
+    let b19: [u8] = "        bs = fma(i8_to_f32((pk >> 16u) & 0xFFu), x_buf[xb + 2u], bs);"
+    let b20: [u8] = "        bs = fma(i8_to_f32(pk >> 24u), x_buf[xb + 3u], bs);"
+    let b21: [u8] = "        acc = fma(d_sc, bs, acc);"
+    let b22: [u8] = "    }"
+    let b23: [u8] = "    smem[tid] = acc;"
     _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
     _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
     _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
@@ -369,15 +402,15 @@ fn emit_wgsl_q8_0_gemv() cap(io) -> u64 =
     _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
     _ = we_ln(ptr_of(b15), b15.len); _ = we_ln(ptr_of(b16), b16.len); _ = we_ln(ptr_of(b17), b17.len)
     _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len); _ = we_ln(ptr_of(b20), b20.len)
-    _ = we_ln(ptr_of(b21), b21.len); _ = we_ln(ptr_of(b22), b22.len)
+    _ = we_ln(ptr_of(b21), b21.len); _ = we_ln(ptr_of(b22), b22.len); _ = we_ln(ptr_of(b23), b23.len)
     _ = we_emit_reduce64()
-    let b23: [u8] = "    if (tid == 0u && row < params.p2) { y_buf[row] = smem[0u]; }"
-    let b24: [u8] = "}"
-    _ = we_ln(ptr_of(b23), b23.len); _ = we_ln(ptr_of(b24), b24.len)
+    let b24: [u8] = "    if (tid == 0u) { y_buf[params.p4 + row] = smem[0u]; }"
+    let b25: [u8] = "}"
+    _ = we_ln(ptr_of(b24), b24.len); _ = we_ln(ptr_of(b25), b25.len)
     0
 
 // 6. wgsl_q4_0_gemv: GGUF 18B-block Q4_0 GEMV (1 WG = 64 threads per output row)
-//    p0=nb (K/32), p1=w_byte_off, p2=n_rows
+//    p0=nb (K/32), p1=w_byte_off, p2=n_rows, p3=grid_x, p4=out_row_off
 fn emit_wgsl_q4_0_gemv() cap(io) -> u64 =
     let tf: [u8] = "f32"
     let tu: [u8] = "u32"
@@ -389,159 +422,33 @@ fn emit_wgsl_q4_0_gemv() cap(io) -> u64 =
     _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
     _ = we_params_uniform(3)
     _ = we_emit_u32_pack_helpers()
-    let b0: [u8] = "var<workgroup> smem: array<f32, 64>;"
-    let b1: [u8] = "@compute @workgroup_size(64)"
-    let b2: [u8] = "fn wgsl_q4_0_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
-    let b3: [u8] = "    let tid: u32 = lid.x;"
-    let b4: [u8] = "    let row: u32 = wid.x;"
-    let b5: [u8] = "    let nb: u32 = params.p0;"
-    let b6: [u8] = "    let w_off: u32 = params.p1;"
-    let b7: [u8] = "    var acc: f32 = 0.0;"
-    let b8: [u8] = "    let row_base: u32 = w_off + row * nb * 18u;"
-    let b9: [u8] = "    let g: u32 = tid & 3u;"
-    let b10: [u8] = "    let g4: u32 = g << 2u;"
-    let b11: [u8] = "    for (var b: u32 = tid >> 2u; b < nb; b = b + 16u) {"
-    let b12: [u8] = "        let boff: u32 = row_base + b * 18u;"
-    let b13: [u8] = "        let d_sc: f32 = read_f16(boff);"
-    let b14: [u8] = "        let xlo: u32 = (b << 5u) + g4;"
-    let b15: [u8] = "        let xhi: u32 = xlo + 16u;"
-    let b16: [u8] = "        var bs: f32 = 0.0;"
-    let b17: [u8] = "        for (var k: u32 = 0u; k < 4u; k = k + 1u) {"
-    let b18: [u8] = "            let pk: u32 = read_u8(boff + 2u + g4 + k);"
-    let b19: [u8] = "            let qlo: f32 = f32(i32(pk & 15u) - 8i);"
-    let b20: [u8] = "            let qhi: f32 = f32(i32((pk >> 4u) & 15u) - 8i);"
-    let b21: [u8] = "            bs = fma(qlo, x_buf[xlo + k], bs);"
-    let b22: [u8] = "            bs = fma(qhi, x_buf[xhi + k], bs);"
-    let b23: [u8] = "        }"
-    let b24: [u8] = "        acc = fma(d_sc, bs, acc);"
-    let b25: [u8] = "    }"
-    let b26: [u8] = "    smem[tid] = acc;"
-    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
-    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
-    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
-    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
-    _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
-    _ = we_ln(ptr_of(b15), b15.len); _ = we_ln(ptr_of(b16), b16.len); _ = we_ln(ptr_of(b17), b17.len)
-    _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len); _ = we_ln(ptr_of(b20), b20.len)
-    _ = we_ln(ptr_of(b21), b21.len); _ = we_ln(ptr_of(b22), b22.len); _ = we_ln(ptr_of(b23), b23.len)
-    _ = we_ln(ptr_of(b24), b24.len); _ = we_ln(ptr_of(b25), b25.len); _ = we_ln(ptr_of(b26), b26.len)
-    _ = we_emit_reduce64()
-    let b27: [u8] = "    if (tid == 0u && row < params.p2) { y_buf[row] = smem[0u]; }"
-    let b28: [u8] = "}"
-    _ = we_ln(ptr_of(b27), b27.len); _ = we_ln(ptr_of(b28), b28.len)
-    0
-
-// 7. wgsl_q4_k_gemv: GGUF 144B-superblock Q4_K GEMV (1 WG = 64 threads per output row)
-//    p0=n_sb (K/256), p1=w_byte_off, p2=n_rows
-fn emit_wgsl_q4_k_gemv() cap(io) -> u64 =
-    let tf: [u8] = "f32"
-    let tu: [u8] = "u32"
-    let n0: [u8] = "y_buf"
-    let n1: [u8] = "w_buf"
-    let n2: [u8] = "x_buf"
-    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
-    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
-    _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
-    _ = we_params_uniform(3)
-    _ = we_emit_u32_pack_helpers()
-    let b0: [u8] = "var<workgroup> smem: array<f32, 64>;"
-    let b1: [u8] = "@compute @workgroup_size(64)"
-    let b2: [u8] = "fn wgsl_q4_k_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
-    let b3: [u8] = "    let tid: u32 = lid.x;"
-    let b4: [u8] = "    let row: u32 = wid.x;"
-    let b5: [u8] = "    let n_sb: u32 = params.p0;"
-    let b6: [u8] = "    let w_off: u32 = params.p1;"
-    let b7: [u8] = "    let sb_idx: u32 = tid >> 3u;"
-    let b8: [u8] = "    let g: u32 = tid & 7u;"
-    let b9: [u8] = "    let c: u32 = sb_idx >> 1u;"
-    let b10: [u8] = "    let hi: u32 = sb_idx & 1u;"
-    let b11: [u8] = "    let j: u32 = sb_idx & 3u;"
-    let b12: [u8] = "    let is_hi4: u32 = sb_idx >> 2u;"
-    let b13: [u8] = "    var acc: f32 = 0.0;"
-    let b14: [u8] = "    let row_base: u32 = w_off + row * n_sb * 144u;"
-    let b15: [u8] = "    for (var sb: u32 = 0u; sb < n_sb; sb = sb + 1u) {"
-    let b16: [u8] = "        let boff: u32 = row_base + sb * 144u;"
-    let b17: [u8] = "        let d_sc: f32 = read_f16(boff);"
-    let b18: [u8] = "        let dmin_sc: f32 = read_f16(boff + 2u);"
-    let b19: [u8] = "        let b0: u32 = read_u8(boff + 4u + j);"
-    let b20: [u8] = "        let b1: u32 = read_u8(boff + 8u + j);"
-    let b21: [u8] = "        let b2: u32 = read_u8(boff + 12u + j);"
-    let b22: [u8] = "        let sc_u: u32 = select(b0 & 63u, (b2 & 15u) | ((b0 >> 6u) << 4u), is_hi4 != 0u);"
-    let b23: [u8] = "        let mn_u: u32 = select(b1 & 63u, (b2 >> 4u) | ((b1 >> 6u) << 4u), is_hi4 != 0u);"
-    let b24: [u8] = "        let d_eff: f32 = d_sc * f32(sc_u);"
-    let b25: [u8] = "        let m_eff: f32 = dmin_sc * f32(mn_u);"
-    let b26: [u8] = "        let xb: u32 = (sb << 8u) + (sb_idx << 5u) + (g << 2u);"
-    let b27: [u8] = "        let qs_base: u32 = boff + 16u + (c << 5u) + (g << 2u);"
-    let b28: [u8] = "        var sq: f32 = 0.0;"
-    let b29: [u8] = "        var sx: f32 = 0.0;"
-    let b30: [u8] = "        for (var k: u32 = 0u; k < 4u; k = k + 1u) {"
-    let b31: [u8] = "            let qb: u32 = (read_u8(qs_base + k) >> (hi << 2u)) & 15u;"
-    let b32: [u8] = "            let xv: f32 = x_buf[xb + k];"
-    let b33: [u8] = "            sq = fma(f32(qb), xv, sq);"
-    let b34: [u8] = "            sx = sx + xv;"
-    let b35: [u8] = "        }"
-    let b36: [u8] = "        acc = acc + (d_eff * sq - m_eff * sx);"
-    let b37: [u8] = "    }"
-    let b38: [u8] = "    smem[tid] = acc;"
-    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
-    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
-    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
-    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
-    _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
-    _ = we_ln(ptr_of(b15), b15.len); _ = we_ln(ptr_of(b16), b16.len); _ = we_ln(ptr_of(b17), b17.len)
-    _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len); _ = we_ln(ptr_of(b20), b20.len)
-    _ = we_ln(ptr_of(b21), b21.len); _ = we_ln(ptr_of(b22), b22.len); _ = we_ln(ptr_of(b23), b23.len)
-    _ = we_ln(ptr_of(b24), b24.len); _ = we_ln(ptr_of(b25), b25.len); _ = we_ln(ptr_of(b26), b26.len)
-    _ = we_ln(ptr_of(b27), b27.len); _ = we_ln(ptr_of(b28), b28.len); _ = we_ln(ptr_of(b29), b29.len)
-    _ = we_ln(ptr_of(b30), b30.len); _ = we_ln(ptr_of(b31), b31.len); _ = we_ln(ptr_of(b32), b32.len)
-    _ = we_ln(ptr_of(b33), b33.len); _ = we_ln(ptr_of(b34), b34.len); _ = we_ln(ptr_of(b35), b35.len)
-    _ = we_ln(ptr_of(b36), b36.len); _ = we_ln(ptr_of(b37), b37.len); _ = we_ln(ptr_of(b38), b38.len)
-    _ = we_emit_reduce64()
-    let b39: [u8] = "    if (tid == 0u && row < params.p2) { y_buf[row] = smem[0u]; }"
-    let b40: [u8] = "}"
-    _ = we_ln(ptr_of(b39), b39.len); _ = we_ln(ptr_of(b40), b40.len)
-    0
-
-// 8. wgsl_q6_k_gemv: GGUF 210B-superblock Q6_K GEMV (1 WG = 64 threads per output row)
-//    p0=n_sb (K/256), p1=w_byte_off, p2=n_rows
-fn emit_wgsl_q6_k_gemv() cap(io) -> u64 =
-    let tf: [u8] = "f32"
-    let tu: [u8] = "u32"
-    let n0: [u8] = "y_buf"
-    let n1: [u8] = "w_buf"
-    let n2: [u8] = "x_buf"
-    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
-    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
-    _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
-    _ = we_params_uniform(3)
-    _ = we_emit_u32_pack_helpers()
-    let b0: [u8] = "var<workgroup> smem: array<f32, 64>;"
-    let b1: [u8] = "@compute @workgroup_size(64)"
-    let b2: [u8] = "fn wgsl_q6_k_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
-    let b3: [u8] = "    let tid: u32 = lid.x;"
-    let b4: [u8] = "    let row: u32 = wid.x;"
-    let b5: [u8] = "    let n_sb: u32 = params.p0;"
-    let b6: [u8] = "    let w_off: u32 = params.p1;"
-    let b7: [u8] = "    let blk32: u32 = tid >> 5u;"
-    let b8: [u8] = "    let l: u32 = tid & 31u;"
-    let b9: [u8] = "    var acc: f32 = 0.0;"
-    let b10: [u8] = "    let row_base: u32 = w_off + row * n_sb * 210u;"
-    let b11: [u8] = "    for (var sb: u32 = 0u; sb < n_sb; sb = sb + 1u) {"
-    let b12: [u8] = "        let boff: u32 = row_base + sb * 210u;"
-    let b13: [u8] = "        let d_sc: f32 = read_f16(boff + 208u);"
-    let b14: [u8] = "        for (var qtr: u32 = 0u; qtr < 4u; qtr = qtr + 1u) {"
-    let b15: [u8] = "            let half_i: u32 = qtr >> 1u;"
-    let b16: [u8] = "            let hi_nib: u32 = qtr & 1u;"
-    let b17: [u8] = "            let b_ql: u32 = read_u8(boff + (half_i << 6u) + tid);"
-    let b18: [u8] = "            let ql_nib: u32 = (b_ql >> (hi_nib << 2u)) & 15u;"
-    let b19: [u8] = "            let b_qh: u32 = read_u8(boff + 128u + (half_i << 5u) + l);"
-    let b20: [u8] = "            let qh_2b: u32 = (b_qh >> ((hi_nib << 2u) + (blk32 << 1u))) & 3u;"
-    let b21: [u8] = "            let p_sc: u32 = boff + 192u + (half_i << 3u) + (hi_nib << 2u) + (blk32 << 1u) + (l >> 4u);"
-    let b22: [u8] = "            let fsc: f32 = i8_to_f32(read_u8(p_sc));"
-    let b23: [u8] = "            let qv: f32 = f32(i32(ql_nib | (qh_2b << 4u)) - 32i);"
-    let b24: [u8] = "            let x_idx: u32 = (sb << 8u) + (half_i << 7u) + (hi_nib << 6u) + tid;"
-    let b25: [u8] = "            acc = fma(d_sc * fsc * qv, x_buf[x_idx], acc);"
-    let b26: [u8] = "        }"
+    let b0:  [u8] = "var<workgroup> smem: array<f32, 64>;"
+    let b1:  [u8] = "@compute @workgroup_size(64)"
+    let b2:  [u8] = "fn wgsl_q4_0_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b3:  [u8] = "    let row: u32 = wid.y * params.p3 + wid.x;"
+    let b4:  [u8] = "    if (row >= params.p2) { return; }"
+    let b5:  [u8] = "    let tid: u32 = lid.x;"
+    let b6:  [u8] = "    let nb: u32 = params.p0;"
+    let b7:  [u8] = "    let w_off: u32 = params.p1;"
+    let b8:  [u8] = "    var acc: f32 = 0.0;"
+    let b9:  [u8] = "    let row_base: u32 = w_off + row * nb * 18u;"
+    let b10: [u8] = "    let g: u32 = tid & 3u;"
+    let b11: [u8] = "    let g4: u32 = g << 2u;"
+    let b12: [u8] = "    for (var b: u32 = tid >> 2u; b < nb; b = b + 16u) {"
+    let b13: [u8] = "        let boff: u32 = row_base + b * 18u;"
+    let b14: [u8] = "        let d_sc: f32 = read_f16(boff);"
+    let b15: [u8] = "        let pk: u32 = read_u32_2(boff + 2u + g4);"
+    let b16: [u8] = "        let xlo: u32 = (b << 5u) + g4;"
+    let b17: [u8] = "        let xhi: u32 = xlo + 16u;"
+    let b18: [u8] = "        var bs: f32 = f32(i32(pk & 15u) - 8i) * x_buf[xlo];"
+    let b19: [u8] = "        bs = fma(f32(i32((pk >> 4u) & 15u) - 8i), x_buf[xhi], bs);"
+    let b20: [u8] = "        bs = fma(f32(i32((pk >> 8u) & 15u) - 8i), x_buf[xlo + 1u], bs);"
+    let b21: [u8] = "        bs = fma(f32(i32((pk >> 12u) & 15u) - 8i), x_buf[xhi + 1u], bs);"
+    let b22: [u8] = "        bs = fma(f32(i32((pk >> 16u) & 15u) - 8i), x_buf[xlo + 2u], bs);"
+    let b23: [u8] = "        bs = fma(f32(i32((pk >> 20u) & 15u) - 8i), x_buf[xhi + 2u], bs);"
+    let b24: [u8] = "        bs = fma(f32(i32((pk >> 24u) & 15u) - 8i), x_buf[xlo + 3u], bs);"
+    let b25: [u8] = "        bs = fma(f32(i32((pk >> 28u) & 15u) - 8i), x_buf[xhi + 3u], bs);"
+    let b26: [u8] = "        acc = fma(d_sc, bs, acc);"
     let b27: [u8] = "    }"
     let b28: [u8] = "    smem[tid] = acc;"
     _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
@@ -555,12 +462,389 @@ fn emit_wgsl_q6_k_gemv() cap(io) -> u64 =
     _ = we_ln(ptr_of(b24), b24.len); _ = we_ln(ptr_of(b25), b25.len); _ = we_ln(ptr_of(b26), b26.len)
     _ = we_ln(ptr_of(b27), b27.len); _ = we_ln(ptr_of(b28), b28.len)
     _ = we_emit_reduce64()
-    let b29: [u8] = "    if (tid == 0u && row < params.p2) { y_buf[row] = smem[0u]; }"
+    let b29: [u8] = "    if (tid == 0u) { y_buf[params.p4 + row] = smem[0u]; }"
     let b30: [u8] = "}"
     _ = we_ln(ptr_of(b29), b29.len); _ = we_ln(ptr_of(b30), b30.len)
     0
 
-// 9. wgsl_kv_scatter: p0=pos, p1=head_dim, p2=n_kv, p3=lay_off (f32 elems)
+// 7. wgsl_q4_k_gemv: GGUF 144B-superblock Q4_K GEMV (1 WG = 64 threads per output row)
+//    p0=n_sb (K/256), p1=w_byte_off, p2=n_rows, p3=grid_x, p4=out_row_off
+fn emit_wgsl_q4_k_gemv() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let tu: [u8] = "u32"
+    let n0: [u8] = "y_buf"
+    let n1: [u8] = "w_buf"
+    let n2: [u8] = "x_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
+    _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
+    _ = we_params_uniform(3)
+    _ = we_emit_u32_pack_helpers()
+    let b0:  [u8] = "var<workgroup> smem: array<f32, 64>;"
+    let b1:  [u8] = "@compute @workgroup_size(64)"
+    let b2:  [u8] = "fn wgsl_q4_k_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b3:  [u8] = "    let row: u32 = wid.y * params.p3 + wid.x;"
+    let b4:  [u8] = "    if (row >= params.p2) { return; }"
+    let b5:  [u8] = "    let tid: u32 = lid.x;"
+    let b6:  [u8] = "    let n_sb: u32 = params.p0;"
+    let b7:  [u8] = "    let w_off: u32 = params.p1;"
+    let b8:  [u8] = "    let sb_idx: u32 = tid >> 3u;"
+    let b9:  [u8] = "    let g: u32 = tid & 7u;"
+    let b10: [u8] = "    let c: u32 = sb_idx >> 1u;"
+    let b11: [u8] = "    let hi: u32 = sb_idx & 1u;"
+    let b12: [u8] = "    let j: u32 = sb_idx & 3u;"
+    let b13: [u8] = "    let is_hi4: u32 = sb_idx >> 2u;"
+    let b14: [u8] = "    var acc: f32 = 0.0;"
+    let b15: [u8] = "    let row_base: u32 = w_off + row * n_sb * 144u;"
+    let b16: [u8] = "    for (var sb: u32 = 0u; sb < n_sb; sb = sb + 1u) {"
+    let b17: [u8] = "        let boff: u32 = row_base + sb * 144u;"
+    let b18: [u8] = "        let d_sc: f32 = read_f16(boff);"
+    let b19: [u8] = "        let dmin_sc: f32 = read_f16(boff + 2u);"
+    let b20: [u8] = "        let b0: u32 = read_u8(boff + 4u + j);"
+    let b21: [u8] = "        let b1: u32 = read_u8(boff + 8u + j);"
+    let b22: [u8] = "        let b2: u32 = read_u8(boff + 12u + j);"
+    let b23: [u8] = "        let sc_u: u32 = select(b0 & 63u, (b2 & 15u) | ((b0 >> 6u) << 4u), is_hi4 != 0u);"
+    let b24: [u8] = "        let mn_u: u32 = select(b1 & 63u, (b2 >> 4u) | ((b1 >> 6u) << 4u), is_hi4 != 0u);"
+    let b25: [u8] = "        let d_eff: f32 = d_sc * f32(sc_u);"
+    let b26: [u8] = "        let m_eff: f32 = dmin_sc * f32(mn_u);"
+    let b27: [u8] = "        let xb: u32 = (sb << 8u) + (sb_idx << 5u) + (g << 2u);"
+    let b28: [u8] = "        let qs_base: u32 = boff + 16u + (c << 5u) + (g << 2u);"
+    let b29: [u8] = "        var sq: f32 = 0.0;"
+    let b30: [u8] = "        var sx: f32 = 0.0;"
+    let b31: [u8] = "        for (var k: u32 = 0u; k < 4u; k = k + 1u) {"
+    let b32: [u8] = "            let qb: u32 = (read_u8(qs_base + k) >> (hi << 2u)) & 15u;"
+    let b33: [u8] = "            let xv: f32 = x_buf[xb + k];"
+    let b34: [u8] = "            sq = fma(f32(qb), xv, sq);"
+    let b35: [u8] = "            sx = sx + xv;"
+    let b36: [u8] = "        }"
+    let b37: [u8] = "        acc = acc + (d_eff * sq - m_eff * sx);"
+    let b38: [u8] = "    }"
+    let b39: [u8] = "    smem[tid] = acc;"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
+    _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
+    _ = we_ln(ptr_of(b15), b15.len); _ = we_ln(ptr_of(b16), b16.len); _ = we_ln(ptr_of(b17), b17.len)
+    _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len); _ = we_ln(ptr_of(b20), b20.len)
+    _ = we_ln(ptr_of(b21), b21.len); _ = we_ln(ptr_of(b22), b22.len); _ = we_ln(ptr_of(b23), b23.len)
+    _ = we_ln(ptr_of(b24), b24.len); _ = we_ln(ptr_of(b25), b25.len); _ = we_ln(ptr_of(b26), b26.len)
+    _ = we_ln(ptr_of(b27), b27.len); _ = we_ln(ptr_of(b28), b28.len); _ = we_ln(ptr_of(b29), b29.len)
+    _ = we_ln(ptr_of(b30), b30.len); _ = we_ln(ptr_of(b31), b31.len); _ = we_ln(ptr_of(b32), b32.len)
+    _ = we_ln(ptr_of(b33), b33.len); _ = we_ln(ptr_of(b34), b34.len); _ = we_ln(ptr_of(b35), b35.len)
+    _ = we_ln(ptr_of(b36), b36.len); _ = we_ln(ptr_of(b37), b37.len); _ = we_ln(ptr_of(b38), b38.len)
+    _ = we_ln(ptr_of(b39), b39.len)
+    _ = we_emit_reduce64()
+    let b40: [u8] = "    if (tid == 0u) { y_buf[params.p4 + row] = smem[0u]; }"
+    let b41: [u8] = "}"
+    _ = we_ln(ptr_of(b40), b40.len); _ = we_ln(ptr_of(b41), b41.len)
+    0
+
+// 8. wgsl_q6_k_gemv: GGUF 210B-superblock Q6_K GEMV (1 WG = 64 threads per output row)
+//    p0=n_sb (K/256), p1=w_byte_off, p2=n_rows, p3=grid_x, p4=out_row_off
+fn emit_wgsl_q6_k_gemv() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let tu: [u8] = "u32"
+    let n0: [u8] = "y_buf"
+    let n1: [u8] = "w_buf"
+    let n2: [u8] = "x_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
+    _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
+    _ = we_params_uniform(3)
+    _ = we_emit_u32_pack_helpers()
+    let b0:  [u8] = "var<workgroup> smem: array<f32, 64>;"
+    let b1:  [u8] = "@compute @workgroup_size(64)"
+    let b2:  [u8] = "fn wgsl_q6_k_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b3:  [u8] = "    let row: u32 = wid.y * params.p3 + wid.x;"
+    let b4:  [u8] = "    if (row >= params.p2) { return; }"
+    let b5:  [u8] = "    let tid: u32 = lid.x;"
+    let b6:  [u8] = "    let n_sb: u32 = params.p0;"
+    let b7:  [u8] = "    let w_off: u32 = params.p1;"
+    let b8:  [u8] = "    let blk32: u32 = tid >> 5u;"
+    let b9:  [u8] = "    let l: u32 = tid & 31u;"
+    let b10: [u8] = "    var acc: f32 = 0.0;"
+    let b11: [u8] = "    let row_base: u32 = w_off + row * n_sb * 210u;"
+    let b12: [u8] = "    for (var sb: u32 = 0u; sb < n_sb; sb = sb + 1u) {"
+    let b13: [u8] = "        let boff: u32 = row_base + sb * 210u;"
+    let b14: [u8] = "        let d_sc: f32 = read_f16(boff + 208u);"
+    let b15: [u8] = "        for (var qtr: u32 = 0u; qtr < 4u; qtr = qtr + 1u) {"
+    let b16: [u8] = "            let half_i: u32 = qtr >> 1u;"
+    let b17: [u8] = "            let hi_nib: u32 = qtr & 1u;"
+    let b18: [u8] = "            let b_ql: u32 = read_u8(boff + (half_i << 6u) + tid);"
+    let b19: [u8] = "            let ql_nib: u32 = (b_ql >> (hi_nib << 2u)) & 15u;"
+    let b20: [u8] = "            let b_qh: u32 = read_u8(boff + 128u + (half_i << 5u) + l);"
+    let b21: [u8] = "            let qh_2b: u32 = (b_qh >> ((hi_nib << 2u) + (blk32 << 1u))) & 3u;"
+    let b22: [u8] = "            let p_sc: u32 = boff + 192u + (half_i << 3u) + (hi_nib << 2u) + (blk32 << 1u) + (l >> 4u);"
+    let b23: [u8] = "            let fsc: f32 = i8_to_f32(read_u8(p_sc));"
+    let b24: [u8] = "            let qv: f32 = f32(i32(ql_nib | (qh_2b << 4u)) - 32i);"
+    let b25: [u8] = "            let x_idx: u32 = (sb << 8u) + (half_i << 7u) + (hi_nib << 6u) + tid;"
+    let b26: [u8] = "            acc = fma(d_sc * fsc * qv, x_buf[x_idx], acc);"
+    let b27: [u8] = "        }"
+    let b28: [u8] = "    }"
+    let b29: [u8] = "    smem[tid] = acc;"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
+    _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
+    _ = we_ln(ptr_of(b15), b15.len); _ = we_ln(ptr_of(b16), b16.len); _ = we_ln(ptr_of(b17), b17.len)
+    _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len); _ = we_ln(ptr_of(b20), b20.len)
+    _ = we_ln(ptr_of(b21), b21.len); _ = we_ln(ptr_of(b22), b22.len); _ = we_ln(ptr_of(b23), b23.len)
+    _ = we_ln(ptr_of(b24), b24.len); _ = we_ln(ptr_of(b25), b25.len); _ = we_ln(ptr_of(b26), b26.len)
+    _ = we_ln(ptr_of(b27), b27.len); _ = we_ln(ptr_of(b28), b28.len); _ = we_ln(ptr_of(b29), b29.len)
+    _ = we_emit_reduce64()
+    let b30: [u8] = "    if (tid == 0u) { y_buf[params.p4 + row] = smem[0u]; }"
+    let b31: [u8] = "}"
+    _ = we_ln(ptr_of(b30), b30.len); _ = we_ln(ptr_of(b31), b31.len)
+    0
+
+// 9. wgsl_f16_gemv: GGUF F16 GEMV (1 WG = 64 threads per output row)
+//    p0=K, p1=w_byte_off, p2=n_rows, p3=grid_x, p4=out_row_off
+fn emit_wgsl_f16_gemv() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let tu: [u8] = "u32"
+    let n0: [u8] = "y_buf"
+    let n1: [u8] = "w_buf"
+    let n2: [u8] = "x_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
+    _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
+    _ = we_params_uniform(3)
+    _ = we_emit_u32_pack_helpers()
+    let b0:  [u8] = "var<workgroup> smem: array<f32, 64>;"
+    let b1:  [u8] = "@compute @workgroup_size(64)"
+    let b2:  [u8] = "fn wgsl_f16_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b3:  [u8] = "    let row: u32 = wid.y * params.p3 + wid.x;"
+    let b4:  [u8] = "    if (row >= params.p2) { return; }"
+    let b5:  [u8] = "    let tid: u32 = lid.x;"
+    let b6:  [u8] = "    let K: u32 = params.p0;"
+    let b7:  [u8] = "    let row_base: u32 = params.p1 + row * K * 2u;"
+    let b8:  [u8] = "    var acc: f32 = 0.0;"
+    let b9:  [u8] = "    for (var k: u32 = tid; k < K; k = k + 64u) {"
+    let b10: [u8] = "        acc = fma(read_f16(row_base + (k << 1u)), x_buf[k], acc);"
+    let b11: [u8] = "    }"
+    let b12: [u8] = "    smem[tid] = acc;"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
+    _ = we_ln(ptr_of(b12), b12.len)
+    _ = we_emit_reduce64()
+    let b13: [u8] = "    if (tid == 0u) { y_buf[params.p4 + row] = smem[0u]; }"
+    let b14: [u8] = "}"
+    _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
+    0
+
+// 10. wgsl_f32_gemv: GGUF F32 GEMV (1 WG = 64 threads per output row)
+//     p0=K, p1=w_f32_off, p2=n_rows, p3=grid_x, p4=out_row_off
+fn emit_wgsl_f32_gemv() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let n0: [u8] = "y_buf"
+    let n1: [u8] = "w_buf"
+    let n2: [u8] = "x_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
+    _ = we_params_uniform(3)
+    let b0:  [u8] = "var<workgroup> smem: array<f32, 64>;"
+    let b1:  [u8] = "@compute @workgroup_size(64)"
+    let b2:  [u8] = "fn wgsl_f32_gemv(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b3:  [u8] = "    let row: u32 = wid.y * params.p3 + wid.x;"
+    let b4:  [u8] = "    if (row >= params.p2) { return; }"
+    let b5:  [u8] = "    let tid: u32 = lid.x;"
+    let b6:  [u8] = "    let K: u32 = params.p0;"
+    let b7:  [u8] = "    let row_base: u32 = params.p1 + row * K;"
+    let b8:  [u8] = "    var acc: f32 = 0.0;"
+    let b9:  [u8] = "    for (var k: u32 = tid; k < K; k = k + 64u) {"
+    let b10: [u8] = "        acc = fma(w_buf[row_base + k], x_buf[k], acc);"
+    let b11: [u8] = "    }"
+    let b12: [u8] = "    smem[tid] = acc;"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
+    _ = we_ln(ptr_of(b12), b12.len)
+    _ = we_emit_reduce64()
+    let b13: [u8] = "    if (tid == 0u) { y_buf[params.p4 + row] = smem[0u]; }"
+    let b14: [u8] = "}"
+    _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
+    0
+
+// 11. wgsl_embed_q8_0: GPU Q8_0 token embedding gather (supports row-chunked buffers!)
+//     p0=dim, p1=w_byte_off, p2=row_start, p3=row_end; step.tok_id
+fn emit_wgsl_embed_q8_0() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let tu: [u8] = "u32"
+    let n0: [u8] = "out_buf"
+    let n1: [u8] = "w_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
+    _ = we_params_uniform(2)
+    _ = we_step_uniform(3)
+    _ = we_emit_u32_pack_helpers()
+    let b0:  [u8] = "@compute @workgroup_size(64)"
+    let b1:  [u8] = "fn wgsl_embed_q8_0(@builtin(global_invocation_id) gid: vec3<u32>) {"
+    let b2:  [u8] = "    let idx: u32 = gid.x;"
+    let b3:  [u8] = "    let dim: u32 = params.p0;"
+    let b4:  [u8] = "    let tok: u32 = step.tok_id;"
+    let b5:  [u8] = "    if (idx >= dim || tok < params.p2 || tok >= params.p3) { return; }"
+    let b6:  [u8] = "    let ltok: u32 = tok - params.p2;"
+    let b7:  [u8] = "    let nb: u32 = dim >> 5u;"
+    let b8:  [u8] = "    let blk: u32 = idx >> 5u;"
+    let b9:  [u8] = "    let lane: u32 = idx & 31u;"
+    let b10: [u8] = "    let boff: u32 = params.p1 + (ltok * nb + blk) * 34u;"
+    let b11: [u8] = "    let d_sc: f32 = read_f16(boff);"
+    let b12: [u8] = "    let qf: f32 = i8_to_f32(read_u8(boff + 2u + lane));"
+    let b13: [u8] = "    out_buf[idx] = d_sc * qf;"
+    let b14: [u8] = "}"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
+    _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
+    0
+
+// 12. wgsl_embed_q4_0: GPU Q4_0 token embedding gather (supports row-chunked buffers!)
+//     p0=dim, p1=w_byte_off, p2=row_start, p3=row_end; step.tok_id
+fn emit_wgsl_embed_q4_0() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let tu: [u8] = "u32"
+    let n0: [u8] = "out_buf"
+    let n1: [u8] = "w_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
+    _ = we_params_uniform(2)
+    _ = we_step_uniform(3)
+    _ = we_emit_u32_pack_helpers()
+    let b0:  [u8] = "@compute @workgroup_size(64)"
+    let b1:  [u8] = "fn wgsl_embed_q4_0(@builtin(global_invocation_id) gid: vec3<u32>) {"
+    let b2:  [u8] = "    let idx: u32 = gid.x;"
+    let b3:  [u8] = "    let dim: u32 = params.p0;"
+    let b4:  [u8] = "    let tok: u32 = step.tok_id;"
+    let b5:  [u8] = "    if (idx >= dim || tok < params.p2 || tok >= params.p3) { return; }"
+    let b6:  [u8] = "    let ltok: u32 = tok - params.p2;"
+    let b7:  [u8] = "    let nb: u32 = dim >> 5u;"
+    let b8:  [u8] = "    let blk: u32 = idx >> 5u;"
+    let b9:  [u8] = "    let lane: u32 = idx & 31u;"
+    let b10: [u8] = "    let boff: u32 = params.p1 + (ltok * nb + blk) * 18u;"
+    let b11: [u8] = "    let d_sc: f32 = read_f16(boff);"
+    let b12: [u8] = "    let pk: u32 = read_u8(boff + 2u + (lane & 15u));"
+    let b13: [u8] = "    let hi: u32 = (lane >> 4u) & 1u;"
+    let b14: [u8] = "    let nib: u32 = (pk >> (hi << 2u)) & 15u;"
+    let b15: [u8] = "    out_buf[idx] = d_sc * f32(i32(nib) - 8i);"
+    let b16: [u8] = "}"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
+    _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
+    _ = we_ln(ptr_of(b15), b15.len); _ = we_ln(ptr_of(b16), b16.len)
+    0
+
+// 13. wgsl_embed_q6_k: GPU Q6_K token embedding gather
+//     p0=dim, p1=w_byte_off, p2=row_start, p3=row_end; step.tok_id
+fn emit_wgsl_embed_q6_k() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let tu: [u8] = "u32"
+    let n0: [u8] = "out_buf"
+    let n1: [u8] = "w_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
+    _ = we_params_uniform(2)
+    _ = we_step_uniform(3)
+    _ = we_emit_u32_pack_helpers()
+    let b0:  [u8] = "@compute @workgroup_size(64)"
+    let b1:  [u8] = "fn wgsl_embed_q6_k(@builtin(global_invocation_id) gid: vec3<u32>) {"
+    let b2:  [u8] = "    let idx: u32 = gid.x;"
+    let b3:  [u8] = "    let dim: u32 = params.p0;"
+    let b4:  [u8] = "    let tok: u32 = step.tok_id;"
+    let b5:  [u8] = "    if (idx >= dim || tok < params.p2 || tok >= params.p3) { return; }"
+    let b6:  [u8] = "    let ltok: u32 = tok - params.p2;"
+    let b7:  [u8] = "    let n_sb: u32 = dim >> 8u;"
+    let b8:  [u8] = "    let sb: u32 = idx >> 8u;"
+    let b9:  [u8] = "    let in_sb: u32 = idx & 255u;"
+    let b10: [u8] = "    let half_i: u32 = in_sb >> 7u;"
+    let b11: [u8] = "    let in_h: u32 = in_sb & 127u;"
+    let b12: [u8] = "    let q_idx: u32 = in_h >> 5u;"
+    let b13: [u8] = "    let l: u32 = in_h & 31u;"
+    let b14: [u8] = "    let hi_nib: u32 = q_idx >> 1u;"
+    let b15: [u8] = "    let blk32: u32 = q_idx & 1u;"
+    let b16: [u8] = "    let boff: u32 = params.p1 + (ltok * n_sb + sb) * 210u;"
+    let b17: [u8] = "    let d_sc: f32 = read_f16(boff + 208u);"
+    let b18: [u8] = "    let b_ql: u32 = read_u8(boff + (half_i << 6u) + (blk32 << 5u) + l);"
+    let b19: [u8] = "    let ql_nib: u32 = (b_ql >> (hi_nib << 2u)) & 15u;"
+    let b20: [u8] = "    let b_qh: u32 = read_u8(boff + 128u + (half_i << 5u) + l);"
+    let b21: [u8] = "    let qh_2b: u32 = (b_qh >> ((hi_nib << 2u) + (blk32 << 1u))) & 3u;"
+    let b22: [u8] = "    let p_sc: u32 = boff + 192u + (half_i << 3u) + (hi_nib << 2u) + (blk32 << 1u) + (l >> 4u);"
+    let b23: [u8] = "    let fsc: f32 = i8_to_f32(read_u8(p_sc));"
+    let b24: [u8] = "    let qv: f32 = f32(i32(ql_nib | (qh_2b << 4u)) - 32i);"
+    let b25: [u8] = "    out_buf[idx] = d_sc * fsc * qv;"
+    let b26: [u8] = "}"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len); _ = we_ln(ptr_of(b10), b10.len); _ = we_ln(ptr_of(b11), b11.len)
+    _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len); _ = we_ln(ptr_of(b14), b14.len)
+    _ = we_ln(ptr_of(b15), b15.len); _ = we_ln(ptr_of(b16), b16.len); _ = we_ln(ptr_of(b17), b17.len)
+    _ = we_ln(ptr_of(b18), b18.len); _ = we_ln(ptr_of(b19), b19.len); _ = we_ln(ptr_of(b20), b20.len)
+    _ = we_ln(ptr_of(b21), b21.len); _ = we_ln(ptr_of(b22), b22.len); _ = we_ln(ptr_of(b23), b23.len)
+    _ = we_ln(ptr_of(b24), b24.len); _ = we_ln(ptr_of(b25), b25.len); _ = we_ln(ptr_of(b26), b26.len)
+    0
+
+// 14. wgsl_embed_f16: GPU F16 token embedding gather
+//     p0=dim, p1=w_byte_off, p2=row_start, p3=row_end; step.tok_id
+fn emit_wgsl_embed_f16() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let tu: [u8] = "u32"
+    let n0: [u8] = "out_buf"
+    let n1: [u8] = "w_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tu), tu.len)
+    _ = we_params_uniform(2)
+    _ = we_step_uniform(3)
+    _ = we_emit_u32_pack_helpers()
+    let b0: [u8] = "@compute @workgroup_size(64)"
+    let b1: [u8] = "fn wgsl_embed_f16(@builtin(global_invocation_id) gid: vec3<u32>) {"
+    let b2: [u8] = "    let idx: u32 = gid.x;"
+    let b3: [u8] = "    let dim: u32 = params.p0;"
+    let b4: [u8] = "    let tok: u32 = step.tok_id;"
+    let b5: [u8] = "    if (idx >= dim || tok < params.p2 || tok >= params.p3) { return; }"
+    let b6: [u8] = "    let ltok: u32 = tok - params.p2;"
+    let b7: [u8] = "    let boff: u32 = params.p1 + (ltok * dim + idx) * 2u;"
+    let b8: [u8] = "    out_buf[idx] = read_f16(boff);"
+    let b9: [u8] = "}"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    _ = we_ln(ptr_of(b9), b9.len)
+    0
+
+// 15. wgsl_embed_f32: GPU F32 token embedding gather
+//     p0=dim, p1=w_f32_off, p2=row_start, p3=row_end; step.tok_id
+fn emit_wgsl_embed_f32() cap(io) -> u64 =
+    let tf: [u8] = "f32"
+    let n0: [u8] = "out_buf"
+    let n1: [u8] = "w_buf"
+    _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tf), tf.len)
+    _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tf), tf.len)
+    _ = we_params_uniform(2)
+    _ = we_step_uniform(3)
+    let b0: [u8] = "@compute @workgroup_size(64)"
+    let b1: [u8] = "fn wgsl_embed_f32(@builtin(global_invocation_id) gid: vec3<u32>) {"
+    let b2: [u8] = "    let idx: u32 = gid.x;"
+    let b3: [u8] = "    let dim: u32 = params.p0;"
+    let b4: [u8] = "    let tok: u32 = step.tok_id;"
+    let b5: [u8] = "    if (idx >= dim || tok < params.p2 || tok >= params.p3) { return; }"
+    let b6: [u8] = "    let ltok: u32 = tok - params.p2;"
+    let b7: [u8] = "    out_buf[idx] = w_buf[params.p1 + ltok * dim + idx];"
+    let b8: [u8] = "}"
+    _ = we_ln(ptr_of(b0), b0.len); _ = we_ln(ptr_of(b1), b1.len); _ = we_ln(ptr_of(b2), b2.len)
+    _ = we_ln(ptr_of(b3), b3.len); _ = we_ln(ptr_of(b4), b4.len); _ = we_ln(ptr_of(b5), b5.len)
+    _ = we_ln(ptr_of(b6), b6.len); _ = we_ln(ptr_of(b7), b7.len); _ = we_ln(ptr_of(b8), b8.len)
+    0
+
+// 16. wgsl_kv_scatter: p0=head_dim, p1=n_kv, p2=lay_off (f32 elems); step.pos
 fn emit_wgsl_kv_scatter() cap(io) -> u64 =
     let tf: [u8] = "f32"
     let n0: [u8] = "k_cache"
@@ -572,16 +856,17 @@ fn emit_wgsl_kv_scatter() cap(io) -> u64 =
     _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
     _ = we_binding_ro(3, ptr_of(n3), n3.len, ptr_of(tf), tf.len)
     _ = we_params_uniform(4)
-    let b0: [u8] = "@compute @workgroup_size(64)"
-    let b1: [u8] = "fn wgsl_kv_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
-    let b2: [u8] = "    let pos: u32 = params.p0;"
-    let b3: [u8] = "    let hd: u32 = params.p1;"
-    let b4: [u8] = "    let n_kv: u32 = params.p2;"
-    let b5: [u8] = "    let lay_off: u32 = params.p3;"
-    let b6: [u8] = "    let d: u32 = gid.x;"
-    let b7: [u8] = "    if (d >= hd) { return; }"
-    let b8: [u8] = "    let kvh: u32 = wid.y;"
-    let b9: [u8] = "    let src: u32 = kvh * hd + d;"
+    _ = we_step_uniform(5)
+    let b0:  [u8] = "@compute @workgroup_size(64)"
+    let b1:  [u8] = "fn wgsl_kv_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b2:  [u8] = "    let pos: u32 = step.pos;"
+    let b3:  [u8] = "    let hd: u32 = params.p0;"
+    let b4:  [u8] = "    let n_kv: u32 = params.p1;"
+    let b5:  [u8] = "    let lay_off: u32 = params.p2;"
+    let b6:  [u8] = "    let d: u32 = gid.x;"
+    let b7:  [u8] = "    if (d >= hd) { return; }"
+    let b8:  [u8] = "    let kvh: u32 = wid.y;"
+    let b9:  [u8] = "    let src: u32 = kvh * hd + d;"
     let b10: [u8] = "    let dst: u32 = lay_off + (pos * n_kv + kvh) * hd + d;"
     let b11: [u8] = "    k_cache[dst] = k_in[src];"
     let b12: [u8] = "    v_cache[dst] = v_in[src];"
@@ -593,8 +878,8 @@ fn emit_wgsl_kv_scatter() cap(io) -> u64 =
     _ = we_ln(ptr_of(b12), b12.len); _ = we_ln(ptr_of(b13), b13.len)
     0
 
-// 10. wgsl_gqa_attention: Online-softmax causal GQA Attention (1 WG per query head!)
-//     p0=n_heads, p1=n_kv, p2=head_dim, p3=seq_len, p4=inv_sd_bits, p5=lay_off
+// 17. wgsl_gqa_attention: Online-softmax causal GQA Attention (1 WG per query head!)
+//     p0=n_heads, p1=n_kv, p2=head_dim, p3=inv_sd_bits, p4=lay_off; step.seq_len
 fn emit_wgsl_gqa_attention() cap(io) -> u64 =
     let tf: [u8] = "f32"
     let n0: [u8] = "out_buf"
@@ -606,19 +891,20 @@ fn emit_wgsl_gqa_attention() cap(io) -> u64 =
     _ = we_binding_ro(2, ptr_of(n2), n2.len, ptr_of(tf), tf.len)
     _ = we_binding_ro(3, ptr_of(n3), n3.len, ptr_of(tf), tf.len)
     _ = we_params_uniform(4)
-    let b0: [u8] = "var<workgroup> q_sh: array<f32, 256>;"
-    let b1: [u8] = "var<workgroup> o_sh: array<f32, 256>;"
-    let b2: [u8] = "var<workgroup> smem: array<f32, 64>;"
-    let b3: [u8] = "@compute @workgroup_size(64)"
-    let b4: [u8] = "fn wgsl_gqa_attention(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
-    let b5: [u8] = "    let tid: u32 = lid.x;"
-    let b6: [u8] = "    let h: u32 = wid.x;"
-    let b7: [u8] = "    let n_heads: u32 = params.p0;"
-    let b8: [u8] = "    let n_kv: u32 = params.p1;"
-    let b9: [u8] = "    let hd: u32 = params.p2;"
-    let b10: [u8] = "    let seq_len: u32 = params.p3;"
-    let b11: [u8] = "    let inv_sd: f32 = bitcast<f32>(params.p4);"
-    let b12: [u8] = "    let lay_off: u32 = params.p5;"
+    _ = we_step_uniform(5)
+    let b0:  [u8] = "var<workgroup> q_sh: array<f32, 256>;"
+    let b1:  [u8] = "var<workgroup> o_sh: array<f32, 256>;"
+    let b2:  [u8] = "var<workgroup> smem: array<f32, 64>;"
+    let b3:  [u8] = "@compute @workgroup_size(64)"
+    let b4:  [u8] = "fn wgsl_gqa_attention(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {"
+    let b5:  [u8] = "    let tid: u32 = lid.x;"
+    let b6:  [u8] = "    let h: u32 = wid.x;"
+    let b7:  [u8] = "    let n_heads: u32 = params.p0;"
+    let b8:  [u8] = "    let n_kv: u32 = params.p1;"
+    let b9:  [u8] = "    let hd: u32 = params.p2;"
+    let b10: [u8] = "    let seq_len: u32 = step.seq_len;"
+    let b11: [u8] = "    let inv_sd: f32 = bitcast<f32>(params.p3);"
+    let b12: [u8] = "    let lay_off: u32 = params.p4;"
     let b13: [u8] = "    let kv_h: u32 = h / (n_heads / n_kv);"
     let b14: [u8] = "    let q_base: u32 = h * hd;"
     let b15: [u8] = "    for (var d: u32 = tid; d < hd; d = d + 64u) {"
@@ -670,7 +956,7 @@ fn emit_wgsl_gqa_attention() cap(io) -> u64 =
     _ = we_ln(ptr_of(b44), b44.len)
     0
 
-// 11. wgsl_argmax: Parallel 256-thread argmax over vocab logits (8B readback!)
+// 18. wgsl_argmax: Parallel 256-thread argmax over vocab logits (8B readback!)
 //     out_buf[0]=best_idx, out_buf[1]=bitcast<u32>(best_val); p0=n
 fn emit_wgsl_argmax() cap(io) -> u64 =
     let tf: [u8] = "f32"
@@ -680,16 +966,16 @@ fn emit_wgsl_argmax() cap(io) -> u64 =
     _ = we_binding_rw(0, ptr_of(n0), n0.len, ptr_of(tu), tu.len)
     _ = we_binding_ro(1, ptr_of(n1), n1.len, ptr_of(tf), tf.len)
     _ = we_params_uniform(2)
-    let b0: [u8] = "var<workgroup> sv: array<f32, 256>;"
-    let b1: [u8] = "var<workgroup> si: array<u32, 256>;"
-    let b2: [u8] = "@compute @workgroup_size(256)"
-    let b3: [u8] = "fn wgsl_argmax(@builtin(local_invocation_id) lid: vec3<u32>) {"
-    let b4: [u8] = "    let tid: u32 = lid.x;"
-    let b5: [u8] = "    let n: u32 = params.p0;"
-    let b6: [u8] = "    var best_v: f32 = -3.4028234e38;"
-    let b7: [u8] = "    var best_i: u32 = 0xFFFFFFFFu;"
-    let b8: [u8] = "    for (var i: u32 = tid; i < n; i = i + 256u) {"
-    let b9: [u8] = "        let xv: f32 = x_buf[i];"
+    let b0:  [u8] = "var<workgroup> sv: array<f32, 256>;"
+    let b1:  [u8] = "var<workgroup> si: array<u32, 256>;"
+    let b2:  [u8] = "@compute @workgroup_size(256)"
+    let b3:  [u8] = "fn wgsl_argmax(@builtin(local_invocation_id) lid: vec3<u32>) {"
+    let b4:  [u8] = "    let tid: u32 = lid.x;"
+    let b5:  [u8] = "    let n: u32 = params.p0;"
+    let b6:  [u8] = "    var best_v: f32 = -3.4028234e38;"
+    let b7:  [u8] = "    var best_i: u32 = 0xFFFFFFFFu;"
+    let b8:  [u8] = "    for (var i: u32 = tid; i < n; i = i + 256u) {"
+    let b9:  [u8] = "        let xv: f32 = x_buf[i];"
     let b10: [u8] = "        if (best_i == 0xFFFFFFFFu || xv > best_v) {"
     let b11: [u8] = "            best_v = xv;"
     let b12: [u8] = "            best_i = i;"
@@ -744,7 +1030,14 @@ fn shader_name_ptr(idx: u64) cap(io) -> u64 =
     else if idx == 8 { ptr_of(SN_8) }
     else if idx == 9 { ptr_of(SN_9) }
     else if idx == 10 { ptr_of(SN_10) }
-    else { ptr_of(SN_11) }
+    else if idx == 11 { ptr_of(SN_11) }
+    else if idx == 12 { ptr_of(SN_12) }
+    else if idx == 13 { ptr_of(SN_13) }
+    else if idx == 14 { ptr_of(SN_14) }
+    else if idx == 15 { ptr_of(SN_15) }
+    else if idx == 16 { ptr_of(SN_16) }
+    else if idx == 17 { ptr_of(SN_17) }
+    else { ptr_of(SN_18) }
 
 fn shader_name_len(idx: u64) -> u64 =
     if idx == 0 { SN_0.len }
@@ -758,7 +1051,14 @@ fn shader_name_len(idx: u64) -> u64 =
     else if idx == 8 { SN_8.len }
     else if idx == 9 { SN_9.len }
     else if idx == 10 { SN_10.len }
-    else { SN_11.len }
+    else if idx == 11 { SN_11.len }
+    else if idx == 12 { SN_12.len }
+    else if idx == 13 { SN_13.len }
+    else if idx == 14 { SN_14.len }
+    else if idx == 15 { SN_15.len }
+    else if idx == 16 { SN_16.len }
+    else if idx == 17 { SN_17.len }
+    else { SN_18.len }
 
 fn emit_shader_by_idx(idx: u64) cap(io) -> u64 =
     _ = we_reset()
@@ -771,9 +1071,16 @@ fn emit_shader_by_idx(idx: u64) cap(io) -> u64 =
     else if idx == 6 { _ = emit_wgsl_q4_0_gemv() }
     else if idx == 7 { _ = emit_wgsl_q4_k_gemv() }
     else if idx == 8 { _ = emit_wgsl_q6_k_gemv() }
-    else if idx == 9 { _ = emit_wgsl_kv_scatter() }
-    else if idx == 10 { _ = emit_wgsl_gqa_attention() }
-    else if idx == 11 { _ = emit_wgsl_argmax() }
+    else if idx == 9 { _ = emit_wgsl_f16_gemv() }
+    else if idx == 10 { _ = emit_wgsl_f32_gemv() }
+    else if idx == 11 { _ = emit_wgsl_embed_q8_0() }
+    else if idx == 12 { _ = emit_wgsl_embed_q4_0() }
+    else if idx == 13 { _ = emit_wgsl_embed_q6_k() }
+    else if idx == 14 { _ = emit_wgsl_embed_f16() }
+    else if idx == 15 { _ = emit_wgsl_embed_f32() }
+    else if idx == 16 { _ = emit_wgsl_kv_scatter() }
+    else if idx == 17 { _ = emit_wgsl_gqa_attention() }
+    else if idx == 18 { _ = emit_wgsl_argmax() }
     w_pos[0]
 
 fn buf_contains(hay: u64, hlen: u64, ndl: u64, nlen: u64) cap(io) -> u64 =
@@ -837,14 +1144,14 @@ fn all_append(src: u64, n: u64) cap(io) -> u64 =
 
 fn build_all_bundle() cap(io) -> u64 =
     w_all_pos[0] = 0
-    let hdr: [u8] = "// Generated by Velvet-LLM Pure-Velvet WebGPU WGSL Emitter (wasm/wgsl_emit.vlv)\n// 12 Spec-Compliant WebGPU 1.0 Compute Shaders matching Vulkan SPIR-V 1.3 math\n\n"
+    let hdr: [u8] = "// Generated by Velvet-LLM Pure-Velvet WebGPU WGSL Emitter (wasm/wgsl_emit.vlv)\n// 19 Spec-Compliant WebGPU 1.0 Compute Shaders for End-to-End GPU-Resident LLM Inference\n\n"
     _ = all_append(ptr_of(hdr), hdr.len)
     let sep0: [u8] = "// === WGSL_SHADER: "
     let sep1: [u8] = " ===\n"
     let nl1: [u8] = "\n"
     let idx: u64 = 0
     loop {
-        if idx >= 12 { break }
+        if idx >= N_SHADERS { break }
         _ = all_append(ptr_of(sep0), sep0.len)
         _ = all_append(shader_name_ptr(idx), shader_name_len(idx))
         _ = all_append(ptr_of(sep1), sep1.len)
@@ -856,13 +1163,13 @@ fn build_all_bundle() cap(io) -> u64 =
     w_all_pos[0]
 
 fn run_selftest() cap(io) -> i64 =
-    let hdr: [u8] = "WGSL_EMIT_SELFTEST count=12\n"
+    let hdr: [u8] = "WGSL_EMIT_SELFTEST count=19\n"
     _ = io_put_bytes(ptr_of(hdr), hdr.len)
     let total_bytes: u64 = 0
     let fails: u64 = 0
     let idx: u64 = 0
     loop {
-        if idx >= 12 { break }
+        if idx >= N_SHADERS { break }
         let slen: u64 = emit_shader_by_idx(idx)
         let rc: u64 = validate_shader(idx, ptr_of(w_buf), slen)
         total_bytes = total_bytes + slen
@@ -890,8 +1197,8 @@ fn run_selftest() cap(io) -> i64 =
         idx = idx + 1
     }
     let foot0: [u8] = "WGSL_SELFTEST_SUMMARY passed="
-    _ = io_put_bytes(ptr_of(foot0), foot0.len); _ = io_put_u64(12 - fails)
-    let foot1: [u8] = "/12 total_shader_bytes="
+    _ = io_put_bytes(ptr_of(foot0), foot0.len); _ = io_put_u64(N_SHADERS - fails)
+    let foot1: [u8] = "/19 total_shader_bytes="
     _ = io_put_bytes(ptr_of(foot1), foot1.len); _ = io_put_u64(total_bytes); _ = io_nl()
     _ = io_flush()
     if fails == 0 { 0 } else { 1 }
@@ -926,7 +1233,7 @@ fn main() cap(io) -> i64 =
     if mode == 3 {
         let idx: u64 = 0
         loop {
-            if idx >= 12 { break }
+            if idx >= N_SHADERS { break }
             if sh_len == shader_name_len(idx) and mem_eq(ptr_of(w_sh_arg), shader_name_ptr(idx), sh_len) == 1 {
                 let slen: u64 = emit_shader_by_idx(idx)
                 _ = sys_write_buf(1, ptr_of(w_buf), 0, slen)

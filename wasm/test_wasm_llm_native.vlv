@@ -257,8 +257,22 @@ fn main() cap(io) -> i64 =
     let p2: [u8] = " wq_bit_mismatches="; _ = io_put_bytes(ptr_of(p2), p2.len); _ = io_put_u64(wq_mismatches)
     _ = io_nl(); _ = io_flush()
 
+    // 6. Verify WebGPU tensor metadata helpers (`wasm_llm_tensor_bytes` & `is_neox`)
+    let b_emb: u64 = wasm_llm_tensor_bytes(0, 12)
+    let b_an: u64 = wasm_llm_tensor_bytes(0, 0)
+    let b_bq: u64 = wasm_llm_tensor_bytes(0, 2)
+    let b_wq: u64 = wasm_llm_tensor_bytes(0, 1)
+    let b_wd: u64 = wasm_llm_tensor_bytes(0, 11)
+    let b_lm: u64 = wasm_llm_tensor_bytes(0, 14)
+    let is_neox: u64 = wasm_llm_get_cfg(27)
+    let meta_ok: u64 = if b_emb == 30081024 and b_an == 2304 and b_bq == 0 and b_wq == 352512 and b_wd == 940032 and b_lm == 30081024 and is_neox == 0 { 1 } else { 0 }
+    let pm3: [u8] = "WEBGPU_TENSOR_META emb_bytes="; _ = io_put_bytes(ptr_of(pm3), pm3.len); _ = io_put_u64(b_emb)
+    let pm4: [u8] = " wq_bytes="; _ = io_put_bytes(ptr_of(pm4), pm4.len); _ = io_put_u64(b_wq)
+    let pm5: [u8] = " is_neox="; _ = io_put_bytes(ptr_of(pm5), pm5.len); _ = io_put_u64(is_neox)
+    let pm6: [u8] = " ok="; _ = io_put_bytes(ptr_of(pm6), pm6.len); _ = io_put_u64(meta_ok); _ = io_nl(); _ = io_flush()
+
     _ = sys_munmap(gguf_base, total_mem)
-    if exact_fp32 != 32 or lm_mismatches != 0 or wq_mismatches != 0 {
+    if exact_fp32 != 32 or lm_mismatches != 0 or wq_mismatches != 0 or meta_ok != 1 {
         return 7
     }
     let ok: [u8] = "ALL_WASM_NATIVE_TESTS_PASSED\n"

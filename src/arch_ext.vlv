@@ -343,6 +343,274 @@ fn gemma_sliding_window_attn_head(q_ptr: u64, k_cache: u64, v_cache: u64, out_pt
     0
 
 // ---------------------------------------------------------------------------
+// 1B. Universal Architecture Helpers (Gemma 1+w RMSNorm, Embedding Scale,
+//     Qwen3/Gemma3 Per-Head QK-Norm, Paged Sliding-Window Softcap Attention,
+//     and Q6_K Embedding Row Dequantizer)
+// ---------------------------------------------------------------------------
+
+// In-place AVX2 vector scale: `ptr[i] *= scale`
+fn arch_scale_f32(ptr: u64, n: u64, scale: f32) cap(io) -> u64 =
+    let vs: Vec[f32, 8] = 0
+    let vx: Vec[f32, 8] = 0
+    _ = simd_splat_f32(vs, scale)
+    let p: u64 = ptr
+    let rem: u64 = n
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, p); _ = simd_mul_f32(vx, vx, vs); _ = simd_store(vx, p)
+        p = p + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(p))) * scale
+        _ = ptr_write_u32(p, u64(f32_to_bits(fv)))
+        p = p + 4; rem = rem - 1
+    }
+    0
+
+// Gemma 2/3 `(1.0 + w)` RMSNorm: `out[i] = (x[i] / sqrt(mean(x^2) + eps)) * (1.0 + w[i])`
+// Safe for in-place (`out_ptr == x_ptr`) and arbitrary `dim` (AVX2 + scalar tail).
+fn gemma_rmsnorm_f32(out_ptr: u64, x_ptr: u64, w_ptr: u64, dim: u64, eps: f32) cap(io) -> u64 =
+    let a0: Vec[f32, 8] = 0
+    let a1: Vec[f32, 8] = 0
+    let x0: Vec[f32, 8] = 0
+    let x1: Vec[f32, 8] = 0
+    _ = simd_xor(a0, a0, a0); _ = simd_xor(a1, a1, a1)
+    let px: u64 = x_ptr
+    let rem: u64 = dim
+    loop {
+        if rem < 16 { break }
+        _ = simd_load(x0, px);      _ = simd_fma_f32(a0, x0, x0)
+        _ = simd_load(x1, px + 32); _ = simd_fma_f32(a1, x1, x1)
+        px = px + 64; rem = rem - 16
+    }
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(x0, px); _ = simd_fma_f32(a0, x0, x0)
+        px = px + 32; rem = rem - 8
+    }
+    _ = simd_add_f32(a0, a0, a1)
+    let ss: f32 = simd_hsum_f32(a0)
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(px)))
+        ss = ss + fv * fv
+        px = px + 4; rem = rem - 1
+    }
+    let one: f32 = 1.0
+    let inv_rms: f32 = one / f32_sqrt(ss / f32(i64(dim)) + eps)
+
+    let vx: Vec[f32, 8] = 0
+    let vw: Vec[f32, 8] = 0
+    let vsc: Vec[f32, 8] = 0
+    let vone: Vec[f32, 8] = 0
+    _ = simd_splat_f32(vsc, inv_rms)
+    _ = simd_splat_f32(vone, one)
+    px = x_ptr
+    let pw: u64 = w_ptr
+    let po: u64 = out_ptr
+    rem = dim
+    loop {
+        if rem < 8 { break }
+        _ = simd_load(vx, px)
+        _ = simd_load(vw, pw)
+        _ = simd_add_f32(vw, vw, vone)
+        _ = simd_mul_f32(vx, vx, vsc)
+        _ = simd_mul_f32(vx, vx, vw)
+        _ = simd_store(vx, po)
+        px = px + 32; pw = pw + 32; po = po + 32; rem = rem - 8
+    }
+    _ = simd_end()
+    loop {
+        if rem == 0 { break }
+        let xv: f32 = bits_to_f32(u32(ptr_read_u32(px)))
+        let wv: f32 = bits_to_f32(u32(ptr_read_u32(pw))) + 1.0
+        _ = ptr_write_u32(po, u64(f32_to_bits(xv * inv_rms * wv)))
+        px = px + 4; pw = pw + 4; po = po + 4; rem = rem - 1
+    }
+    0
+
+// Per-head in-place RMSNorm for Qwen3 / Qwen3-MoE / Gemma 3 QK-Norm (before RoPE!)
+// `is_gemma_plus1 == 1` uses `(1.0 + w)`, `0` uses standard `w`.
+fn arch_qk_rmsnorm_f32(vec_ptr: u64, w_ptr: u64, n_heads: u64, head_dim: u64,
+                       eps: f32, is_gemma_plus1: u64) cap(io) -> u64 =
+    let hd_b: u64 = head_dim << 2
+    let h: u64 = 0
+    loop {
+        if h >= n_heads { break }
+        let hp: u64 = vec_ptr + h * hd_b
+        if is_gemma_plus1 != 0 {
+            _ = gemma_rmsnorm_f32(hp, hp, w_ptr, head_dim, eps)
+        } else {
+            _ = rmsnorm_f32(hp, hp, w_ptr, head_dim, eps)
+        }
+        h = h + 1
+    }
+    0
+
+// Gemma 2/3 PagedAttention (over FP16 physical KV pool) with Sliding Window + Attention Logit Softcap!
+// Attends to `t in [t_start .. seq_len)` where `t_start = max(0, seq_len - window_size)` if `window_size > 0`.
+fn gemma_paged_attn_one_head(q_ptr: u64, out_ptr: u64, kv_pool: u64,
+                             blk_st: u64, lay_st: u64, kvh_st: u64,
+                             seq_id: u64, layer: u64, kvh: u64,
+                             seq_len: u64, head_dim: u64,
+                             window_size: u64, attn_softcap: f32, q_scale: f32) cap(io) -> u64 =
+    let vs: Vec[f32, 8] = 0
+    let vv: Vec[f32, 8] = 0
+    let vo: Vec[f32, 8] = 0
+    let d0: u64 = 0
+    loop {
+        if d0 >= head_dim { break }
+        _ = ptr_write_u32(out_ptr + (d0 << 2), 0)
+        d0 = d0 + 1
+    }
+    let one: f32 = 1.0
+    let scale: f32 = if q_scale > 0.0 { q_scale } else { one / f32_sqrt(f32(i64(head_dim))) }
+    let inv_cap: f32 = if attn_softcap > 0.0 { one / attn_softcap } else { 0.0 }
+    let v_off: u64 = 16 * (head_dim << 1)
+    let hd_f16_b: u64 = head_dim << 1
+    let lay_kvh_off: u64 = layer * lay_st + kvh * kvh_st
+    let t_start: u64 = if window_size > 0 and seq_len > window_size { seq_len - window_size } else { 0 }
+
+    let m_max: f32 = -1.0e30
+    let l_sum: f32 = 0.0
+    let lb_start: u64 = t_start >> 4
+    let n_blks: u64 = (seq_len + 15) >> 4
+    let lb: u64 = lb_start
+    loop {
+        if lb >= n_blks { break }
+        let phys: u64 = kv_seq_get_block(seq_id, lb)
+        if phys >= 4096 { break }
+        let blk_k_base: u64 = kv_pool + phys * blk_st + lay_kvh_off
+        let blk_v_base: u64 = blk_k_base + v_off
+        let blk_tok0: u64 = lb << 4
+        let t0: u64 = if t_start > blk_tok0 { t_start - blk_tok0 } else { 0 }
+        let t_rem: u64 = seq_len - blk_tok0
+        let t_end: u64 = if t_rem > 16 { 16 } else { t_rem }
+        let t: u64 = t0
+        loop {
+            if t >= t_end { break }
+            let kp: u64 = blk_k_base + t * hd_f16_b
+            let vp: u64 = blk_v_base + t * hd_f16_b
+            let score: f32 = simd_dot_f16_f32(kp, q_ptr, head_dim) * scale
+            if attn_softcap > 0.0 {
+                score = attn_softcap * tanh_f32(score * inv_cap)
+            }
+            let p_w: f32 = 0.0
+            if score > m_max {
+                let resc: f32 = exp_f32(m_max - score)
+                _ = simd_splat_f32(vs, resc)
+                let po: u64 = out_ptr
+                let r: u64 = head_dim
+                loop {
+                    if r < 8 { break }
+                    _ = simd_load(vo, po); _ = simd_mul_f32(vo, vo, vs); _ = simd_store(vo, po)
+                    po = po + 32; r = r - 8
+                }
+                _ = simd_end()
+                loop {
+                    if r == 0 { break }
+                    let fv: f32 = bits_to_f32(u32(ptr_read_u32(po))) * resc
+                    _ = ptr_write_u32(po, u64(f32_to_bits(fv)))
+                    po = po + 4; r = r - 1
+                }
+                l_sum = l_sum * resc + 1.0
+                m_max = score
+                p_w = 1.0
+            } else {
+                p_w = exp_f32(score - m_max)
+                l_sum = l_sum + p_w
+            }
+            _ = simd_splat_f32(vs, p_w)
+            let po2: u64 = out_ptr
+            let pv: u64 = vp
+            let r2: u64 = head_dim
+            loop {
+                if r2 < 8 { break }
+                _ = simd_load_f16x8(vv, pv)
+                _ = simd_load(vo, po2)
+                _ = simd_fma_f32(vo, vv, vs)
+                _ = simd_store(vo, po2)
+                pv = pv + 16; po2 = po2 + 32; r2 = r2 - 8
+            }
+            _ = simd_end()
+            loop {
+                if r2 == 0 { break }
+                let vf: f32 = k_f16_lut[u64(ptr_read_u16(pv))]
+                let fv: f32 = bits_to_f32(u32(ptr_read_u32(po2))) + vf * p_w
+                _ = ptr_write_u32(po2, u64(f32_to_bits(fv)))
+                pv = pv + 2; po2 = po2 + 4; r2 = r2 - 1
+            }
+            t = t + 1
+        }
+        lb = lb + 1
+    }
+    let inv_l: f32 = if l_sum > 0.0 { one / l_sum } else { 0.0 }
+    _ = simd_splat_f32(vs, inv_l)
+    let po3: u64 = out_ptr
+    let r3: u64 = head_dim
+    loop {
+        if r3 < 8 { break }
+        _ = simd_load(vo, po3); _ = simd_mul_f32(vo, vo, vs); _ = simd_store(vo, po3)
+        po3 = po3 + 32; r3 = r3 - 8
+    }
+    _ = simd_end()
+    loop {
+        if r3 == 0 { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(po3))) * inv_l
+        _ = ptr_write_u32(po3, u64(f32_to_bits(fv)))
+        po3 = po3 + 4; r3 = r3 - 1
+    }
+    0
+
+// Exact GGML Q6_K row dequantizer (210 bytes / 256 weights) for `token_embd.weight`!
+fn arch_dequant_q6_k_row(w_ptr: u64, K: u64, out_f32: u64) cap(io) -> u64 =
+    let n_sb: u64 = K >> 8
+    let pw: u64 = w_ptr
+    let po: u64 = out_f32
+    let sb: u64 = 0
+    loop {
+        if sb >= n_sb { break }
+        let d: f32 = k_f16_lut[u64(ptr_read_u16(pw + 208))]
+        let h: u64 = 0
+        loop {
+            if h >= 2 { break }
+            let ql: u64 = pw + (h << 6)
+            let qh: u64 = pw + 128 + (h << 5)
+            let sc: u64 = pw + 192 + (h << 3)
+            let y: u64 = po + (h << 9)
+            let l: u64 = 0
+            loop {
+                if l >= 32 { break }
+                let is: u64 = l >> 4
+                let ql0: u64 = u64(ptr_read_u8(ql + l))
+                let ql1: u64 = u64(ptr_read_u8(ql + l + 32))
+                let qhv: u64 = u64(ptr_read_u8(qh + l))
+                let q1: i64 = i64((ql0 & 15) | (((qhv >> 0) & 3) << 4)) - 32
+                let q2: i64 = i64((ql1 & 15) | (((qhv >> 2) & 3) << 4)) - 32
+                let q3: i64 = i64((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32
+                let q4: i64 = i64((ql1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32
+                let s0: f32 = d * k_i8_lut[u64(ptr_read_u8(sc + is))]
+                let s2: f32 = d * k_i8_lut[u64(ptr_read_u8(sc + is + 2))]
+                let s4: f32 = d * k_i8_lut[u64(ptr_read_u8(sc + is + 4))]
+                let s6: f32 = d * k_i8_lut[u64(ptr_read_u8(sc + is + 6))]
+                _ = ptr_write_u32(y + (l << 2),        u64(f32_to_bits(s0 * f32(q1))))
+                _ = ptr_write_u32(y + ((l + 32) << 2), u64(f32_to_bits(s2 * f32(q2))))
+                _ = ptr_write_u32(y + ((l + 64) << 2), u64(f32_to_bits(s4 * f32(q3))))
+                _ = ptr_write_u32(y + ((l + 96) << 2), u64(f32_to_bits(s6 * f32(q4))))
+                l = l + 1
+            }
+            h = h + 1
+        }
+        pw = pw + 210
+        po = po + 1024
+        sb = sb + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
 // 2. Mixture-of-Experts (MoE: Mixtral / Qwen3-MoE / DeepSeek-V3)
 // ---------------------------------------------------------------------------
 

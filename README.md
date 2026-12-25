@@ -36,10 +36,10 @@ Measured on a 14-core Intel i5-13600K (DDR5, 14 threads) running the exact same 
 
 ## Quickstart (Linux x86-64)
 
-Download the prebuilt release bundle (`651 KB`) from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) and extract it:
+Download the prebuilt release bundle from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) and extract it:
 
 ```bash
-tar -xzf velvet-llm-v0.3.0-linux-x86_64.tar.gz
+tar -xzf velvet-llm-v0.4.0-linux-x86_64.tar.gz
 ```
 
 Download a GGUF model (for example `Qwen2.5-1.5B-Instruct`):
@@ -53,17 +53,17 @@ curl -L -o models/qwen2.5-1.5b-instruct-q4_0.gguf \
 ### 1. Run from the CLI
 
 ```bash
-# Standard generation
-./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
-  --chat --prompt "Explain formal verification in two sentences." --max-new 64 --threads $(nproc)
+# Standard generation (also supports llama.cpp-style -m, -p, -n, -t, -ngl)
+./velvet-llm -m models/qwen2.5-1.5b-instruct-q4_0.gguf \
+  --chat -p "Explain formal verification in two sentences." -n 64 -t $(nproc)
 
 # Faster lossless speculative mode (no extra draft model needed)
-./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
-  --vfuse --prompt "def add(a, b): return a + b\ndef sub(a, b):" --max-new 64 --threads $(nproc)
+./velvet-llm -m models/qwen2.5-1.5b-instruct-q4_0.gguf \
+  --vfuse -p "def add(a, b): return a + b\ndef sub(a, b):" -n 64 -t $(nproc)
 
 # Run on Vulkan GPU
-./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
-  --device gpu --prompt "Explain formal verification in two sentences." --max-new 64
+./velvet-llm -m models/qwen2.5-1.5b-instruct-q4_0.gguf \
+  -ngl 99 -p "Explain formal verification in two sentences." -n 64
 ```
 
 ### 2. Run as an OpenAI-Compatible Server
@@ -99,21 +99,21 @@ curl http://127.0.0.1:8080/metrics
 
 ```bash
 ./velvet-llm-cuda --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
-  --prompt "Explain formal verification." --max-new 64
+  --mega --vfuse --prompt "Explain formal verification." --max-new 64
 ```
 
-### 5. Run Locally in Your Browser (WebAssembly)
+### 5. Run Locally in Your Browser (WebGPU + WebAssembly)
 
 ```bash
 ./wasm_serve --port 8090
-# Open http://127.0.0.1:8090/ in Chrome
+# Open http://127.0.0.1:8090/ in Chrome (select WebGPU or WASM mode)
 ```
 
 ---
 
 ## Supported Models & Endpoints
 
-- **Models:** Llama-family (`SmolLM2`, `Llama 3`, `Mistral`), `Qwen2` / `Qwen2.5`, and `Qwen4-35B-A3B` (2-shard MoE).
+- **Models:** `Llama 2/3/3.1/3.2`, `Mistral`, `SmolLM2`, `Qwen2` / `Qwen2.5`, `Qwen3`, `Gemma 2/3`, `Phi-3/4`, `Mixtral` / `Qwen-MoE` / `DeepSeek-MoE`, and `Qwen4-35B-A3B`.
 - **Server endpoints:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `GET /v1/models`, `GET /health`, `GET /ram`, `GET /metrics`.
 - **Requirements:** Linux x86-64 (works on both Intel and AMD CPUs).
 

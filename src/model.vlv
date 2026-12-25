@@ -1,25 +1,33 @@
 // ===========================================================================
-// Velvet-LLM Transformer Inference Engine (`src/model.vlv`)
+// Velvet-LLM Universal 6-Family Transformer Inference Engine (`src/model.vlv`)
 // ---------------------------------------------------------------------------
 // Expects `std/linux.vlv`, `std/arena.vlv`, `std/simd.vlv`, `src/io_util.vlv`,
 // `src/gguf.vlv`, `src/tokenizer.vlv`, `src/paged_kv_proof.vlv`,
-// `src/paged_kv.vlv`, `src/scheduler.vlv`, `src/threadpool.vlv`, and
-// `src/kernels_cpu.vlv`.
+// `src/paged_kv.vlv`, `src/scheduler.vlv`, `src/threadpool.vlv`,
+// `src/kernels_cpu.vlv`, `src/quant_ext.vlv`, `src/safetensors.vlv`, and
+// `src/arch_ext.vlv`.
 //
 // Features:
-//   - Supports Llama / SmolLM2 (no QKV bias, interleaved RoPE, tied embeddings)
-//     AND Qwen2.5 (QKV bias, NeoX split-half RoPE, tied or untied lm_head).
+//   - Universal GGUF Drop-In Engine for all 6 major open-weights LLM families:
+//       1 = Llama / SmolLM2 / Mistral / TinyLlama
+//       2 = Qwen2 / Qwen2.5 (QKV bias, NeoX RoPE)
+//       3 = Qwen3 (explicit key_length head_dim, per-head QK-Norm, NeoX RoPE)
+//       4 = Gemma 2 / Gemma 3 (sqrt(dim) embd scale, 1+w RMSNorm, GeGLU,
+//           post_attention/post_ffw norms, sliding window, attn & final softcap)
+//       5 = Phi-3 / Phi-4 (fused attn_qkv & fused gate|up ffn_up)
+//       6 = MoE (Mixtral / Qwen2-MoE / Qwen3-MoE / DeepSeek2: 3D stacked or
+//           per-expert tensors, Top-K softmax router, optional shared expert &
+//           QK-norm)
+//   - Full quantization coverage: Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0,
+//     Q4_0_8x8, F16, BF16, FP8, F32.
 //   - Zero-copy weight pointers directly into `gguf.vlv` mmap'd GGUF file.
-//   - Double-precision precomputed RoPE cos/sin tables.
 //   - Physical FP16 PagedAttention KV pool wired directly to `paged_kv.vlv`.
-//   - Unified `model_forward_batch`: supports single-token decode (`B=1`),
-//     batched prefill (`B>1` with 4-token weight-reusing quantized GEMM), and
-//     multi-sequence continuous batching (`scheduler.vlv`) with prefix caching!
+//   - ZERO-regression fast path preserved verbatim for Llama/SmolLM2 & Qwen2.
 // ===========================================================================
 
-// Model config scalars `m_cfg[24]`:
+// Model config scalars `m_cfg[24]` (ABI-preserved for speculative.vlv & vfuse_llm.vlv):
 //   [0]  loaded (0/1)
-//   [1]  arch_id (1=llama, 2=qwen2)
+//   [1]  arch_id (1=llama, 2=qwen2, 3=qwen3, 4=gemma, 5=phi3, 6=moe)
 //   [2]  dim
 //   [3]  hidden_dim
 //   [4]  n_layers
@@ -30,7 +38,7 @@
 //   [9]  kv_dim (n_kv_heads * head_dim)
 //   [10] vocab_size
 //   [11] max_ctx (clamped for RoPE table, e.g. 4096)
-//   [12] is_neox (1 for qwen2, 0 for llama)
+//   [12] is_neox (1 for qwen2/qwen3/gemma/phi3/qwen-moe, 0 for llama/mixtral/deepseek2)
 //   [13] rope_theta_bits (u32 in u64)
 //   [14] rms_eps_bits    (u32 in u64)
 //   [15] bos_id
@@ -43,6 +51,28 @@
 //   [22] load_ns
 //   [23] n_threads
 state m_cfg: [u64; 24].align(64)
+
+// Extended Universal Architecture Config `m_cfg_ext[24]`:
+//   [0]  q_dim (n_heads * head_dim; may differ from dim on Qwen3 & Gemma 2/3!)
+//   [1]  sub_arch (from gguf_meta_ext[9])
+//   [2]  attn_softcap_bits (f32 bits, 0 if none)
+//   [3]  final_softcap_bits (f32 bits, 0 if none)
+//   [4]  sliding_window (0 if none)
+//   [5]  sliding_window_pattern (0 => alternating even-local/odd-global for Gemma2; >0 => Gemma3)
+//   [6]  q_scale_bits (f32 bits: 1/sqrt(query_pre_attn_scalar) or 1/sqrt(head_dim))
+//   [7]  emb_scale_bits (f32 bits: sqrt(dim) for Gemma, 1.0 otherwise)
+//   [8]  n_experts
+//   [9]  top_k (expert_used_count)
+//   [10] exp_hdim (expert_feed_forward_length)
+//   [11] max_sh_hdim (max shared expert hidden dim)
+//   [12] moe_norm_topk (1 = renormalize top-k weights)
+//   [13] moe_scale_bits (f32 bits, default 1.0)
+//   [14] b_qkv_fused (scratch ptr inside m_act_arena for Phi-3 fused QKV)
+//   [15] b_ffn_fused (scratch ptr inside m_act_arena for Phi-3 fused gate|up)
+//   [16] b_moe_tmp (scratch ptr inside m_act_arena for MoE expert Wdown output)
+//   [17] use_universal_path (0 = fast untouched Llama/Qwen2 path, 1 = universal path)
+//   [18] max_hdim (max(hdim, exp_hdim, max_sh_hdim))
+state m_cfg_ext: [u64; 24].align(64)
 
 // Global weight pointers & GGML types:
 //   [0]=embd_p, [1]=embd_t, [2]=out_norm_p, [3]=lm_head_p, [4]=lm_head_t
@@ -69,11 +99,44 @@ state m_wup_t:       [u64; 64].align(64)
 state m_wdown_p:     [u64; 64].align(64)
 state m_wdown_t:     [u64; 64].align(64)
 
+// Extended per-layer pointers for Qwen3, Gemma 2/3, Phi-3/4, and MoE
+state m_q_norm_p:        [u64; 64].align(64)
+state m_k_norm_p:        [u64; 64].align(64)
+state m_post_attn_nrm_p: [u64; 64].align(64)
+state m_post_ffw_nrm_p:  [u64; 64].align(64)
+state m_wqkv_p:          [u64; 64].align(64)
+state m_wqkv_t:          [u64; 64].align(64)
+state m_bqkv_p:          [u64; 64].align(64)
+state m_ffn_fused_gu:    [u64; 64].align(64)
+state m_layer_is_moe:    [u64; 64].align(64)
+state m_moe_router_p:    [u64; 64].align(64)
+state m_moe_router_t:    [u64; 64].align(64)
+state m_moe_stacked:     [u64; 64].align(64)
+state m_moe_egate_p:     [u64; 64].align(64)
+state m_moe_egate_t:     [u64; 64].align(64)
+state m_moe_egate_st:    [u64; 64].align(64)
+state m_moe_eup_p:       [u64; 64].align(64)
+state m_moe_eup_t:       [u64; 64].align(64)
+state m_moe_eup_st:      [u64; 64].align(64)
+state m_moe_edown_p:     [u64; 64].align(64)
+state m_moe_edown_t:     [u64; 64].align(64)
+state m_moe_edown_st:    [u64; 64].align(64)
+state m_moe_sh_gate_p:   [u64; 64].align(64)
+state m_moe_sh_gate_t:   [u64; 64].align(64)
+state m_moe_sh_up_p:     [u64; 64].align(64)
+state m_moe_sh_up_t:     [u64; 64].align(64)
+state m_moe_sh_down_p:   [u64; 64].align(64)
+state m_moe_sh_down_t:   [u64; 64].align(64)
+state m_moe_sh_hdim:     [u64; 64].align(64)
+state m_moe_sh_ginp_p:   [u64; 64].align(64)
+state m_moe_sh_ginp_t:   [u64; 64].align(64)
+
 // Memory arenas (all anonymous RW mmap, cleanly unmapped on model_close)
-state m_rope_arena:   [u64; 2].align(64)  // cos[max_ctx * half] + sin[max_ctx * half]
-state m_kv_arena:     [u64; 2].align(64)  // physical PagedAttention FP16 KV pool
-state m_act_arena:    [u64; 2].align(64)  // batched activation workspace
-state m_repack_arena: [u64; 2].align(64)  // persistent Q4_0_8x8 repacked layer weights
+state m_rope_arena:    [u64; 2].align(64)  // cos[max_ctx * half] + sin[max_ctx * half]
+state m_kv_arena:      [u64; 2].align(64)  // physical PagedAttention FP16 KV pool
+state m_act_arena:     [u64; 2].align(64)  // batched activation workspace
+state m_repack_arena:  [u64; 2].align(64)  // persistent Q4_0_8x8 repacked layer weights
+state m_moe_exp_arena: [u64; 2].align(64)  // per-expert ptr table (only if non-stacked MoE)
 
 // Pointers inside `m_act_arena`
 //   [0]=x, [1]=xb, [2]=xb2, [3]=q, [4]=k, [5]=v, [6]=gate, [7]=up,
@@ -93,25 +156,44 @@ state m_rope_desc: [u64; 16].align(64)
 state m_seq_lens:  [u32; 64].align(64)
 
 // Tensor name literals
-const TN_EMBD:     [u8] = "token_embd.weight"
-const TN_OUT_NORM: [u8] = "output_norm.weight"
-const TN_OUTPUT:   [u8] = "output.weight"
-const TN_BLK_PFX:  [u8] = "blk."
-const TN_ATTN_NRM: [u8] = ".attn_norm.weight"
-const TN_WQ:       [u8] = ".attn_q.weight"
-const TN_BQ:       [u8] = ".attn_q.bias"
-const TN_WK:       [u8] = ".attn_k.weight"
-const TN_BK:       [u8] = ".attn_k.bias"
-const TN_WV:       [u8] = ".attn_v.weight"
-const TN_BV:       [u8] = ".attn_v.bias"
-const TN_WO:       [u8] = ".attn_output.weight"
-const TN_FFN_NRM:  [u8] = ".ffn_norm.weight"
-const TN_WGATE:    [u8] = ".ffn_gate.weight"
-const TN_WUP:      [u8] = ".ffn_up.weight"
-const TN_WDOWN:    [u8] = ".ffn_down.weight"
+const TN_EMBD:       [u8] = "token_embd.weight"
+const TN_OUT_NORM:   [u8] = "output_norm.weight"
+const TN_OUTPUT:     [u8] = "output.weight"
+const TN_BLK_PFX:    [u8] = "blk."
+const TN_ATTN_NRM:   [u8] = ".attn_norm.weight"
+const TN_WQ:         [u8] = ".attn_q.weight"
+const TN_BQ:         [u8] = ".attn_q.bias"
+const TN_WK:         [u8] = ".attn_k.weight"
+const TN_BK:         [u8] = ".attn_k.bias"
+const TN_WV:         [u8] = ".attn_v.weight"
+const TN_BV:         [u8] = ".attn_v.bias"
+const TN_WQKV:       [u8] = ".attn_qkv.weight"
+const TN_BQKV:       [u8] = ".attn_qkv.bias"
+const TN_QNRM:       [u8] = ".attn_q_norm.weight"
+const TN_KNRM:       [u8] = ".attn_k_norm.weight"
+const TN_WO:         [u8] = ".attn_output.weight"
+const TN_POST_ANRM:  [u8] = ".post_attention_norm.weight"
+const TN_FFN_NRM:    [u8] = ".ffn_norm.weight"
+const TN_POST_FNRM:  [u8] = ".post_ffw_norm.weight"
+const TN_WGATE:      [u8] = ".ffn_gate.weight"
+const TN_WUP:        [u8] = ".ffn_up.weight"
+const TN_WGU:        [u8] = ".ffn_gate_up.weight"
+const TN_WDOWN:      [u8] = ".ffn_down.weight"
+const TN_MOE_RTR:    [u8] = ".ffn_gate_inp.weight"
+const TN_MOE_G_EXPS: [u8] = ".ffn_gate_exps.weight"
+const TN_MOE_U_EXPS: [u8] = ".ffn_up_exps.weight"
+const TN_MOE_D_EXPS: [u8] = ".ffn_down_exps.weight"
+const TN_MOE_G_PFX:  [u8] = ".ffn_gate."
+const TN_MOE_U_PFX:  [u8] = ".ffn_up."
+const TN_MOE_D_PFX:  [u8] = ".ffn_down."
+const TN_W_SFX:      [u8] = ".weight"
+const TN_SH_GATE:    [u8] = ".ffn_gate_shexp.weight"
+const TN_SH_UP:      [u8] = ".ffn_up_shexp.weight"
+const TN_SH_DOWN:    [u8] = ".ffn_down_shexp.weight"
+const TN_SH_GINP:    [u8] = ".ffn_gate_inp_shexp.weight"
 
 // ---------------------------------------------------------------------------
-// 1. Tensor Name Builder & Model Arena Helpers
+// 1. Tensor Name Builder, Matrix Byte-Size Helper & Model Arena Helpers
 // ---------------------------------------------------------------------------
 
 fn m_fmt_blk_name(layer: u64, sfx_ptr: u64, sfx_len: u64) cap(io) -> u64 =
@@ -139,6 +221,48 @@ fn m_fmt_blk_name(layer: u64, sfx_ptr: u64, sfx_len: u64) cap(io) -> u64 =
 fn m_find_blk_tensor(layer: u64, sfx_ptr: u64, sfx_len: u64) cap(io) -> i64 =
     let nlen: u64 = m_fmt_blk_name(layer, sfx_ptr, sfx_len)
     gguf_find_tensor(ptr_of(m_tname_buf), nlen)
+
+// Format `blk.<L>.<pfx><E>.weight` for per-expert MoE tensors (E in 0..999)
+fn m_find_blk_exp_tensor(layer: u64, pfx_ptr: u64, pfx_len: u64, exp_id: u64) cap(io) -> i64 =
+    let p: u64 = m_fmt_blk_name(layer, pfx_ptr, pfx_len)
+    if exp_id >= 100 {
+        m_tname_buf[p] = u8(48 + (exp_id / 100))
+        p = p + 1
+    }
+    if exp_id >= 10 {
+        m_tname_buf[p] = u8(48 + ((exp_id / 10) % 10))
+        p = p + 1
+    }
+    m_tname_buf[p] = u8(48 + (exp_id % 10))
+    p = p + 1
+    let i: u64 = 0
+    loop {
+        if i >= TN_W_SFX.len { break }
+        m_tname_buf[p] = TN_W_SFX[i]
+        p = p + 1
+        i = i + 1
+    }
+    gguf_find_tensor(ptr_of(m_tname_buf), p)
+
+// Exact byte size of a 2D [N, K] weight matrix for any supported GGML type
+fn m_tensor_matrix_bytes(gtype: u64, N: u64, K: u64) with Inline -> u64 =
+    if gtype == 0 { N * (K << 2) }
+    else if gtype == 1 or gtype == 30 { N * (K << 1) }
+    else if gtype == 38 { N * K }
+    else if gtype == 2 { N * (K >> 5) * 18 }
+    else if gtype == 8 { N * (K >> 5) * 34 }
+    else if gtype == 12 { N * (K >> 8) * 144 }
+    else if gtype == 13 { N * (K >> 8) * 176 }
+    else if gtype == 14 { N * (K >> 8) * 210 }
+    else if gtype == 23 { N * (K >> 8) * 136 }
+    else { 0 }
+
+// Complete embedding row dequantizer (adds Q6_K = 14 on top of kernels_cpu.vlv!)
+fn m_dequant_emb_row(emb_p: u64, emb_t: u64, row: u64, dim: u64, dst: u64) with Inline cap(io) -> u64 =
+    if emb_t == 14 {
+        return arch_dequant_q6_k_row(emb_p + row * ((dim >> 8) * 210), dim, dst)
+    }
+    dequant_row_to_f32(emb_p, emb_t, row, dim, dst)
 
 fn m_alloc_arena(handle: u64, bytes: u64) cap(io) -> u64 =
     let old_p: u64 = ptr_read_u64(handle)
@@ -185,7 +309,7 @@ fn m_build_rope_tables(max_ctx: u64, head_dim: u64, theta_bits: u64) cap(io) -> 
     m_bufs[12] = sin_p
 
     // Compute inv_freq[j] = theta^(-2*j / head_dim) in f64
-    let inv_freq: [f64; 128]
+    let inv_freq: [f64; 256]
     let theta_f32: f32 = bits_to_f32(u32(theta_bits))
     let theta_f64: f64 = f64_from_i64(i64(theta_f32))
     let ln_th: f64 = ln_f64(if theta_f64 > 1.0 { theta_f64 } else { 10000.0 })
@@ -226,6 +350,7 @@ fn model_close() cap(io) -> u64 =
     _ = m_free_arena(ptr_of(m_kv_arena))
     _ = m_free_arena(ptr_of(m_act_arena))
     _ = m_free_arena(ptr_of(m_repack_arena))
+    _ = m_free_arena(ptr_of(m_moe_exp_arena))
     _ = gguf_close()
     m_cfg[0] = 0
     0
@@ -242,14 +367,15 @@ fn m_repack_one_q4(pSrc: u64, pDst: u64, N: u64, K: u64, nt: u64) cap(io) -> u64
     }
     0
 
-// Load GGUF model, initialize tokenizer, threadpool, RoPE tables, paged KV pool,
-// and batched activation workspace.
+// Load GGUF model (all 6 open-weights families), initialize tokenizer, threadpool,
+// RoPE tables, paged KV pool, and batched activation workspace.
 // `n_threads`: 0 => default 14 physical cores.
 // `kv_blocks`: 0 => default 256 physical blocks (4096 token slots).
 fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) cap(io) -> i64 =
     let t0: u64 = now_ns()
     _ = kernels_init()
     _ = quant_ext_init()
+    _ = arch_ext_init()
     let nt_r: i64 = tp_init(if n_threads == 0 { 14 } else { n_threads })
     if nt_r < 0 { return -100 + nt_r }
 
@@ -259,7 +385,24 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     let trc: i64 = tok_init()
     if trc < 0 { return -300 + trc }
 
+    for i in 0..24 { m_cfg_ext[i] = 0 }
+    for i in 0..64 {
+        m_q_norm_p[i] = 0; m_k_norm_p[i] = 0
+        m_post_attn_nrm_p[i] = 0; m_post_ffw_nrm_p[i] = 0
+        m_wqkv_p[i] = 0; m_wqkv_t[i] = 0; m_bqkv_p[i] = 0
+        m_ffn_fused_gu[i] = 0; m_layer_is_moe[i] = 0
+        m_moe_router_p[i] = 0; m_moe_router_t[i] = 0; m_moe_stacked[i] = 0
+        m_moe_egate_p[i] = 0; m_moe_egate_t[i] = 0; m_moe_egate_st[i] = 0
+        m_moe_eup_p[i] = 0; m_moe_eup_t[i] = 0; m_moe_eup_st[i] = 0
+        m_moe_edown_p[i] = 0; m_moe_edown_t[i] = 0; m_moe_edown_st[i] = 0
+        m_moe_sh_gate_p[i] = 0; m_moe_sh_gate_t[i] = 0
+        m_moe_sh_up_p[i] = 0; m_moe_sh_up_t[i] = 0
+        m_moe_sh_down_p[i] = 0; m_moe_sh_down_t[i] = 0
+        m_moe_sh_hdim[i] = 0; m_moe_sh_ginp_p[i] = 0; m_moe_sh_ginp_t[i] = 0
+    }
+
     let arch: u64 = gguf_meta[5]
+    let sub_arch: u64 = gguf_meta_ext[9]
     let dim: u64 = gguf_meta[6]
     let hdim: u64 = gguf_meta[7]
     let n_layers: u64 = gguf_meta[8]
@@ -267,14 +410,23 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     let n_kv_heads: u64 = gguf_meta[10]
     let vocab: u64 = gguf_meta[11]
     let ctx_len: u64 = gguf_meta[12]
-    let head_dim: u64 = if gguf_meta[13] > 0 { gguf_meta[13] } else { dim / n_heads }
-    if n_layers == 0 or n_layers > 64 or n_heads == 0 or n_kv_heads == 0 or dim == 0 {
+    let head_dim: u64 = if gguf_meta_ext[0] > 0 { gguf_meta_ext[0] }
+                        else if gguf_meta[13] > 0 { gguf_meta[13] }
+                        else if n_heads > 0 { dim / n_heads }
+                        else { 0 }
+    if n_layers == 0 or n_layers > 64 or n_heads == 0 or n_kv_heads == 0 or dim == 0 or head_dim == 0 {
         return -400
     }
+    let q_dim: u64 = n_heads * head_dim
+    let kv_dim: u64 = n_kv_heads * head_dim
 
     let max_ctx: u64 = if ctx_len > 4096 { 4096 } else if ctx_len == 0 { 2048 } else { ctx_len }
     let max_b: u64 = if max_batch == 0 { 64 } else if max_batch > 64 { 64 } else { max_batch }
     let kv_blks: u64 = if kv_blocks == 0 { 256 } else if kv_blocks > 4096 { 4096 } else { kv_blocks }
+
+    let is_neox: u64 = if arch == 2 or arch == 3 or arch == 4 or arch == 5 { 1 }
+                       else if arch == 6 { if sub_arch == 5 or sub_arch == 8 { 0 } else { 1 } }
+                       else { 0 }
 
     m_cfg[1] = arch
     m_cfg[2] = dim
@@ -284,10 +436,10 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     m_cfg[6] = n_kv_heads
     m_cfg[7] = head_dim
     m_cfg[8] = n_heads / n_kv_heads
-    m_cfg[9] = n_kv_heads * head_dim
+    m_cfg[9] = kv_dim
     m_cfg[10] = vocab
     m_cfg[11] = max_ctx
-    m_cfg[12] = if arch == 2 { 1 } else { 0 }  // NeoX RoPE for Qwen2, interleaved for Llama
+    m_cfg[12] = is_neox
     m_cfg[13] = gguf_meta[14]
     m_cfg[14] = gguf_meta[15]
     m_cfg[15] = gguf_meta[18]
@@ -295,6 +447,36 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     m_cfg[17] = max_b
     m_cfg[18] = kv_blks
     m_cfg[23] = u64(nt_r)
+
+    // Extended architecture configuration
+    let q_pre_bits: u64 = gguf_meta_ext[15]
+    let q_scale_f: f32 = if q_pre_bits != 0 {
+        let qv: f32 = bits_to_f32(u32(q_pre_bits))
+        if qv > 0.0 { 1.0 / f32_sqrt(qv) } else { 1.0 / f32_sqrt(f32(i64(head_dim))) }
+    } else {
+        1.0 / f32_sqrt(f32(i64(head_dim)))
+    }
+    let emb_scale_f: f32 = if arch == 4 { f32_sqrt(f32(i64(dim))) } else { 1.0 }
+    let moe_scale_f: f32 = if gguf_meta_ext[13] != 0 { bits_to_f32(u32(gguf_meta_ext[13])) } else { 1.0 }
+
+    let n_experts: u64 = gguf_meta_ext[5]
+    let top_k: u64 = if gguf_meta_ext[6] > 0 { gguf_meta_ext[6] } else if n_experts > 0 { 2 } else { 0 }
+    let exp_hdim: u64 = if gguf_meta_ext[7] > 0 { gguf_meta_ext[7] } else { hdim }
+
+    m_cfg_ext[0]  = q_dim
+    m_cfg_ext[1]  = sub_arch
+    m_cfg_ext[2]  = gguf_meta_ext[2]              // attn_logit_softcap_bits
+    m_cfg_ext[3]  = gguf_meta_ext[3]              // final_logit_softcap_bits
+    m_cfg_ext[4]  = gguf_meta_ext[4]              // sliding_window
+    m_cfg_ext[5]  = gguf_meta_ext[14]             // sliding_window_pattern
+    m_cfg_ext[6]  = u64(f32_to_bits(q_scale_f))
+    m_cfg_ext[7]  = u64(f32_to_bits(emb_scale_f))
+    m_cfg_ext[8]  = n_experts
+    m_cfg_ext[9]  = top_k
+    m_cfg_ext[10] = exp_hdim
+    m_cfg_ext[11] = gguf_meta_ext[11]
+    m_cfg_ext[12] = if gguf_meta_ext[16] != 0 { gguf_meta_ext[12] } else { 1 }
+    m_cfg_ext[13] = u64(f32_to_bits(moe_scale_f))
 
     // Resolve global tensors
     let i_emb: i64 = gguf_find_tensor(ptr_of(TN_EMBD), TN_EMBD.len)
@@ -308,66 +490,220 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
         m_glob_w[3] = gguf_tensor_ptr(u64(i_out))
         m_glob_w[4] = gguf_tensor_type(u64(i_out))
     } else {
-        // Tied embeddings (e.g. SmolLM2-135M)
+        // Tied embeddings (e.g. SmolLM2-135M, Gemma 2/3, Qwen3-0.6B)
         m_glob_w[3] = m_glob_w[0]
         m_glob_w[4] = m_glob_w[1]
     }
 
-    // Resolve all layer tensors
+    // Resolve all layer tensors (supports standard, QK-norm, Gemma post-norms,
+    // Phi-3/4 fused QKV & gate|up, and stacked/per-expert MoE + shared expert!)
+    let any_special: u64 = if arch >= 3 or q_dim != dim { 1 } else { 0 }
+    let any_fused_qkv: u64 = 0
+    let any_fused_gu: u64 = 0
+    let any_moe: u64 = 0
+    let max_sh_hdim: u64 = m_cfg_ext[11]
+    let moe_exp_tbl: u64 = 0
+
     let l: u64 = 0
     loop {
         if l >= n_layers { break }
         let ian: i64 = m_find_blk_tensor(l, ptr_of(TN_ATTN_NRM), TN_ATTN_NRM.len)
-        let iq:  i64 = m_find_blk_tensor(l, ptr_of(TN_WQ), TN_WQ.len)
-        let ik:  i64 = m_find_blk_tensor(l, ptr_of(TN_WK), TN_WK.len)
-        let iv:  i64 = m_find_blk_tensor(l, ptr_of(TN_WV), TN_WV.len)
         let io:  i64 = m_find_blk_tensor(l, ptr_of(TN_WO), TN_WO.len)
         let ifn: i64 = m_find_blk_tensor(l, ptr_of(TN_FFN_NRM), TN_FFN_NRM.len)
-        let ig:  i64 = m_find_blk_tensor(l, ptr_of(TN_WGATE), TN_WGATE.len)
-        let iu:  i64 = m_find_blk_tensor(l, ptr_of(TN_WUP), TN_WUP.len)
-        let id:  i64 = m_find_blk_tensor(l, ptr_of(TN_WDOWN), TN_WDOWN.len)
-        if ian < 0 or iq < 0 or ik < 0 or iv < 0 or io < 0 or ifn < 0 or ig < 0 or iu < 0 or id < 0 {
-            return -410
-        }
+        if ian < 0 or io < 0 or ifn < 0 { return -410 }
         m_attn_norm_p[l] = gguf_tensor_ptr(u64(ian))
-        m_wq_p[l] = gguf_tensor_ptr(u64(iq)); m_wq_t[l] = gguf_tensor_type(u64(iq))
-        m_wk_p[l] = gguf_tensor_ptr(u64(ik)); m_wk_t[l] = gguf_tensor_type(u64(ik))
-        m_wv_p[l] = gguf_tensor_ptr(u64(iv)); m_wv_t[l] = gguf_tensor_type(u64(iv))
         m_wo_p[l] = gguf_tensor_ptr(u64(io)); m_wo_t[l] = gguf_tensor_type(u64(io))
         m_ffn_norm_p[l] = gguf_tensor_ptr(u64(ifn))
-        m_wgate_p[l] = gguf_tensor_ptr(u64(ig)); m_wgate_t[l] = gguf_tensor_type(u64(ig))
-        m_wup_p[l]   = gguf_tensor_ptr(u64(iu)); m_wup_t[l]   = gguf_tensor_type(u64(iu))
-        m_wdown_p[l] = gguf_tensor_ptr(u64(id)); m_wdown_t[l] = gguf_tensor_type(u64(id))
 
-        let ibq: i64 = m_find_blk_tensor(l, ptr_of(TN_BQ), TN_BQ.len)
-        let ibk: i64 = m_find_blk_tensor(l, ptr_of(TN_BK), TN_BK.len)
-        let ibv: i64 = m_find_blk_tensor(l, ptr_of(TN_BV), TN_BV.len)
-        m_bq_p[l] = if ibq >= 0 { gguf_tensor_ptr(u64(ibq)) } else { 0 }
-        m_bk_p[l] = if ibk >= 0 { gguf_tensor_ptr(u64(ibk)) } else { 0 }
-        m_bv_p[l] = if ibv >= 0 { gguf_tensor_ptr(u64(ibv)) } else { 0 }
+        // QKV: fused `attn_qkv` (Phi-3/4) OR separate `attn_q`/`attn_k`/`attn_v`
+        let iqkv: i64 = m_find_blk_tensor(l, ptr_of(TN_WQKV), TN_WQKV.len)
+        if iqkv >= 0 {
+            m_wqkv_p[l] = gguf_tensor_ptr(u64(iqkv))
+            m_wqkv_t[l] = gguf_tensor_type(u64(iqkv))
+            let ibqkv: i64 = m_find_blk_tensor(l, ptr_of(TN_BQKV), TN_BQKV.len)
+            m_bqkv_p[l] = if ibqkv >= 0 { gguf_tensor_ptr(u64(ibqkv)) } else { 0 }
+            m_wq_p[l] = 0; m_wq_t[l] = 0; m_bq_p[l] = 0
+            m_wk_p[l] = 0; m_wk_t[l] = 0; m_bk_p[l] = 0
+            m_wv_p[l] = 0; m_wv_t[l] = 0; m_bv_p[l] = 0
+            any_fused_qkv = 1
+            any_special = 1
+        } else {
+            let iq: i64 = m_find_blk_tensor(l, ptr_of(TN_WQ), TN_WQ.len)
+            let ik: i64 = m_find_blk_tensor(l, ptr_of(TN_WK), TN_WK.len)
+            let iv: i64 = m_find_blk_tensor(l, ptr_of(TN_WV), TN_WV.len)
+            if iq < 0 or ik < 0 or iv < 0 { return -411 }
+            m_wq_p[l] = gguf_tensor_ptr(u64(iq)); m_wq_t[l] = gguf_tensor_type(u64(iq))
+            m_wk_p[l] = gguf_tensor_ptr(u64(ik)); m_wk_t[l] = gguf_tensor_type(u64(ik))
+            m_wv_p[l] = gguf_tensor_ptr(u64(iv)); m_wv_t[l] = gguf_tensor_type(u64(iv))
+            let ibq: i64 = m_find_blk_tensor(l, ptr_of(TN_BQ), TN_BQ.len)
+            let ibk: i64 = m_find_blk_tensor(l, ptr_of(TN_BK), TN_BK.len)
+            let ibv: i64 = m_find_blk_tensor(l, ptr_of(TN_BV), TN_BV.len)
+            m_bq_p[l] = if ibq >= 0 { gguf_tensor_ptr(u64(ibq)) } else { 0 }
+            m_bk_p[l] = if ibk >= 0 { gguf_tensor_ptr(u64(ibk)) } else { 0 }
+            m_bv_p[l] = if ibv >= 0 { gguf_tensor_ptr(u64(ibv)) } else { 0 }
+        }
+
+        // Optional Qwen3 / Qwen3-MoE / Gemma3 per-head QK-Norm
+        let iqn: i64 = m_find_blk_tensor(l, ptr_of(TN_QNRM), TN_QNRM.len)
+        let ikn: i64 = m_find_blk_tensor(l, ptr_of(TN_KNRM), TN_KNRM.len)
+        if iqn >= 0 { m_q_norm_p[l] = gguf_tensor_ptr(u64(iqn)); any_special = 1 }
+        if ikn >= 0 { m_k_norm_p[l] = gguf_tensor_ptr(u64(ikn)); any_special = 1 }
+
+        // Optional Gemma 2/3 post-attention & post-ffw RMSNorms
+        let ipan: i64 = m_find_blk_tensor(l, ptr_of(TN_POST_ANRM), TN_POST_ANRM.len)
+        let ipfn: i64 = m_find_blk_tensor(l, ptr_of(TN_POST_FNRM), TN_POST_FNRM.len)
+        if ipan >= 0 { m_post_attn_nrm_p[l] = gguf_tensor_ptr(u64(ipan)); any_special = 1 }
+        if ipfn >= 0 { m_post_ffw_nrm_p[l]  = gguf_tensor_ptr(u64(ipfn)); any_special = 1 }
+
+        // FFN: MoE (stacked 3D OR per-expert 2D + optional shared expert) OR Fused Phi-3 OR Standard Dense
+        let irtr: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_RTR), TN_MOE_RTR.len)
+        if irtr >= 0 {
+            m_layer_is_moe[l] = 1
+            m_moe_router_p[l] = gguf_tensor_ptr(u64(irtr))
+            m_moe_router_t[l] = gguf_tensor_type(u64(irtr))
+            if n_experts == 0 {
+                n_experts = gguf_tensor_dim(u64(irtr), 1)
+                m_cfg_ext[8] = n_experts
+                if top_k == 0 { top_k = 2; m_cfg_ext[9] = 2 }
+            }
+            let ige: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_G_EXPS), TN_MOE_G_EXPS.len)
+            let iue: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_U_EXPS), TN_MOE_U_EXPS.len)
+            let ide: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_D_EXPS), TN_MOE_D_EXPS.len)
+            if ige >= 0 and iue >= 0 and ide >= 0 {
+                m_moe_stacked[l] = 1
+                if exp_hdim == 0 { exp_hdim = gguf_tensor_dim(u64(ige), 1); m_cfg_ext[10] = exp_hdim }
+                let gtg: u64 = gguf_tensor_type(u64(ige))
+                let gtu: u64 = gguf_tensor_type(u64(iue))
+                let gtd: u64 = gguf_tensor_type(u64(ide))
+                m_moe_egate_p[l] = gguf_tensor_ptr(u64(ige)); m_moe_egate_t[l] = gtg
+                m_moe_eup_p[l]   = gguf_tensor_ptr(u64(iue)); m_moe_eup_t[l]   = gtu
+                m_moe_edown_p[l] = gguf_tensor_ptr(u64(ide)); m_moe_edown_t[l] = gtd
+                m_moe_egate_st[l] = m_tensor_matrix_bytes(gtg, exp_hdim, dim)
+                m_moe_eup_st[l]   = m_tensor_matrix_bytes(gtu, exp_hdim, dim)
+                m_moe_edown_st[l] = m_tensor_matrix_bytes(gtd, dim, exp_hdim)
+            } else {
+                // Per-expert 2D tensors (`blk.L.ffn_gate.E.weight`, etc.)
+                if n_experts == 0 { return -414 }
+                if moe_exp_tbl == 0 {
+                    let tbl_b: u64 = n_layers * n_experts * 24
+                    moe_exp_tbl = m_alloc_arena(ptr_of(m_moe_exp_arena), tbl_b)
+                    if moe_exp_tbl == 0 { return -415 }
+                }
+                m_moe_stacked[l] = 0
+                let e: u64 = 0
+                loop {
+                    if e >= n_experts { break }
+                    let eg: i64 = m_find_blk_exp_tensor(l, ptr_of(TN_MOE_G_PFX), TN_MOE_G_PFX.len, e)
+                    let eu: i64 = m_find_blk_exp_tensor(l, ptr_of(TN_MOE_U_PFX), TN_MOE_U_PFX.len, e)
+                    let ed: i64 = m_find_blk_exp_tensor(l, ptr_of(TN_MOE_D_PFX), TN_MOE_D_PFX.len, e)
+                    if eg < 0 or eu < 0 or ed < 0 { return -416 }
+                    if e == 0 {
+                        if exp_hdim == 0 { exp_hdim = gguf_tensor_dim(u64(eg), 1); m_cfg_ext[10] = exp_hdim }
+                        m_moe_egate_t[l] = gguf_tensor_type(u64(eg))
+                        m_moe_eup_t[l]   = gguf_tensor_type(u64(eu))
+                        m_moe_edown_t[l] = gguf_tensor_type(u64(ed))
+                    }
+                    let slot_p: u64 = moe_exp_tbl + (l * n_experts + e) * 24
+                    _ = ptr_write_u64(slot_p,      gguf_tensor_ptr(u64(eg)))
+                    _ = ptr_write_u64(slot_p + 8,  gguf_tensor_ptr(u64(eu)))
+                    _ = ptr_write_u64(slot_p + 16, gguf_tensor_ptr(u64(ed)))
+                    e = e + 1
+                }
+            }
+            // Optional Shared Expert (Qwen2-MoE / Qwen3-MoE / DeepSeek2)
+            let isg: i64 = m_find_blk_tensor(l, ptr_of(TN_SH_GATE), TN_SH_GATE.len)
+            let isu: i64 = m_find_blk_tensor(l, ptr_of(TN_SH_UP),   TN_SH_UP.len)
+            let isd: i64 = m_find_blk_tensor(l, ptr_of(TN_SH_DOWN), TN_SH_DOWN.len)
+            if isg >= 0 and isu >= 0 and isd >= 0 {
+                let sh_hd: u64 = gguf_tensor_dim(u64(isg), 1)
+                m_moe_sh_gate_p[l] = gguf_tensor_ptr(u64(isg)); m_moe_sh_gate_t[l] = gguf_tensor_type(u64(isg))
+                m_moe_sh_up_p[l]   = gguf_tensor_ptr(u64(isu)); m_moe_sh_up_t[l]   = gguf_tensor_type(u64(isu))
+                m_moe_sh_down_p[l] = gguf_tensor_ptr(u64(isd)); m_moe_sh_down_t[l] = gguf_tensor_type(u64(isd))
+                m_moe_sh_hdim[l]   = sh_hd
+                if sh_hd > max_sh_hdim { max_sh_hdim = sh_hd }
+                let isgi: i64 = m_find_blk_tensor(l, ptr_of(TN_SH_GINP), TN_SH_GINP.len)
+                if isgi >= 0 {
+                    m_moe_sh_ginp_p[l] = gguf_tensor_ptr(u64(isgi))
+                    m_moe_sh_ginp_t[l] = gguf_tensor_type(u64(isgi))
+                }
+            }
+            m_wgate_p[l] = 0; m_wgate_t[l] = 0
+            m_wup_p[l]   = 0; m_wup_t[l]   = 0
+            m_wdown_p[l] = 0; m_wdown_t[l] = 0
+            any_moe = 1
+            any_special = 1
+        } else {
+            let ig: i64 = m_find_blk_tensor(l, ptr_of(TN_WGATE), TN_WGATE.len)
+            let iu: i64 = m_find_blk_tensor(l, ptr_of(TN_WUP),   TN_WUP.len)
+            let id: i64 = m_find_blk_tensor(l, ptr_of(TN_WDOWN), TN_WDOWN.len)
+            if id < 0 { return -412 }
+            m_wdown_p[l] = gguf_tensor_ptr(u64(id)); m_wdown_t[l] = gguf_tensor_type(u64(id))
+            if ig >= 0 and iu >= 0 {
+                m_wgate_p[l] = gguf_tensor_ptr(u64(ig)); m_wgate_t[l] = gguf_tensor_type(u64(ig))
+                m_wup_p[l]   = gguf_tensor_ptr(u64(iu)); m_wup_t[l]   = gguf_tensor_type(u64(iu))
+            } else {
+                // Phi-3 / Phi-4 fused `ffn_up.weight` [dim, 2*hdim] (or `ffn_gate_up.weight`)
+                let igu: i64 = if iu >= 0 { iu } else { m_find_blk_tensor(l, ptr_of(TN_WGU), TN_WGU.len) }
+                if igu < 0 { return -413 }
+                m_ffn_fused_gu[l] = 1
+                m_wgate_p[l] = 0; m_wgate_t[l] = 0
+                m_wup_p[l] = gguf_tensor_ptr(u64(igu)); m_wup_t[l] = gguf_tensor_type(u64(igu))
+                any_fused_gu = 1
+                any_special = 1
+            }
+        }
         l = l + 1
     }
 
+    let max_hdim: u64 = hdim
+    if exp_hdim > max_hdim { max_hdim = exp_hdim }
+    if max_sh_hdim > max_hdim { max_hdim = max_sh_hdim }
+    m_cfg_ext[11] = max_sh_hdim
+    m_cfg_ext[17] = any_special
+    m_cfg_ext[18] = max_hdim
+
     // Parallel 14-core Q4_0 -> persistent compact 144B Q4_0_8x8 (type 102) repacking!
-    let kv_dim: u64 = m_cfg[9]
+    // Guarded for aligned dims & non-mixed QKV/Gate-Up groups so mixed-quant models stay exact!
     let can_rp_dim: u64 = if (dim & 31) == 0 { 1 } else { 0 }
+    let can_rp_q:   u64 = if can_rp_dim == 1 and (q_dim & 31) == 0 { 1 } else { 0 }
     let can_rp_kv:  u64 = if can_rp_dim == 1 and (kv_dim & 7) == 0 { 1 } else { 0 }
-    let can_rp_hd:  u64 = if can_rp_dim == 1 and (hdim & 31) == 0 { 1 } else { 0 }
-    let sz_rp_q:  u64 = m_align64((dim >> 3) * (dim >> 5) * 144)
-    let sz_rp_kv: u64 = m_align64((kv_dim >> 3) * (dim >> 5) * 144)
-    let sz_rp_gu: u64 = m_align64((hdim >> 3) * (dim >> 5) * 144)
-    let sz_rp_dn: u64 = m_align64((dim >> 3) * (hdim >> 5) * 144)
+    let can_rp_hd:  u64 = if can_rp_dim == 1 and hdim > 0 and (hdim & 31) == 0 { 1 } else { 0 }
+    let qkv_tot: u64 = q_dim + (kv_dim << 1)
+    let can_rp_qkv: u64 = if can_rp_dim == 1 and (qkv_tot & 7) == 0 { 1 } else { 0 }
+    let sz_rp_q:    u64 = m_align64((q_dim >> 3) * (dim >> 5) * 144)
+    let sz_rp_kv:   u64 = m_align64((kv_dim >> 3) * (dim >> 5) * 144)
+    let sz_rp_wo:   u64 = m_align64((dim >> 3) * (q_dim >> 5) * 144)
+    let sz_rp_qkv:  u64 = m_align64((qkv_tot >> 3) * (dim >> 5) * 144)
+    let sz_rp_gu:   u64 = m_align64((hdim >> 3) * (dim >> 5) * 144)
+    let sz_rp_fgu:  u64 = m_align64(((hdim << 1) >> 3) * (dim >> 5) * 144)
+    let sz_rp_dn:   u64 = m_align64((dim >> 3) * (hdim >> 5) * 144)
     let tot_rp: u64 = 0
     l = 0
     loop {
         if l >= n_layers { break }
-        if can_rp_dim == 1 and m_wq_t[l] == 2 { tot_rp = tot_rp + sz_rp_q }
-        if can_rp_kv  == 1 and m_wk_t[l] == 2 { tot_rp = tot_rp + sz_rp_kv }
-        if can_rp_kv  == 1 and m_wv_t[l] == 2 { tot_rp = tot_rp + sz_rp_kv }
-        if can_rp_dim == 1 and m_wo_t[l] == 2 { tot_rp = tot_rp + sz_rp_q }
-        if can_rp_hd  == 1 and m_wgate_t[l] == 2 { tot_rp = tot_rp + sz_rp_gu }
-        if can_rp_hd  == 1 and m_wup_t[l]   == 2 { tot_rp = tot_rp + sz_rp_gu }
-        if can_rp_hd  == 1 and m_wdown_t[l] == 2 { tot_rp = tot_rp + sz_rp_dn }
+        if m_wqkv_p[l] != 0 {
+            if can_rp_qkv == 1 and m_wqkv_t[l] == 2 { tot_rp = tot_rp + sz_rp_qkv }
+        } else {
+            let qkv_all_pk: u64 = if m_is_pack_qtype(m_wq_t[l]) == 1 and m_is_pack_qtype(m_wk_t[l]) == 1 and m_is_pack_qtype(m_wv_t[l]) == 1 { 1 } else { 0 }
+            if qkv_all_pk == 1 {
+                if can_rp_q  == 1 and m_wq_t[l] == 2 { tot_rp = tot_rp + sz_rp_q }
+                if can_rp_kv == 1 and m_wk_t[l] == 2 { tot_rp = tot_rp + sz_rp_kv }
+                if can_rp_kv == 1 and m_wv_t[l] == 2 { tot_rp = tot_rp + sz_rp_kv }
+            }
+        }
+        if can_rp_q == 1 and m_wo_t[l] == 2 { tot_rp = tot_rp + sz_rp_wo }
+        if m_layer_is_moe[l] == 0 {
+            if m_ffn_fused_gu[l] == 1 {
+                if can_rp_hd == 1 and m_wup_t[l] == 2 { tot_rp = tot_rp + sz_rp_fgu }
+            } else {
+                let gu_all_pk: u64 = if m_is_pack_qtype(m_wgate_t[l]) == 1 and m_is_pack_qtype(m_wup_t[l]) == 1 { 1 } else { 0 }
+                if gu_all_pk == 1 {
+                    if can_rp_hd == 1 and m_wgate_t[l] == 2 { tot_rp = tot_rp + sz_rp_gu }
+                    if can_rp_hd == 1 and m_wup_t[l]   == 2 { tot_rp = tot_rp + sz_rp_gu }
+                }
+            }
+            if can_rp_hd == 1 and m_wdown_t[l] == 2 { tot_rp = tot_rp + sz_rp_dn }
+        }
         l = l + 1
     }
     if tot_rp > 0 {
@@ -377,33 +713,55 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
         l = 0
         loop {
             if l >= n_layers { break }
-            if can_rp_dim == 1 and m_wq_t[l] == 2 {
-                _ = m_repack_one_q4(m_wq_p[l], rcur, dim, dim, nt_rp)
-                m_wq_p[l] = rcur; m_wq_t[l] = 102; rcur = rcur + sz_rp_q
+            if m_wqkv_p[l] != 0 {
+                if can_rp_qkv == 1 and m_wqkv_t[l] == 2 {
+                    _ = m_repack_one_q4(m_wqkv_p[l], rcur, qkv_tot, dim, nt_rp)
+                    m_wqkv_p[l] = rcur; m_wqkv_t[l] = 102; rcur = rcur + sz_rp_qkv
+                }
+            } else {
+                let qkv_all_pk: u64 = if m_is_pack_qtype(m_wq_t[l]) == 1 and m_is_pack_qtype(m_wk_t[l]) == 1 and m_is_pack_qtype(m_wv_t[l]) == 1 { 1 } else { 0 }
+                if qkv_all_pk == 1 {
+                    if can_rp_q == 1 and m_wq_t[l] == 2 {
+                        _ = m_repack_one_q4(m_wq_p[l], rcur, q_dim, dim, nt_rp)
+                        m_wq_p[l] = rcur; m_wq_t[l] = 102; rcur = rcur + sz_rp_q
+                    }
+                    if can_rp_kv == 1 and m_wk_t[l] == 2 {
+                        _ = m_repack_one_q4(m_wk_p[l], rcur, kv_dim, dim, nt_rp)
+                        m_wk_p[l] = rcur; m_wk_t[l] = 102; rcur = rcur + sz_rp_kv
+                    }
+                    if can_rp_kv == 1 and m_wv_t[l] == 2 {
+                        _ = m_repack_one_q4(m_wv_p[l], rcur, kv_dim, dim, nt_rp)
+                        m_wv_p[l] = rcur; m_wv_t[l] = 102; rcur = rcur + sz_rp_kv
+                    }
+                }
             }
-            if can_rp_kv == 1 and m_wk_t[l] == 2 {
-                _ = m_repack_one_q4(m_wk_p[l], rcur, kv_dim, dim, nt_rp)
-                m_wk_p[l] = rcur; m_wk_t[l] = 102; rcur = rcur + sz_rp_kv
+            if can_rp_q == 1 and m_wo_t[l] == 2 {
+                _ = m_repack_one_q4(m_wo_p[l], rcur, dim, q_dim, nt_rp)
+                m_wo_p[l] = rcur; m_wo_t[l] = 102; rcur = rcur + sz_rp_wo
             }
-            if can_rp_kv == 1 and m_wv_t[l] == 2 {
-                _ = m_repack_one_q4(m_wv_p[l], rcur, kv_dim, dim, nt_rp)
-                m_wv_p[l] = rcur; m_wv_t[l] = 102; rcur = rcur + sz_rp_kv
-            }
-            if can_rp_dim == 1 and m_wo_t[l] == 2 {
-                _ = m_repack_one_q4(m_wo_p[l], rcur, dim, dim, nt_rp)
-                m_wo_p[l] = rcur; m_wo_t[l] = 102; rcur = rcur + sz_rp_q
-            }
-            if can_rp_hd == 1 and m_wgate_t[l] == 2 {
-                _ = m_repack_one_q4(m_wgate_p[l], rcur, hdim, dim, nt_rp)
-                m_wgate_p[l] = rcur; m_wgate_t[l] = 102; rcur = rcur + sz_rp_gu
-            }
-            if can_rp_hd == 1 and m_wup_t[l] == 2 {
-                _ = m_repack_one_q4(m_wup_p[l], rcur, hdim, dim, nt_rp)
-                m_wup_p[l] = rcur; m_wup_t[l] = 102; rcur = rcur + sz_rp_gu
-            }
-            if can_rp_hd == 1 and m_wdown_t[l] == 2 {
-                _ = m_repack_one_q4(m_wdown_p[l], rcur, dim, hdim, nt_rp)
-                m_wdown_p[l] = rcur; m_wdown_t[l] = 102; rcur = rcur + sz_rp_dn
+            if m_layer_is_moe[l] == 0 {
+                if m_ffn_fused_gu[l] == 1 {
+                    if can_rp_hd == 1 and m_wup_t[l] == 2 {
+                        _ = m_repack_one_q4(m_wup_p[l], rcur, hdim << 1, dim, nt_rp)
+                        m_wup_p[l] = rcur; m_wup_t[l] = 102; rcur = rcur + sz_rp_fgu
+                    }
+                } else {
+                    let gu_all_pk: u64 = if m_is_pack_qtype(m_wgate_t[l]) == 1 and m_is_pack_qtype(m_wup_t[l]) == 1 { 1 } else { 0 }
+                    if gu_all_pk == 1 {
+                        if can_rp_hd == 1 and m_wgate_t[l] == 2 {
+                            _ = m_repack_one_q4(m_wgate_p[l], rcur, hdim, dim, nt_rp)
+                            m_wgate_p[l] = rcur; m_wgate_t[l] = 102; rcur = rcur + sz_rp_gu
+                        }
+                        if can_rp_hd == 1 and m_wup_t[l] == 2 {
+                            _ = m_repack_one_q4(m_wup_p[l], rcur, hdim, dim, nt_rp)
+                            m_wup_p[l] = rcur; m_wup_t[l] = 102; rcur = rcur + sz_rp_gu
+                        }
+                    }
+                }
+                if can_rp_hd == 1 and m_wdown_t[l] == 2 {
+                    _ = m_repack_one_q4(m_wdown_p[l], rcur, dim, hdim, nt_rp)
+                    m_wdown_p[l] = rcur; m_wdown_t[l] = 102; rcur = rcur + sz_rp_dn
+                }
             }
             l = l + 1
         }
@@ -423,26 +781,31 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     if m_alloc_arena(ptr_of(m_kv_arena), kv_bytes) == 0 { return -421 }
     _ = kv_init(kv_blks)
 
-    // Allocate unified batched activation workspace (+ compact packed-8 & race-free FFN quant buffers)
-    let max_k: u64 = if hdim > dim { hdim } else { dim }
+    // Allocate unified batched activation workspace (+ compact packed-8, FFN quant & optional Phi3/MoE scratch)
+    let max_dq: u64 = if q_dim > dim { q_dim } else { dim }
+    let max_k: u64 = if max_hdim > max_dq { max_hdim } else { max_dq }
     let n_panels: u64 = (max_b + 7) >> 3
     let sz_x: u64     = m_align64(max_b * dim * 4)
+    let sz_q: u64     = m_align64(max_b * max_dq * 4)
     let sz_kv: u64    = m_align64(max_b * kv_dim * 4)
-    let sz_ffn: u64   = m_align64(max_b * hdim * 4)
+    let sz_ffn: u64   = m_align64(max_b * max_hdim * 4)
     let sz_qs: u64    = m_align64(max_b * max_k)
-    let sz_ds: u64    = m_align64(max_b * (max_k >> 5) * 16)
-    let sz_pqs: u64   = m_align64(n_panels * (max_k >> 5) * 256)
-    let sz_pds: u64   = m_align64(n_panels * (max_k >> 5) * 64)
+    let sz_ds: u64    = m_align64(max_b * ((max_k + 31) >> 5) * 16)
+    let sz_pqs: u64   = m_align64(n_panels * ((max_k + 31) >> 5) * 256)
+    let sz_pds: u64   = m_align64(n_panels * ((max_k + 31) >> 5) * 64)
+    let sz_fqkv: u64  = if any_fused_qkv != 0 { m_align64(max_b * qkv_tot * 4) } else { 0 }
+    let sz_ffgu: u64  = if any_fused_gu != 0 { m_align64(max_b * (hdim << 1) * 4) } else { 0 }
+    let sz_moet: u64  = if any_moe != 0 { m_align64(dim * 4) } else { 0 }
     let sz_log: u64   = m_align64(max_b * vocab * 4)
-    let tot_act: u64  = sz_x * 4 + sz_kv * 2 + sz_ffn * 2 + sz_qs * 2 + sz_ds * 2 + sz_pqs * 2 + sz_pds * 2 + sz_log
+    let tot_act: u64  = sz_x * 2 + sz_q * 2 + sz_kv * 2 + sz_ffn * 2 + sz_qs * 2 + sz_ds * 2 + sz_pqs * 2 + sz_pds * 2 + sz_fqkv + sz_ffgu + sz_moet + sz_log
     let ap: u64 = m_alloc_arena(ptr_of(m_act_arena), tot_act)
     if ap == 0 { return -422 }
 
     let cur: u64 = ap
     m_bufs[0]  = cur; cur = cur + sz_x      // x
-    m_bufs[1]  = cur; cur = cur + sz_x      // xb
+    m_bufs[1]  = cur; cur = cur + sz_q      // xb (sized for max(dim, q_dim)!)
     m_bufs[2]  = cur; cur = cur + sz_x      // xb2
-    m_bufs[3]  = cur; cur = cur + sz_x      // q
+    m_bufs[3]  = cur; cur = cur + sz_q      // q (sized for q_dim!)
     m_bufs[4]  = cur; cur = cur + sz_kv     // k
     m_bufs[5]  = cur; cur = cur + sz_kv     // v
     m_bufs[6]  = cur; cur = cur + sz_ffn    // gate
@@ -455,17 +818,15 @@ fn model_load(path_cstr: u64, n_threads: u64, kv_blocks: u64, max_batch: u64) ca
     m_qbufs2[1] = cur; cur = cur + sz_ds    // ffn_x_ds
     m_qbufs2[2] = cur; cur = cur + sz_pqs   // ffn_p_qs
     m_qbufs2[3] = cur; cur = cur + sz_pds   // ffn_p_ds
+    if sz_fqkv > 0 { m_cfg_ext[14] = cur; cur = cur + sz_fqkv }
+    if sz_ffgu > 0 { m_cfg_ext[15] = cur; cur = cur + sz_ffgu }
+    if sz_moet > 0 { m_cfg_ext[16] = cur; cur = cur + sz_moet }
     m_bufs[10] = cur                        // logits
 
     // Pre-fault output.weight PTEs (MADV_POPULATE_READ=22) so 1st request Cold TTFT pays ZERO page faults!
     let lmp: u64 = m_glob_w[3]
     let lmt: u64 = m_glob_w[4]
-    let lm_bytes: u64 = if lmt == 14 { vocab * (dim >> 8) * 210 }
-                        else if lmt == 2 { vocab * (dim >> 5) * 18 }
-                        else if lmt == 8 { vocab * (dim >> 5) * 34 }
-                        else if lmt == 12 { vocab * (dim >> 8) * 144 }
-                        else if lmt == 13 { vocab * (dim >> 8) * 176 }
-                        else { 0 }
+    let lm_bytes: u64 = m_tensor_matrix_bytes(lmt, vocab, dim)
     if lm_bytes > 0 {
         let lp0: u64 = lmp & 0xFFFFFFFFFFFFF000
         let lp1: u64 = (lmp + lm_bytes + 4095) & 0xFFFFFFFFFFFFF000
@@ -567,6 +928,142 @@ fn m_linear_fast(pW: u64, gtype: u64, pBias: u64, in_qs: u64, in_ds: u64, x_f32:
     0
 
 // ---------------------------------------------------------------------------
+// 4B. Universal Helpers: MoE Layer Forward & Gemma Layer Sliding-Window Calc
+// ---------------------------------------------------------------------------
+
+fn m_gemma_layer_window(layer: u64) with Inline cap(io) -> u64 =
+    let win: u64 = m_cfg_ext[4]
+    if win == 0 { return 0 }
+    let pat: u64 = m_cfg_ext[5]
+    if pat > 0 {
+        // Gemma 3 pattern (e.g. pat=6: layers 5,11,17,... are global, others local)
+        if ((layer + 1) % pat) == 0 { 0 } else { win }
+    } else {
+        // Gemma 2 alternating pattern: even layers local sliding-window, odd layers global
+        if (layer & 1) == 0 { win } else { 0 }
+    }
+
+// Sparse MoE FFN layer forward for `B` tokens (exact parity between B=1 and B>1!)
+// Supports 3D stacked OR per-expert 2D weights in ANY quant format + optional shared expert!
+fn m_moe_layer_forward(l: u64, x_norm_batch: u64, out_batch: u64, B: u64) cap(io) -> u64 =
+    let dim: u64 = m_cfg[2]
+    let dim_b: u64 = dim << 2
+    let n_exp: u64 = m_cfg_ext[8]
+    let top_k: u64 = m_cfg_ext[9]
+    let exp_hdim: u64 = m_cfg_ext[10]
+    let norm_topk: u64 = m_cfg_ext[12]
+    let scale_f: f32 = bits_to_f32(u32(m_cfg_ext[13]))
+    let bgate: u64 = m_bufs[6]
+    let bup: u64 = m_bufs[7]
+    let b_tmp: u64 = m_cfg_ext[16]
+    let rp: u64 = m_moe_router_p[l]
+    let rt: u64 = m_moe_router_t[l]
+    let is_stk: u64 = m_moe_stacked[l]
+    let gtg: u64 = m_moe_egate_t[l]
+    let gtu: u64 = m_moe_eup_t[l]
+    let gtd: u64 = m_moe_edown_t[l]
+    let sh_gp: u64 = m_moe_sh_gate_p[l]
+    let sh_gt: u64 = m_moe_sh_gate_t[l]
+    let sh_up: u64 = m_moe_sh_up_p[l]
+    let sh_ut: u64 = m_moe_sh_up_t[l]
+    let sh_dp: u64 = m_moe_sh_down_p[l]
+    let sh_dt: u64 = m_moe_sh_down_t[l]
+    let sh_hd: u64 = m_moe_sh_hdim[l]
+    let sh_ginp_p: u64 = m_moe_sh_ginp_p[l]
+    let sh_ginp_t: u64 = m_moe_sh_ginp_t[l]
+    let need_x_quant: u64 = if m_is_quant_qtype(rt) == 1 or m_is_quant_qtype(gtg) == 1 or
+                               m_is_quant_qtype(gtu) == 1 or
+                               (sh_gp != 0 and (m_is_quant_qtype(sh_gt) == 1 or m_is_quant_qtype(sh_ut) == 1))
+                            { 1 } else { 0 }
+
+    let r_logits: [f32; 256]
+    let exp_ids:  [u32; 32]
+    let exp_wts:  [f32; 32]
+    let sg_out:   [f32; 4]
+
+    let t: u64 = 0
+    loop {
+        if t >= B { break }
+        let xt: u64 = x_norm_batch + t * dim_b
+        let ot: u64 = out_batch + t * dim_b
+        let d0: u64 = 0
+        loop {
+            if d0 >= dim { break }
+            _ = ptr_write_u32(ot + (d0 << 2), 0)
+            d0 = d0 + 1
+        }
+
+        if need_x_quant == 1 {
+            _ = quantize_f32_to_q8_1(xt, m_bufs[8], m_bufs[9], dim)
+        }
+
+        // 1. Router logits -> Softmax + Top-K + Renorm
+        if rt == 0 {
+            _ = moe_router_logits_f32(xt, rp, n_exp, dim, ptr_of(r_logits))
+        } else {
+            _ = m_linear_fast(rp, rt, 0, m_bufs[8], m_bufs[9], xt, ptr_of(r_logits), n_exp, dim, 1, 0)
+        }
+        let kk: u64 = moe_router_topk(ptr_of(r_logits), 0, n_exp, top_k, 0, norm_topk, scale_f,
+                                      ptr_of(exp_ids), ptr_of(exp_wts))
+
+        // 2. Sparse Top-K expert SwiGLU dispatch + weighted accumulation
+        let k: u64 = 0
+        loop {
+            if k >= kk { break }
+            let eid: u64 = u64(exp_ids[k])
+            let ew: f32 = exp_wts[k]
+            let pw_g: u64 = 0
+            let pw_u: u64 = 0
+            let pw_d: u64 = 0
+            if is_stk == 1 {
+                pw_g = m_moe_egate_p[l] + eid * m_moe_egate_st[l]
+                pw_u = m_moe_eup_p[l]   + eid * m_moe_eup_st[l]
+                pw_d = m_moe_edown_p[l] + eid * m_moe_edown_st[l]
+            } else {
+                let slot_p: u64 = m_moe_exp_arena[0] + (l * n_exp + eid) * 24
+                pw_g = ptr_read_u64(slot_p)
+                pw_u = ptr_read_u64(slot_p + 8)
+                pw_d = ptr_read_u64(slot_p + 16)
+            }
+            _ = m_linear_fast(pw_g, gtg, 0, m_bufs[8], m_bufs[9], xt, bgate, exp_hdim, dim, 1, 0)
+            _ = m_linear_fast(pw_u, gtu, 0, m_bufs[8], m_bufs[9], xt, bup,   exp_hdim, dim, 1, 0)
+            _ = swiglu_f32(bgate, bup, exp_hdim)
+            if m_is_quant_qtype(gtd) == 1 {
+                _ = quantize_f32_to_q8_1(bgate, m_qbufs2[0], m_qbufs2[1], exp_hdim)
+            }
+            _ = m_linear_fast(pw_d, gtd, 0, m_qbufs2[0], m_qbufs2[1], bgate, b_tmp, dim, exp_hdim, 1, 0)
+            _ = arch_axpy_f32(ot, b_tmp, ew, dim)
+            k = k + 1
+        }
+
+        // 3. Optional Shared Expert (with optional sigmoid gate `ffn_gate_inp_shexp.weight`)
+        if sh_gp != 0 {
+            _ = m_linear_fast(sh_gp, sh_gt, 0, m_bufs[8], m_bufs[9], xt, bgate, sh_hd, dim, 1, 0)
+            _ = m_linear_fast(sh_up, sh_ut, 0, m_bufs[8], m_bufs[9], xt, bup,   sh_hd, dim, 1, 0)
+            _ = swiglu_f32(bgate, bup, sh_hd)
+            if m_is_quant_qtype(sh_dt) == 1 {
+                _ = quantize_f32_to_q8_1(bgate, m_qbufs2[0], m_qbufs2[1], sh_hd)
+            }
+            _ = m_linear_fast(sh_dp, sh_dt, 0, m_qbufs2[0], m_qbufs2[1], bgate, b_tmp, dim, sh_hd, 1, 0)
+            let sh_sc: f32 = 1.0
+            if sh_ginp_p != 0 {
+                let gdot: f32 = if sh_ginp_t == 0 {
+                    simd_dot_f32(sh_ginp_p, xt, dim)
+                } else if sh_ginp_t == 1 {
+                    simd_dot_f16_f32(sh_ginp_p, xt, dim)
+                } else {
+                    _ = m_linear_fast(sh_ginp_p, sh_ginp_t, 0, m_bufs[8], m_bufs[9], xt, ptr_of(sg_out), 1, dim, 1, 0)
+                    sg_out[0]
+                }
+                sh_sc = 1.0 / (1.0 + exp_f32(0.0 - gdot))
+            }
+            _ = arch_axpy_f32(ot, b_tmp, sh_sc, dim)
+        }
+        t = t + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
 // 5. Batched Transformer Forward Pass (Decode, Prefill, Continuous Batching!)
 // ---------------------------------------------------------------------------
 // Inputs:
@@ -576,8 +1073,10 @@ fn m_linear_fast(pW: u64, gtype: u64, pBias: u64, in_qs: u64, in_ds: u64, x_f32:
 //   B         : batch size in 1..max_batch_toks
 //   all_logits: 0 = compute logits ONLY for token `B-1` (prefill!) -> `m_bufs[10]`
 //               1 = compute logits for ALL `B` tokens (batch decode!) -> `m_bufs[10] + t*vocab*4`
+//               2 = run transformer layers only, skip lm_head!
 // Returns pointer to output logits buffer (`m_bufs[10]`).
 fn model_forward_batch(tok_ids_p: u64, seq_ids_p: u64, pos_p: u64, B: u64, all_logits: u64) cap(io) -> u64 =
+    let arch: u64 = m_cfg[1]
     let dim: u64 = m_cfg[2]
     let hdim: u64 = m_cfg[3]
     let n_layers: u64 = m_cfg[4]
@@ -590,6 +1089,7 @@ fn model_forward_batch(tok_ids_p: u64, seq_ids_p: u64, pos_p: u64, B: u64, all_l
     let is_neox: u64 = m_cfg[12]
     let rms_eps: f32 = bits_to_f32(u32(m_cfg[14]))
     let nt: u64 = m_cfg[23]
+    let q_dim: u64 = m_cfg_ext[0]
 
     let bx: u64 = m_bufs[0]
     let bxb: u64 = m_bufs[1]
@@ -604,17 +1104,22 @@ fn model_forward_batch(tok_ids_p: u64, seq_ids_p: u64, pos_p: u64, B: u64, all_l
     let sin_base: u64 = m_bufs[12]
     let half_b: u64 = (head_dim >> 1) << 2
     let dim_b: u64 = dim << 2
+    let q_dim_b: u64 = q_dim << 2
     let kv_b: u64 = kv_dim << 2
     let hdim_b: u64 = hdim << 2
 
-    // 1. Token embedding lookup + build seq_lens[t] = pos[t] + 1
+    // 1. Token embedding lookup + build seq_lens[t] = pos[t] + 1 (+ Gemma sqrt(dim) scale!)
     let emb_p: u64 = m_glob_w[0]
     let emb_t: u64 = m_glob_w[1]
+    let emb_sc: f32 = bits_to_f32(u32(m_cfg_ext[7]))
     let t: u64 = 0
     loop {
         if t >= B { break }
         let tid: u64 = u64(ptr_read_u32(tok_ids_p + (t << 2)))
-        _ = dequant_row_to_f32(emb_p, emb_t, tid, dim, bx + t * dim_b)
+        _ = m_dequant_emb_row(emb_p, emb_t, tid, dim, bx + t * dim_b)
+        if arch == 4 {
+            _ = arch_scale_f32(bx + t * dim_b, dim, emb_sc)
+        }
         m_seq_lens[t] = ptr_read_u32(pos_p + (t << 2)) + 1
         t = t + 1
     }
@@ -649,32 +1154,211 @@ fn model_forward_batch(tok_ids_p: u64, seq_ids_p: u64, pos_p: u64, B: u64, all_l
     m_rope_desc[14] = head_dim
     m_rope_desc[15] = is_neox
 
-    // 2. Transformer Layer Loop (Fused ResAdd+RMSNorm+Quant, Packed-8 Comptime GEMM, Fused SwiGLU+Quant!)
     let eps_bits: u64 = m_cfg[14]
+
+    // =========================================================================
+    // FAST PATH (m_cfg_ext[17] == 0): 100% Untouched Ultra-Tuned Llama/Qwen2!
+    // =========================================================================
+    if m_cfg_ext[17] == 0 {
+        let l: u64 = 0
+        loop {
+            if l >= n_layers { break }
+
+            // 2a+2b. Fused [Prev Wdown ResAdd] + Attention RMSNorm + Q8_1/Packed-8 Quantize + QKV dispatch!
+            let wqt: u64 = m_wq_t[l]
+            let wkt: u64 = m_wk_t[l]
+            let wvt: u64 = m_wv_t[l]
+            let qkv_pack: u64 = if B > 1 and m_is_pack_qtype(wqt) == 1 and m_is_pack_qtype(wkt) == 1 and m_is_pack_qtype(wvt) == 1 { 1 } else { 0 }
+            let qkv_f32: u64 = if m_is_quant_qtype(wqt) == 1 and m_is_quant_qtype(wkt) == 1 and m_is_quant_qtype(wvt) == 1 { 0 } else { bxb }
+            let prev_res: u64 = if l > 0 { bxb2 } else { 0 }
+            _ = m_res_rmsnorm_quant(bx, prev_res, m_attn_norm_p[l], qkv_f32, B, dim, eps_bits, qkv_pack)
+
+            m_qkv_desc[0]  = m_wq_p[l];  m_qkv_desc[1]  = wqt;  m_qkv_desc[2]  = m_bq_p[l]; m_qkv_desc[3] = dim
+            m_qkv_desc[4]  = m_wk_p[l];  m_qkv_desc[5]  = wkt;  m_qkv_desc[6]  = m_bk_p[l]; m_qkv_desc[7] = kv_dim
+            m_qkv_desc[8]  = m_wv_p[l];  m_qkv_desc[9]  = wvt;  m_qkv_desc[10] = m_bv_p[l]; m_qkv_desc[11] = dim
+            m_qkv_desc[12] = if qkv_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            m_qkv_desc[13] = if qkv_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            m_qkv_desc[14] = bq;         m_qkv_desc[15] = bk;         m_qkv_desc[16] = bv
+            m_qkv_desc[17] = B;          m_qkv_desc[18] = bxb;        m_qkv_desc[19] = qkv_pack
+            _ = tp_dispatch(11, nt, dim + kv_dim * 2, 16, ptr_of(m_qkv_desc), 0, 0, 0, 0, 0, 0, 0)
+
+            // 2c. RoPE on Q & K + Store K, V into physical FP16 PagedAttention KV pool
+            if B >= 4 {
+                m_rope_desc[11] = l
+                _ = tp_dispatch(13, nt, B, 1, ptr_of(m_rope_desc), 0, 0, 0, 0, 0, 0, 0)
+            } else {
+                t = 0
+                loop {
+                    if t >= B { break }
+                    let pos: u64 = u64(ptr_read_u32(pos_p + (t << 2)))
+                    let sid: u64 = u64(ptr_read_u32(seq_ids_p + (t << 2)))
+                    let cos_r: u64 = cos_base + pos * half_b
+                    let sin_r: u64 = sin_base + pos * half_b
+                    _ = apply_rope_f32(bq + t * dim_b, n_heads, head_dim, cos_r, sin_r, is_neox)
+                    _ = apply_rope_f32(bk + t * kv_b, n_kv_heads, head_dim, cos_r, sin_r, is_neox)
+                    _ = kv_store_token_f16(m_kv_arena[0], m_cfg[21], m_cfg[20], m_cfg[19],
+                                           sid, l, pos, bk + t * kv_b, bv + t * kv_b, n_kv_heads, head_dim)
+                    t = t + 1
+                }
+            }
+
+            // 2d+2e. Fused GQA PagedAttention + Pack8 Quantize + Output projection Wo!
+            m_attn_desc[4] = l
+            let wot: u64 = m_wo_t[l]
+            let wo_pack: u64 = if B > 1 and m_is_pack_qtype(wot) == 1 { 1 } else { 0 }
+            if B >= 14 and wo_pack == 1 {
+                _ = tp_dispatch(15, nt, B, 1, ptr_of(m_attn_desc), m_bufs[13], m_bufs[14], 0, 0, 0, 0, 0)
+                let rem_s: u64 = B & 7
+                if rem_s != 0 {
+                    let last_p: u64 = B >> 3
+                    _ = zero_pack6_tail_slots(m_bufs[14] + last_p * ((dim >> 5) << 6), rem_s, dim)
+                }
+            } else {
+                _ = tp_dispatch(3, nt, B * n_heads, 1, ptr_of(m_attn_desc), 0, 0, 0, 0, 0, 0, 0)
+                if m_is_quant_qtype(wot) == 1 {
+                    _ = m_quantize_pack(bxb, B, dim, wo_pack)
+                }
+            }
+            let wo_qs: u64 = if wo_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            let wo_ds: u64 = if wo_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            _ = m_linear_fast(m_wo_p[l], wot, 0, wo_qs, wo_ds, bxb, bxb2, dim, dim, B, wo_pack)
+
+            // 2f+2g. Fused [Wo ResAdd + FFN RMSNorm + Quantize] -> Fused [Wgate + Wup + AVX2 SwiGLU + Quantize]!
+            let wgt: u64 = m_wgate_t[l]
+            let wut: u64 = m_wup_t[l]
+            let wdt: u64 = m_wdown_t[l]
+            let gu_pack: u64 = if B > 1 and m_is_pack_qtype(wgt) == 1 and m_is_pack_qtype(wut) == 1 { 1 } else { 0 }
+            let gu_f32: u64 = if m_is_quant_qtype(wgt) == 1 and m_is_quant_qtype(wut) == 1 { 0 } else { bxb }
+            _ = m_res_rmsnorm_quant(bx, bxb2, m_ffn_norm_p[l], gu_f32, B, dim, eps_bits, gu_pack)
+
+            let wd_mode: u64 = if (hdim & 31) != 0 { 0 }
+                               else if B > 1 and m_is_pack_qtype(wdt) == 1 { 2 }
+                               else if m_is_quant_qtype(wdt) == 1 { 1 }
+                               else { 0 }
+            let wd_qs: u64 = if wd_mode == 2 { m_qbufs2[2] } else { m_qbufs2[0] }
+            let wd_ds: u64 = if wd_mode == 2 { m_qbufs2[3] } else { m_qbufs2[1] }
+
+            m_ffn_desc[0]  = m_wgate_p[l]; m_ffn_desc[1] = wgt
+            m_ffn_desc[2]  = m_wup_p[l];   m_ffn_desc[3] = wut
+            m_ffn_desc[4]  = dim
+            m_ffn_desc[5]  = if gu_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            m_ffn_desc[6]  = if gu_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            m_ffn_desc[7]  = bgate;        m_ffn_desc[8] = bup
+            m_ffn_desc[9]  = B;            m_ffn_desc[10] = bxb
+            m_ffn_desc[11] = gu_pack
+            m_ffn_desc[12] = wd_qs;        m_ffn_desc[13] = wd_ds
+            m_ffn_desc[14] = wd_mode
+            let ffn_chunk: u64 = if (hdim & 63) == 0 { 64 } else if (hdim & 31) == 0 { 32 } else { 16 }
+            _ = tp_dispatch(12, nt, hdim, ffn_chunk, ptr_of(m_ffn_desc), 0, 0, 0, 0, 0, 0, 0)
+
+            // 2h. Wdown (consumes fused SwiGLU+Quant output directly; residual add fused into next layer!)
+            let wd_pack: u64 = if wd_mode == 2 { 1 } else { 0 }
+            if wd_mode == 0 and m_is_quant_qtype(wdt) == 1 {
+                _ = m_quantize_batch(bgate, B, hdim)
+                _ = m_linear_fast(m_wdown_p[l], wdt, 0, m_bufs[8], m_bufs[9], bgate, bxb2, dim, hdim, B, 0)
+            } else {
+                _ = m_linear_fast(m_wdown_p[l], wdt, 0, wd_qs, wd_ds, bgate, bxb2, dim, hdim, B, wd_pack)
+            }
+
+            l = l + 1
+        }
+
+        // 3. Final Residual-Add + RMSNorm + lm_head projection
+        if all_logits == 2 {
+            _ = vec_add_inplace_f32(bx, bxb2, B * dim)
+            return blogits
+        }
+        let on_p: u64 = m_glob_w[2]
+        let lmt: u64 = m_glob_w[4]
+        if all_logits == 0 {
+            let last_off: u64 = (B - 1) * dim_b
+            _ = vec_add_inplace_f32(bx + last_off, bxb2 + last_off, dim)
+            _ = rmsnorm_quantize_q8_1(bxb, m_bufs[8], m_bufs[9], bx + last_off, on_p, dim, rms_eps)
+            _ = m_linear_fast(m_glob_w[3], lmt, 0, m_bufs[8], m_bufs[9], bxb, blogits, vocab, dim, 1, 0)
+        } else {
+            let lm_pack: u64 = if B > 1 and m_is_pack_qtype(lmt) == 1 { 1 } else { 0 }
+            _ = m_res_rmsnorm_quant(bx, bxb2, on_p, bxb, B, dim, eps_bits, lm_pack)
+            let lm_qs: u64 = if lm_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            let lm_ds: u64 = if lm_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            _ = m_linear_fast(m_glob_w[3], lmt, 0, lm_qs, lm_ds, bxb, blogits, vocab, dim, B, lm_pack)
+        }
+        return blogits
+    }
+
+    // =========================================================================
+    // UNIVERSAL PATH: Qwen3, Gemma 2/3, Phi-3/4, Mixtral/Qwen2-MoE/Qwen3-MoE/DeepSeek2
+    // =========================================================================
+    let is_gemma: u64 = if arch == 4 { 1 } else { 0 }
+    let attn_cap: f32 = bits_to_f32(u32(m_cfg_ext[2]))
+    let final_cap: f32 = bits_to_f32(u32(m_cfg_ext[3]))
+    let q_scale: f32 = bits_to_f32(u32(m_cfg_ext[6]))
+    let qkv_tot: u64 = q_dim + (kv_dim << 1)
+    let hd_b: u64 = head_dim << 2
+
     let l: u64 = 0
     loop {
         if l >= n_layers { break }
 
-        // 2a+2b. Fused [Prev Wdown ResAdd] + Attention RMSNorm + Q8_1/Packed-8 Quantize + QKV dispatch!
-        let wqt: u64 = m_wq_t[l]
-        let wkt: u64 = m_wk_t[l]
-        let wvt: u64 = m_wv_t[l]
-        let qkv_pack: u64 = if B > 1 and m_is_pack_qtype(wqt) == 1 and m_is_pack_qtype(wkt) == 1 and m_is_pack_qtype(wvt) == 1 { 1 } else { 0 }
-        let qkv_f32: u64 = if m_is_quant_qtype(wqt) == 1 and m_is_quant_qtype(wkt) == 1 and m_is_quant_qtype(wvt) == 1 { 0 } else { bxb }
-        let prev_res: u64 = if l > 0 { bxb2 } else { 0 }
-        _ = m_res_rmsnorm_quant(bx, prev_res, m_attn_norm_p[l], qkv_f32, B, dim, eps_bits, qkv_pack)
+        // 2a. Pre-Attention RMSNorm (Gemma 1+w OR standard)
+        t = 0
+        loop {
+            if t >= B { break }
+            if is_gemma == 1 {
+                _ = gemma_rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, m_attn_norm_p[l], dim, rms_eps)
+            } else {
+                _ = rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, m_attn_norm_p[l], dim, rms_eps)
+            }
+            t = t + 1
+        }
 
-        m_qkv_desc[0]  = m_wq_p[l];  m_qkv_desc[1]  = wqt;  m_qkv_desc[2]  = m_bq_p[l]; m_qkv_desc[3] = dim
-        m_qkv_desc[4]  = m_wk_p[l];  m_qkv_desc[5]  = wkt;  m_qkv_desc[6]  = m_bk_p[l]; m_qkv_desc[7] = kv_dim
-        m_qkv_desc[8]  = m_wv_p[l];  m_qkv_desc[9]  = wvt;  m_qkv_desc[10] = m_bv_p[l]; m_qkv_desc[11] = dim
-        m_qkv_desc[12] = if qkv_pack == 1 { m_bufs[13] } else { m_bufs[8] }
-        m_qkv_desc[13] = if qkv_pack == 1 { m_bufs[14] } else { m_bufs[9] }
-        m_qkv_desc[14] = bq;         m_qkv_desc[15] = bk;         m_qkv_desc[16] = bv
-        m_qkv_desc[17] = B;          m_qkv_desc[18] = bxb;        m_qkv_desc[19] = qkv_pack
-        let qkv_chunk: u64 = 16
-        _ = tp_dispatch(11, nt, dim + kv_dim * 2, qkv_chunk, ptr_of(m_qkv_desc), 0, 0, 0, 0, 0, 0, 0)
+        // 2b. QKV Projection (Phi-3/4 fused `attn_qkv` OR separate Q/K/V)
+        if m_wqkv_p[l] != 0 {
+            let qkvt: u64 = m_wqkv_t[l]
+            let qkv_pack: u64 = if B > 1 and m_is_pack_qtype(qkvt) == 1 { 1 } else { 0 }
+            if m_is_quant_qtype(qkvt) == 1 {
+                _ = m_quantize_pack(bxb, B, dim, qkv_pack)
+            }
+            let in_qs: u64 = if qkv_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            let in_ds: u64 = if qkv_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            let bf_qkv: u64 = m_cfg_ext[14]
+            _ = m_linear_fast(m_wqkv_p[l], qkvt, m_bqkv_p[l], in_qs, in_ds, bxb, bf_qkv, qkv_tot, dim, B, qkv_pack)
+            _ = phi3_unpack_qkv_f32(bf_qkv, bq, bk, bv, q_dim, kv_dim, B)
+        } else {
+            let wqt: u64 = m_wq_t[l]
+            let wkt: u64 = m_wk_t[l]
+            let wvt: u64 = m_wv_t[l]
+            let qkv_pack: u64 = if B > 1 and m_is_pack_qtype(wqt) == 1 and m_is_pack_qtype(wkt) == 1 and m_is_pack_qtype(wvt) == 1 { 1 } else { 0 }
+            if m_is_quant_qtype(wqt) == 1 or m_is_quant_qtype(wkt) == 1 or m_is_quant_qtype(wvt) == 1 {
+                _ = m_quantize_pack(bxb, B, dim, qkv_pack)
+            }
+            m_qkv_desc[0]  = m_wq_p[l];  m_qkv_desc[1]  = wqt;  m_qkv_desc[2]  = m_bq_p[l]; m_qkv_desc[3] = q_dim
+            m_qkv_desc[4]  = m_wk_p[l];  m_qkv_desc[5]  = wkt;  m_qkv_desc[6]  = m_bk_p[l]; m_qkv_desc[7] = kv_dim
+            m_qkv_desc[8]  = m_wv_p[l];  m_qkv_desc[9]  = wvt;  m_qkv_desc[10] = m_bv_p[l]; m_qkv_desc[11] = dim
+            m_qkv_desc[12] = if qkv_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            m_qkv_desc[13] = if qkv_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            m_qkv_desc[14] = bq;         m_qkv_desc[15] = bk;         m_qkv_desc[16] = bv
+            m_qkv_desc[17] = B;          m_qkv_desc[18] = bxb;        m_qkv_desc[19] = qkv_pack
+            _ = tp_dispatch(11, nt, qkv_tot, 16, ptr_of(m_qkv_desc), 0, 0, 0, 0, 0, 0, 0)
+        }
 
-        // 2c. RoPE on Q & K + Store K, V into physical FP16 PagedAttention KV pool (parallel when B >= 4!)
+        // 2b2. Optional per-head QK-Norm (Qwen3, Qwen3-MoE, Gemma 3) BEFORE RoPE!
+        if m_q_norm_p[l] != 0 or m_k_norm_p[l] != 0 {
+            let qnp: u64 = m_q_norm_p[l]
+            let knp: u64 = m_k_norm_p[l]
+            t = 0
+            loop {
+                if t >= B { break }
+                if qnp != 0 {
+                    _ = arch_qk_rmsnorm_f32(bq + t * q_dim_b, qnp, n_heads, head_dim, rms_eps, is_gemma)
+                }
+                if knp != 0 {
+                    _ = arch_qk_rmsnorm_f32(bk + t * kv_b, knp, n_kv_heads, head_dim, rms_eps, is_gemma)
+                }
+                t = t + 1
+            }
+        }
+
+        // 2c. RoPE on Q & K + Store K, V into physical FP16 PagedAttention KV pool
         if B >= 4 {
             m_rope_desc[11] = l
             _ = tp_dispatch(13, nt, B, 1, ptr_of(m_rope_desc), 0, 0, 0, 0, 0, 0, 0)
@@ -686,7 +1370,7 @@ fn model_forward_batch(tok_ids_p: u64, seq_ids_p: u64, pos_p: u64, B: u64, all_l
                 let sid: u64 = u64(ptr_read_u32(seq_ids_p + (t << 2)))
                 let cos_r: u64 = cos_base + pos * half_b
                 let sin_r: u64 = sin_base + pos * half_b
-                _ = apply_rope_f32(bq + t * dim_b, n_heads, head_dim, cos_r, sin_r, is_neox)
+                _ = apply_rope_f32(bq + t * q_dim_b, n_heads, head_dim, cos_r, sin_r, is_neox)
                 _ = apply_rope_f32(bk + t * kv_b, n_kv_heads, head_dim, cos_r, sin_r, is_neox)
                 _ = kv_store_token_f16(m_kv_arena[0], m_cfg[21], m_cfg[20], m_cfg[19],
                                        sid, l, pos, bk + t * kv_b, bv + t * kv_b, n_kv_heads, head_dim)
@@ -694,87 +1378,224 @@ fn model_forward_batch(tok_ids_p: u64, seq_ids_p: u64, pos_p: u64, B: u64, all_l
             }
         }
 
-        // 2d+2e. Fused GQA PagedAttention + Pack8 Quantize + Output projection Wo!
+        // 2d. Attention (Gemma sliding-window + tanh softcap OR standard multi-threaded GQA PagedAttention)
         m_attn_desc[4] = l
-        let wot: u64 = m_wo_t[l]
-        let wo_pack: u64 = if B > 1 and m_is_pack_qtype(wot) == 1 { 1 } else { 0 }
-        if B >= 14 and wo_pack == 1 {
-            _ = tp_dispatch(15, nt, B, 1, ptr_of(m_attn_desc), m_bufs[13], m_bufs[14], 0, 0, 0, 0, 0)
-            let rem_s: u64 = B & 7
-            if rem_s != 0 {
-                let last_p: u64 = B >> 3
-                _ = zero_pack6_tail_slots(m_bufs[14] + last_p * ((dim >> 5) << 6), rem_s, dim)
+        let eff_win: u64 = if is_gemma == 1 { m_gemma_layer_window(l) } else { 0 }
+        let use_gemma_attn: u64 = if is_gemma == 1 and (attn_cap > 0.0 or eff_win > 0 or gguf_meta_ext[15] != 0) { 1 } else { 0 }
+        if use_gemma_attn == 1 {
+            let b: u64 = 0
+            loop {
+                if b >= B { break }
+                let sid: u64 = u64(ptr_read_u32(seq_ids_p + (b << 2)))
+                let slen: u64 = u64(m_seq_lens[b])
+                let qb: u64 = bq + b * q_dim_b
+                let ob: u64 = bxb + b * q_dim_b
+                let h: u64 = 0
+                loop {
+                    if h >= n_heads { break }
+                    let kvh: u64 = h / n_rep
+                    _ = gemma_paged_attn_one_head(qb + h * hd_b, ob + h * hd_b,
+                                                  m_kv_arena[0], m_cfg[21], m_cfg[20], m_cfg[19],
+                                                  sid, l, kvh, slen, head_dim, eff_win, attn_cap, q_scale)
+                    h = h + 1
+                }
+                b = b + 1
             }
         } else {
             _ = tp_dispatch(3, nt, B * n_heads, 1, ptr_of(m_attn_desc), 0, 0, 0, 0, 0, 0, 0)
-            if m_is_quant_qtype(wot) == 1 {
-                _ = m_quantize_pack(bxb, B, dim, wo_pack)
-            }
+        }
+
+        // 2e. Output Projection `Wo` [dim, q_dim] + optional post_attention_norm + Residual Add
+        let wot: u64 = m_wo_t[l]
+        let wo_pack: u64 = if B > 1 and m_is_pack_qtype(wot) == 1 { 1 } else { 0 }
+        if m_is_quant_qtype(wot) == 1 {
+            _ = m_quantize_pack(bxb, B, q_dim, wo_pack)
         }
         let wo_qs: u64 = if wo_pack == 1 { m_bufs[13] } else { m_bufs[8] }
         let wo_ds: u64 = if wo_pack == 1 { m_bufs[14] } else { m_bufs[9] }
-        _ = m_linear_fast(m_wo_p[l], wot, 0, wo_qs, wo_ds, bxb, bxb2, dim, dim, B, wo_pack)
+        _ = m_linear_fast(m_wo_p[l], wot, 0, wo_qs, wo_ds, bxb, bxb2, dim, q_dim, B, wo_pack)
 
-        // 2f+2g. Fused [Wo ResAdd + FFN RMSNorm + Quantize] -> Fused [Wgate + Wup + AVX2 SwiGLU + Quantize]!
-        let wgt: u64 = m_wgate_t[l]
-        let wut: u64 = m_wup_t[l]
-        let wdt: u64 = m_wdown_t[l]
-        let gu_pack: u64 = if B > 1 and m_is_pack_qtype(wgt) == 1 and m_is_pack_qtype(wut) == 1 { 1 } else { 0 }
-        let gu_f32: u64 = if m_is_quant_qtype(wgt) == 1 and m_is_quant_qtype(wut) == 1 { 0 } else { bxb }
-        _ = m_res_rmsnorm_quant(bx, bxb2, m_ffn_norm_p[l], gu_f32, B, dim, eps_bits, gu_pack)
-
-        let wd_mode: u64 = if (hdim & 31) != 0 { 0 }
-                           else if B > 1 and m_is_pack_qtype(wdt) == 1 { 2 }
-                           else if m_is_quant_qtype(wdt) == 1 { 1 }
-                           else { 0 }
-        let wd_qs: u64 = if wd_mode == 2 { m_qbufs2[2] } else { m_qbufs2[0] }
-        let wd_ds: u64 = if wd_mode == 2 { m_qbufs2[3] } else { m_qbufs2[1] }
-
-        m_ffn_desc[0]  = m_wgate_p[l]; m_ffn_desc[1] = wgt
-        m_ffn_desc[2]  = m_wup_p[l];   m_ffn_desc[3] = wut
-        m_ffn_desc[4]  = dim
-        m_ffn_desc[5]  = if gu_pack == 1 { m_bufs[13] } else { m_bufs[8] }
-        m_ffn_desc[6]  = if gu_pack == 1 { m_bufs[14] } else { m_bufs[9] }
-        m_ffn_desc[7]  = bgate;        m_ffn_desc[8] = bup
-        m_ffn_desc[9]  = B;            m_ffn_desc[10] = bxb
-        m_ffn_desc[11] = gu_pack
-        m_ffn_desc[12] = wd_qs;        m_ffn_desc[13] = wd_ds
-        m_ffn_desc[14] = wd_mode
-        let ffn_chunk: u64 = if (hdim & 63) == 0 { 64 } else if (hdim & 31) == 0 { 32 } else { 16 }
-        _ = tp_dispatch(12, nt, hdim, ffn_chunk, ptr_of(m_ffn_desc), 0, 0, 0, 0, 0, 0, 0)
-
-        // 2h. Wdown (consumes fused SwiGLU+Quant output directly; residual add fused into next layer!)
-        let wd_pack: u64 = if wd_mode == 2 { 1 } else { 0 }
-        if wd_mode == 0 and m_is_quant_qtype(wdt) == 1 {
-            _ = m_quantize_batch(bgate, B, hdim)
-            _ = m_linear_fast(m_wdown_p[l], wdt, 0, m_bufs[8], m_bufs[9], bgate, bxb2, dim, hdim, B, 0)
-        } else {
-            _ = m_linear_fast(m_wdown_p[l], wdt, 0, wd_qs, wd_ds, bgate, bxb2, dim, hdim, B, wd_pack)
+        if m_post_attn_nrm_p[l] != 0 {
+            let panp: u64 = m_post_attn_nrm_p[l]
+            t = 0
+            loop {
+                if t >= B { break }
+                let rowp: u64 = bxb2 + t * dim_b
+                if is_gemma == 1 {
+                    _ = gemma_rmsnorm_f32(rowp, rowp, panp, dim, rms_eps)
+                } else {
+                    _ = rmsnorm_f32(rowp, rowp, panp, dim, rms_eps)
+                }
+                t = t + 1
+            }
         }
+        _ = vec_add_inplace_f32(bx, bxb2, B * dim)
+
+        // 2f. Pre-FFN RMSNorm (Gemma 1+w OR standard)
+        t = 0
+        loop {
+            if t >= B { break }
+            if is_gemma == 1 {
+                _ = gemma_rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, m_ffn_norm_p[l], dim, rms_eps)
+            } else {
+                _ = rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, m_ffn_norm_p[l], dim, rms_eps)
+            }
+            t = t + 1
+        }
+
+        // 2g+2h. FFN Dispatch: MoE | Phi-3 Fused Gate+Up | Gemma GeGLU | Standard SwiGLU
+        if m_layer_is_moe[l] == 1 {
+            _ = m_moe_layer_forward(l, bxb, bxb2, B)
+        } else if m_ffn_fused_gu[l] == 1 {
+            let wut: u64 = m_wup_t[l]
+            let wdt: u64 = m_wdown_t[l]
+            let gu_pack: u64 = if B > 1 and m_is_pack_qtype(wut) == 1 { 1 } else { 0 }
+            if m_is_quant_qtype(wut) == 1 {
+                _ = m_quantize_pack(bxb, B, dim, gu_pack)
+            }
+            let gu_qs: u64 = if gu_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            let gu_ds: u64 = if gu_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            let bf_gu: u64 = m_cfg_ext[15]
+            _ = m_linear_fast(m_wup_p[l], wut, 0, gu_qs, gu_ds, bxb, bf_gu, hdim << 1, dim, B, gu_pack)
+            _ = phi3_fused_gate_up_swiglu_f32(bf_gu, bgate, hdim, B)
+
+            let wd_pack: u64 = if B > 1 and m_is_pack_qtype(wdt) == 1 { 1 } else { 0 }
+            if m_is_quant_qtype(wdt) == 1 {
+                _ = m_quantize_pack(bgate, B, hdim, wd_pack)
+            }
+            let wd_qs: u64 = if wd_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            let wd_ds: u64 = if wd_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            _ = m_linear_fast(m_wdown_p[l], wdt, 0, wd_qs, wd_ds, bgate, bxb2, dim, hdim, B, wd_pack)
+        } else if is_gemma == 1 {
+            let wgt: u64 = m_wgate_t[l]
+            let wut: u64 = m_wup_t[l]
+            let wdt: u64 = m_wdown_t[l]
+            let gu_pack: u64 = if B > 1 and m_is_pack_qtype(wgt) == 1 and m_is_pack_qtype(wut) == 1 { 1 } else { 0 }
+            if m_is_quant_qtype(wgt) == 1 or m_is_quant_qtype(wut) == 1 {
+                _ = m_quantize_pack(bxb, B, dim, gu_pack)
+            }
+            let gu_qs: u64 = if gu_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            let gu_ds: u64 = if gu_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            _ = m_linear_fast(m_wgate_p[l], wgt, 0, gu_qs, gu_ds, bxb, bgate, hdim, dim, B, gu_pack)
+            _ = m_linear_fast(m_wup_p[l],   wut, 0, gu_qs, gu_ds, bxb, bup,   hdim, dim, B, gu_pack)
+            t = 0
+            loop {
+                if t >= B { break }
+                _ = gemma_geglu_f32(bgate + t * hdim_b, bup + t * hdim_b, hdim)
+                t = t + 1
+            }
+            let wd_pack: u64 = if B > 1 and m_is_pack_qtype(wdt) == 1 { 1 } else { 0 }
+            if m_is_quant_qtype(wdt) == 1 {
+                _ = m_quantize_pack(bgate, B, hdim, wd_pack)
+            }
+            let wd_qs: u64 = if wd_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            let wd_ds: u64 = if wd_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            _ = m_linear_fast(m_wdown_p[l], wdt, 0, wd_qs, wd_ds, bgate, bxb2, dim, hdim, B, wd_pack)
+        } else {
+            // Standard SwiGLU dense FFN (e.g. Qwen3, or dense leading block in hybrid MoE)
+            let wgt: u64 = m_wgate_t[l]
+            let wut: u64 = m_wup_t[l]
+            let wdt: u64 = m_wdown_t[l]
+            let gu_pack: u64 = if B > 1 and m_is_pack_qtype(wgt) == 1 and m_is_pack_qtype(wut) == 1 { 1 } else { 0 }
+            if m_is_quant_qtype(wgt) == 1 or m_is_quant_qtype(wut) == 1 {
+                _ = m_quantize_pack(bxb, B, dim, gu_pack)
+            }
+            let wd_mode: u64 = if (hdim & 31) != 0 { 0 }
+                               else if B > 1 and m_is_pack_qtype(wdt) == 1 { 2 }
+                               else if m_is_quant_qtype(wdt) == 1 { 1 }
+                               else { 0 }
+            let wd_qs: u64 = if wd_mode == 2 { m_qbufs2[2] } else { m_qbufs2[0] }
+            let wd_ds: u64 = if wd_mode == 2 { m_qbufs2[3] } else { m_qbufs2[1] }
+
+            m_ffn_desc[0]  = m_wgate_p[l]; m_ffn_desc[1] = wgt
+            m_ffn_desc[2]  = m_wup_p[l];   m_ffn_desc[3] = wut
+            m_ffn_desc[4]  = dim
+            m_ffn_desc[5]  = if gu_pack == 1 { m_bufs[13] } else { m_bufs[8] }
+            m_ffn_desc[6]  = if gu_pack == 1 { m_bufs[14] } else { m_bufs[9] }
+            m_ffn_desc[7]  = bgate;        m_ffn_desc[8] = bup
+            m_ffn_desc[9]  = B;            m_ffn_desc[10] = bxb
+            m_ffn_desc[11] = gu_pack
+            m_ffn_desc[12] = wd_qs;        m_ffn_desc[13] = wd_ds
+            m_ffn_desc[14] = wd_mode
+            let ffn_chunk: u64 = if (hdim & 63) == 0 { 64 } else if (hdim & 31) == 0 { 32 } else { 16 }
+            _ = tp_dispatch(12, nt, hdim, ffn_chunk, ptr_of(m_ffn_desc), 0, 0, 0, 0, 0, 0, 0)
+
+            let wd_pack: u64 = if wd_mode == 2 { 1 } else { 0 }
+            if wd_mode == 0 and m_is_quant_qtype(wdt) == 1 {
+                _ = m_quantize_batch(bgate, B, hdim)
+                _ = m_linear_fast(m_wdown_p[l], wdt, 0, m_bufs[8], m_bufs[9], bgate, bxb2, dim, hdim, B, 0)
+            } else {
+                _ = m_linear_fast(m_wdown_p[l], wdt, 0, wd_qs, wd_ds, bgate, bxb2, dim, hdim, B, wd_pack)
+            }
+        }
+
+        // Optional post_ffw_norm + Residual Add
+        if m_post_ffw_nrm_p[l] != 0 {
+            let pfnp: u64 = m_post_ffw_nrm_p[l]
+            t = 0
+            loop {
+                if t >= B { break }
+                let rowp: u64 = bxb2 + t * dim_b
+                if is_gemma == 1 {
+                    _ = gemma_rmsnorm_f32(rowp, rowp, pfnp, dim, rms_eps)
+                } else {
+                    _ = rmsnorm_f32(rowp, rowp, pfnp, dim, rms_eps)
+                }
+                t = t + 1
+            }
+        }
+        _ = vec_add_inplace_f32(bx, bxb2, B * dim)
 
         l = l + 1
     }
 
-    // 3. Final Residual-Add + RMSNorm + lm_head projection
+    // 3. Final RMSNorm + lm_head + optional Gemma final_logit_softcap
     if all_logits == 2 {
-        _ = vec_add_inplace_f32(bx, bxb2, B * dim)
         return blogits
     }
     let on_p: u64 = m_glob_w[2]
     let lmt: u64 = m_glob_w[4]
     if all_logits == 0 {
-        // Prefill mode: compute residual + RMSNorm + lm_head ONLY for final token `B - 1`!
         let last_off: u64 = (B - 1) * dim_b
-        _ = vec_add_inplace_f32(bx + last_off, bxb2 + last_off, dim)
-        _ = rmsnorm_quantize_q8_1(bxb, m_bufs[8], m_bufs[9], bx + last_off, on_p, dim, rms_eps)
+        if is_gemma == 1 {
+            _ = gemma_rmsnorm_f32(bxb, bx + last_off, on_p, dim, rms_eps)
+        } else {
+            _ = rmsnorm_f32(bxb, bx + last_off, on_p, dim, rms_eps)
+        }
+        if m_is_quant_qtype(lmt) == 1 {
+            _ = quantize_f32_to_q8_1(bxb, m_bufs[8], m_bufs[9], dim)
+        }
         _ = m_linear_fast(m_glob_w[3], lmt, 0, m_bufs[8], m_bufs[9], bxb, blogits, vocab, dim, 1, 0)
+        if is_gemma == 1 and final_cap > 0.0 {
+            _ = gemma_softcap_f32(blogits, vocab, final_cap)
+        }
     } else {
-        // Continuous-batching decode mode: compute logits for ALL `B` tokens!
+        t = 0
+        loop {
+            if t >= B { break }
+            if is_gemma == 1 {
+                _ = gemma_rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, on_p, dim, rms_eps)
+            } else {
+                _ = rmsnorm_f32(bxb + t * dim_b, bx + t * dim_b, on_p, dim, rms_eps)
+            }
+            t = t + 1
+        }
         let lm_pack: u64 = if B > 1 and m_is_pack_qtype(lmt) == 1 { 1 } else { 0 }
-        _ = m_res_rmsnorm_quant(bx, bxb2, on_p, bxb, B, dim, eps_bits, lm_pack)
+        if m_is_quant_qtype(lmt) == 1 {
+            _ = m_quantize_pack(bxb, B, dim, lm_pack)
+        }
         let lm_qs: u64 = if lm_pack == 1 { m_bufs[13] } else { m_bufs[8] }
         let lm_ds: u64 = if lm_pack == 1 { m_bufs[14] } else { m_bufs[9] }
         _ = m_linear_fast(m_glob_w[3], lmt, 0, lm_qs, lm_ds, bxb, blogits, vocab, dim, B, lm_pack)
+        if is_gemma == 1 and final_cap > 0.0 {
+            let v_b: u64 = vocab << 2
+            t = 0
+            loop {
+                if t >= B { break }
+                _ = gemma_softcap_f32(blogits + t * v_b, vocab, final_cap)
+                t = t + 1
+            }
+        }
     }
     blogits
 
@@ -869,7 +1690,11 @@ fn model_embed_tokens(tok_ptr: u64, n_toks: u64, out_vec: u64, tenant_id: u64) c
         let t: u64 = 0
         loop {
             if t >= cnt { break }
-            _ = rmsnorm_f32(bxb, bx + t * dim_b, on_p, dim, rms_eps)
+            if m_cfg[1] == 4 {
+                _ = gemma_rmsnorm_f32(bxb, bx + t * dim_b, on_p, dim, rms_eps)
+            } else {
+                _ = rmsnorm_f32(bxb, bx + t * dim_b, on_p, dim, rms_eps)
+            }
             _ = vec_add_inplace_f32(out_vec, bxb, dim)
             t = t + 1
         }

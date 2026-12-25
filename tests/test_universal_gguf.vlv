@@ -1,0 +1,1674 @@
+// ===========================================================================
+// Velvet-LLM Universal 6-Family GGUF Verification Suite
+// (`tests/test_universal_gguf.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure Velvet — constructs spec-compliant synthetic GGUF v3 files in
+// `/tmp/velvet_univ_gguf/` for ALL 6 major open-weights LLM families:
+//   1. `llama`    (Q8_0, interleaved RoPE, tied embeddings)
+//   2. `qwen2`    (Q4_0 + Q4_0_8x8 repack + QKV bias, NeoX RoPE)
+//   3. `qwen3`    (Q4_K + Q6_K emb/lm_head + explicit key_length != dim/nh + QK-norm)
+//   4. `gemma2`   (F16 + sqrt(dim) embd scale + 1+w RMSNorm + post-norms +
+//                  sliding window + attn/final logit softcap + GeGLU)
+//   5. `phi3`     (Q8_0 + fused attn_qkv + fused gate|up ffn_up)
+//   6. `qwen3moe` (Q4_K + 4 experts / top-2 + 3D stacked layer 0 + per-expert 2D
+//                  layer 1 + shared expert w/ and w/o sigmoid gate + QK-norm)
+//
+// For EVERY architecture, verifies:
+//   - `model_load` parses metadata & detects exact `arch_id` (1..6)
+//   - `model_prefill_seq` (B=5) + `model_decode_one` (B=1) vs independent
+//     scalar FP64 reference (`max_abs_err < 1e-3`, all logits finite)
+//   - `model_forward_batch` (B=2, `all_logits=1`) vs sequential `B=1` parity
+//   - Strict PagedKV conservation (`kv_conservation_ok() == 1`) & clean teardown
+//   - Deletes all synthetic files & `/tmp/velvet_univ_gguf/` on exit!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "io_util.vlv"
+include "gguf.vlv"
+include "tokenizer.vlv"
+include "paged_kv_proof.vlv"
+include "paged_kv.vlv"
+include "scheduler.vlv"
+include "threadpool.vlv"
+include "kernels_cpu.vlv"
+include "quant_ext.vlv"
+include "safetensors.vlv"
+include "arch_ext.vlv"
+include "model.vlv"
+
+// ---------------------------------------------------------------------------
+// Static Buffers (Demand-Paged Arena for GGUF Assembly & FP64 Reference)
+// ---------------------------------------------------------------------------
+
+// File assembly buffer (16 MB anon mmap)
+state g_file_arena: [u64; 2].align(64)
+state g_meta_pos:   [u64; 1].align(64)
+state g_data_pos:   [u64; 1].align(64)
+state g_t_cnt:      [u64; 1].align(64)
+state g_kv_cnt:     [u64; 1].align(64)
+state g_rng:        [u64; 1].align(64)
+
+// Staging tensor table for GGUF writer (up to 256 tensors)
+state gw_t_name_off: [u64; 256].align(64)
+state gw_t_name_len: [u64; 256].align(64)
+state gw_t_ndims:    [u32; 256].align(64)
+state gw_t_type:     [u32; 256].align(64)
+state gw_t_d0:       [u64; 256].align(64)
+state gw_t_d1:       [u64; 256].align(64)
+state gw_t_d2:       [u64; 256].align(64)
+state gw_t_rel_off:  [u64; 256].align(64)
+state gw_name_pool:  [u8; 16384].align(64)
+state gw_name_pos:   [u64; 1].align(64)
+
+// FP64 reference workspace (anon mmap, ~4 MB)
+state g_ref_arena:   [u64; 2].align(64)
+// Reference KV cache: [layer=2][pos=16][k/v=2][kv_dim=256] f64 -> 2*16*2*256*8 = 131072 B
+// Reference scratch vectors (each up to 1024 f64 = 8192 B):
+//   x, xb, xb2, q, k, v, gate, up, ftmp, out_tmp, logits, row_f64
+state g_ref_ptrs:    [u64; 16].align(64)
+
+// Output comparison buffers
+state g_lg_b1_s0:    [f32; 128].align(64)
+state g_lg_b1_s1:    [f32; 128].align(64)
+state g_lg_ref_pf:   [f64; 128].align(64)
+state g_lg_ref_dc:   [f64; 128].align(64)
+state g_tmp_name:    [u8; 128].align(64)
+state g_tok_str:     [u8; 16].align(64)
+
+const DIR_TMP:       [u8] = "/tmp/velvet_univ_gguf\u0000"
+const P_LLAMA:       [u8] = "/tmp/velvet_univ_gguf/llama.gguf\u0000"
+const P_QWEN2:       [u8] = "/tmp/velvet_univ_gguf/qwen2.gguf\u0000"
+const P_QWEN3:       [u8] = "/tmp/velvet_univ_gguf/qwen3.gguf\u0000"
+const P_GEMMA2:      [u8] = "/tmp/velvet_univ_gguf/gemma2.gguf\u0000"
+const P_PHI3:        [u8] = "/tmp/velvet_univ_gguf/phi3.gguf\u0000"
+const P_QWEN3MOE:    [u8] = "/tmp/velvet_univ_gguf/qwen3moe.gguf\u0000"
+
+// ---------------------------------------------------------------------------
+// 1. Deterministic PRNG & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+fn prng_next() cap(io) -> u64 =
+    let x: u64.wrap = g_rng[0]
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    g_rng[0] = u64(x)
+    u64(x * 2685821657736338717)
+
+// Returns deterministic float in [-amp, +amp]
+fn prng_f32(amp: f32) cap(io) -> f32 =
+    let r: i64 = i64((prng_next() >> 40) & 0xFFFF) - 32768
+    (f32(r) * 3.0517578125e-5) * amp
+
+fn is_finite_f32(x: f32) with Inline -> u64 =
+    let exp: u32 = (f32_to_bits(x) >> 23) & 0xFF
+    if exp == 255 { 0 } else { 1 }
+
+fn abs_f64(x: f64) with Inline -> f64 =
+    if x < 0.0 { 0.0 - x } else { x }
+
+fn f64_sqrt_newton(x: f64) cap(io) -> f64 =
+    if x <= 0.0 { return 0.0 }
+    let g: f64 = f64(f32_sqrt(f32(x)))
+    if g <= 0.0 { g = 1.0 }
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    }
+    g
+
+fn tanh_f64(x: f64) cap(io) -> f64 =
+    if x > 18.0 { return 1.0 }
+    if x < -18.0 { return -1.0 }
+    let ax: f64 = abs_f64(x)
+    let e: f64 = exp_f64(0.0 - 2.0 * ax)
+    let t: f64 = (1.0 - e) / (1.0 + e)
+    if x < 0.0 { 0.0 - t } else { t }
+
+fn io_put_f64_6(val: f64) cap(io) -> u64 =
+    let v: f64 = val
+    if v < 0.0 { _ = io_putc(45); v = 0.0 - v }
+    let sc: i64 = f64_to_i64(v * 1000000.0 + 0.5)
+    let ip: u64 = u64(sc / 1000000)
+    let fp: u64 = u64(sc % 1000000)
+    _ = io_put_u64(ip)
+    _ = io_putc(46)
+    if fp < 100000 { _ = io_putc(48) }
+    if fp < 10000  { _ = io_putc(48) }
+    if fp < 1000   { _ = io_putc(48) }
+    if fp < 100    { _ = io_putc(48) }
+    if fp < 10     { _ = io_putc(48) }
+    _ = io_put_u64(fp)
+    0
+
+// ---------------------------------------------------------------------------
+// 2. Spec-Compliant Pure-Velvet GGUF v3 Writer
+// ---------------------------------------------------------------------------
+
+fn gw_reset(seed: u64) cap(io) -> u64 =
+    g_rng[0] = seed
+    g_meta_pos[0] = 24
+    g_data_pos[0] = 0
+    g_t_cnt[0] = 0
+    g_kv_cnt[0] = 0
+    gw_name_pos[0] = 0
+    0
+
+fn gw_meta_base() with Inline cap(io) -> u64 = g_file_arena[0]
+fn gw_data_base() with Inline cap(io) -> u64 = g_file_arena[0] + 1048576  // data starts at 1 MB staging offset
+
+fn gw_put_u32(v: u64) cap(io) -> u64 =
+    let p: u64 = gw_meta_base() + g_meta_pos[0]
+    _ = ptr_write_u32(p, v)
+    g_meta_pos[0] = g_meta_pos[0] + 4
+    0
+
+fn gw_put_u64(v: u64) cap(io) -> u64 =
+    let p: u64 = gw_meta_base() + g_meta_pos[0]
+    _ = ptr_write_u64(p, v)
+    g_meta_pos[0] = g_meta_pos[0] + 8
+    0
+
+fn gw_put_str(s_ptr: u64, s_len: u64) cap(io) -> u64 =
+    _ = gw_put_u64(s_len)
+    let dst: u64 = gw_meta_base() + g_meta_pos[0]
+    let i: u64 = 0
+    loop {
+        if i >= s_len { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(s_ptr + i)))
+        i = i + 1
+    }
+    g_meta_pos[0] = g_meta_pos[0] + s_len
+    0
+
+fn gw_kv_str(k_ptr: u64, k_len: u64, v_ptr: u64, v_len: u64) cap(io) -> u64 =
+    _ = gw_put_str(k_ptr, k_len)
+    _ = gw_put_u32(8) // STRING
+    _ = gw_put_str(v_ptr, v_len)
+    g_kv_cnt[0] = g_kv_cnt[0] + 1
+    0
+
+fn gw_kv_u32(k_ptr: u64, k_len: u64, v: u64) cap(io) -> u64 =
+    _ = gw_put_str(k_ptr, k_len)
+    _ = gw_put_u32(4) // UINT32
+    _ = gw_put_u32(v)
+    g_kv_cnt[0] = g_kv_cnt[0] + 1
+    0
+
+fn gw_kv_f32(k_ptr: u64, k_len: u64, v: f32) cap(io) -> u64 =
+    _ = gw_put_str(k_ptr, k_len)
+    _ = gw_put_u32(6) // FLOAT32
+    _ = gw_put_u32(u64(f32_to_bits(v)))
+    g_kv_cnt[0] = g_kv_cnt[0] + 1
+    0
+
+// Helper: build `<arch>.<sfx>` in `g_tmp_name` and return length
+fn gw_fmt_key(arch_p: u64, arch_n: u64, sfx_p: u64, sfx_n: u64) cap(io) -> u64 =
+    let p: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= arch_n { break }
+        g_tmp_name[p] = u8(ptr_read_u8(arch_p + i))
+        p = p + 1; i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= sfx_n { break }
+        g_tmp_name[p] = u8(ptr_read_u8(sfx_p + j))
+        p = p + 1; j = j + 1
+    }
+    p
+
+fn gw_kv_arch_u32(arch_p: u64, arch_n: u64, sfx_p: u64, sfx_n: u64, v: u64) cap(io) -> u64 =
+    let kl: u64 = gw_fmt_key(arch_p, arch_n, sfx_p, sfx_n)
+    gw_kv_u32(ptr_of(g_tmp_name), kl, v)
+
+fn gw_kv_arch_f32(arch_p: u64, arch_n: u64, sfx_p: u64, sfx_n: u64, v: f32) cap(io) -> u64 =
+    let kl: u64 = gw_fmt_key(arch_p, arch_n, sfx_p, sfx_n)
+    gw_kv_f32(ptr_of(g_tmp_name), kl, v)
+
+// Emit minimal valid GPT-2 tokenizer metadata (vocab tokens `"t0".."t63"`)
+fn gw_emit_vocab_kv(vocab: u64) cap(io) -> u64 =
+    _ = gw_kv_str(ptr_of(K_TOK_MODEL), K_TOK_MODEL.len, ptr_of(V_GPT2), V_GPT2.len)
+    _ = gw_kv_u32(ptr_of(K_TOK_BOS), K_TOK_BOS.len, 1)
+    _ = gw_kv_u32(ptr_of(K_TOK_EOS), K_TOK_EOS.len, 2)
+    // tokenizer.ggml.tokens array of strings
+    _ = gw_put_str(ptr_of(K_TOK_TOKENS), K_TOK_TOKENS.len)
+    _ = gw_put_u32(9) // ARRAY
+    _ = gw_put_u32(8) // STRING elements
+    _ = gw_put_u64(vocab)
+    let i: u64 = 0
+    loop {
+        if i >= vocab { break }
+        g_tok_str[0] = 116 // 't'
+        let l: u64 = 1
+        if i >= 100 { g_tok_str[l] = u8(48 + i / 100); l = l + 1 }
+        if i >= 10  { g_tok_str[l] = u8(48 + (i / 10) % 10); l = l + 1 }
+        g_tok_str[l] = u8(48 + (i % 10)); l = l + 1
+        _ = gw_put_str(ptr_of(g_tok_str), l)
+        i = i + 1
+    }
+    g_kv_cnt[0] = g_kv_cnt[0] + 1
+    0
+
+// Reserve an aligned tensor data slot and record its header metadata; returns writable data ptr
+fn gw_add_tensor(name_p: u64, name_n: u64, ndims: u64, d0: u64, d1: u64, d2: u64, gtype: u64, nbytes: u64) cap(io) -> u64 =
+    let tidx: u64 = g_t_cnt[0]
+    let noff: u64 = gw_name_pos[0]
+    let i: u64 = 0
+    loop {
+        if i >= name_n { break }
+        gw_name_pool[noff + i] = u8(ptr_read_u8(name_p + i))
+        i = i + 1
+    }
+    gw_name_pos[0] = noff + name_n
+
+    let rel: u64 = (g_data_pos[0] + 31) & 0xFFFFFFFFFFFFFFE0
+    let dst: u64 = gw_data_base() + rel
+    g_data_pos[0] = rel + nbytes
+
+    gw_t_name_off[tidx] = noff
+    gw_t_name_len[tidx] = name_n
+    gw_t_ndims[tidx] = u32(ndims)
+    gw_t_type[tidx] = u32(gtype)
+    gw_t_d0[tidx] = d0
+    gw_t_d1[tidx] = d1
+    gw_t_d2[tidx] = d2
+    gw_t_rel_off[tidx] = rel
+    g_t_cnt[0] = tidx + 1
+    dst
+
+// Fill tensor with deterministic values of the exact GGML type!
+fn gw_fill_f32_norm(dst: u64, n: u64, center: f32, amp: f32) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let v: f32 = center + prng_f32(amp)
+        _ = ptr_write_u32(dst + (i << 2), u64(f32_to_bits(v)))
+        i = i + 1
+    }
+    0
+
+fn gw_fill_matrix(dst: u64, gtype: u64, rows: u64, cols: u64, amp: f32) cap(io) -> u64 =
+    if gtype == 0 {
+        // F32
+        let tot: u64 = rows * cols
+        let i: u64 = 0
+        loop {
+            if i >= tot { break }
+            _ = ptr_write_u32(dst + (i << 2), u64(f32_to_bits(prng_f32(amp))))
+            i = i + 1
+        }
+        return 0
+    }
+    if gtype == 1 {
+        // F16
+        let tot: u64 = rows * cols
+        let i: u64 = 0
+        loop {
+            if i >= tot { break }
+            _ = ptr_write_u16(dst + (i << 1), u64(f32_to_f16(prng_f32(amp))))
+            i = i + 1
+        }
+        return 0
+    }
+    if gtype == 8 {
+        // Q8_0 (34 B / 32 weights: d f16 + qs i8[32])
+        let n_blk: u64 = rows * (cols >> 5)
+        let p: u64 = dst
+        let b: u64 = 0
+        loop {
+            if b >= n_blk { break }
+            let d: f32 = (0.5 + 0.5 * (f32(i64(prng_next() & 255)) / 255.0)) * (amp / 64.0)
+            _ = ptr_write_u16(p, u64(f32_to_f16(d)))
+            let j: u64 = 0
+            loop {
+                if j >= 32 { break }
+                let q: i64 = i64(prng_next() % 127) - 63
+                _ = ptr_write_u8(p + 2 + j, u64(q & 255))
+                j = j + 1
+            }
+            p = p + 34
+            b = b + 1
+        }
+        return 0
+    }
+    if gtype == 2 {
+        // Q4_0 (18 B / 32 weights: d f16 + qs u8[16])
+        let n_blk: u64 = rows * (cols >> 5)
+        let p: u64 = dst
+        let b: u64 = 0
+        loop {
+            if b >= n_blk { break }
+            let d: f32 = (0.5 + 0.5 * (f32(i64(prng_next() & 255)) / 255.0)) * (amp / 7.0)
+            _ = ptr_write_u16(p, u64(f32_to_f16(d)))
+            let j: u64 = 0
+            loop {
+                if j >= 16 { break }
+                let lo: u64 = (prng_next() % 15) + 1
+                let hi: u64 = (prng_next() % 15) + 1
+                _ = ptr_write_u8(p + 2 + j, lo | (hi << 4))
+                j = j + 1
+            }
+            p = p + 18
+            b = b + 1
+        }
+        return 0
+    }
+    if gtype == 12 {
+        // Q4_K (144 B / 256 weights: d f16, dmin f16, scales[12], qs[128])
+        let n_sb: u64 = rows * (cols >> 8)
+        let p: u64 = dst
+        let sb: u64 = 0
+        loop {
+            if sb >= n_sb { break }
+            let d: f32 = amp / 120.0
+            let dmin: f32 = amp / 16.0
+            _ = ptr_write_u16(p,     u64(f32_to_f16(d)))
+            _ = ptr_write_u16(p + 2, u64(f32_to_f16(dmin)))
+            // Pack 8 scales in [4..15] and 8 mins in [4..15] into scales[12]
+            let s: u64 = 0
+            loop {
+                if s >= 12 { break }
+                let bv: u64 = 4 + (prng_next() % 10)
+                if s < 8 {
+                    let hi2: u64 = (prng_next() & 1) << 6
+                    _ = ptr_write_u8(p + 4 + s, bv | hi2)
+                } else {
+                    let lo4: u64 = 4 + (prng_next() % 8)
+                    let hi4: u64 = 4 + (prng_next() % 8)
+                    _ = ptr_write_u8(p + 4 + s, lo4 | (hi4 << 4))
+                }
+                s = s + 1
+            }
+            let j: u64 = 0
+            loop {
+                if j >= 128 { break }
+                let r: u64 = prng_next()
+                _ = ptr_write_u8(p + 16 + j, r & 255)
+                j = j + 1
+            }
+            p = p + 144
+            sb = sb + 1
+        }
+        return 0
+    }
+    if gtype == 14 {
+        // Q6_K (210 B / 256 weights: ql[128], qh[64], scales[16], d f16@208)
+        let n_sb: u64 = rows * (cols >> 8)
+        let p: u64 = dst
+        let sb: u64 = 0
+        loop {
+            if sb >= n_sb { break }
+            let j: u64 = 0
+            loop {
+                if j >= 128 { break }
+                _ = ptr_write_u8(p + j, prng_next() & 255)
+                j = j + 1
+            }
+            j = 0
+            loop {
+                if j >= 64 { break }
+                _ = ptr_write_u8(p + 128 + j, prng_next() & 255)
+                j = j + 1
+            }
+            j = 0
+            loop {
+                if j >= 16 { break }
+                let sv: i64 = i64(prng_next() % 15) - 7
+                if sv == 0 { sv = 1 }
+                _ = ptr_write_u8(p + 192 + j, u64(sv & 255))
+                j = j + 1
+            }
+            let d: f32 = amp / 220.0
+            _ = ptr_write_u16(p + 208, u64(f32_to_f16(d)))
+            p = p + 210
+            sb = sb + 1
+        }
+        return 0
+    }
+    0
+
+// Finalize header + tensor infos + 32B alignment + data section and write to `path_cstr`!
+fn gw_write_file(path_cstr: u64) cap(io) -> i64 =
+    let base: u64 = gw_meta_base()
+    _ = ptr_write_u32(base + 0,  0x46554747) // "GGUF"
+    _ = ptr_write_u32(base + 4,  3)          // version 3
+    _ = ptr_write_u64(base + 8,  g_t_cnt[0])
+    _ = ptr_write_u64(base + 16, g_kv_cnt[0])
+
+    // Append tensor infos after KV pairs
+    let ti: u64 = 0
+    let nt: u64 = g_t_cnt[0]
+    loop {
+        if ti >= nt { break }
+        let np: u64 = ptr_of(gw_name_pool) + gw_t_name_off[ti]
+        let nl: u64 = gw_t_name_len[ti]
+        let nd: u64 = u64(gw_t_ndims[ti])
+        _ = gw_put_str(np, nl)
+        _ = gw_put_u32(nd)
+        if nd >= 1 { _ = gw_put_u64(gw_t_d0[ti]) }
+        if nd >= 2 { _ = gw_put_u64(gw_t_d1[ti]) }
+        if nd >= 3 { _ = gw_put_u64(gw_t_d2[ti]) }
+        _ = gw_put_u32(u64(gw_t_type[ti]))
+        _ = gw_put_u64(gw_t_rel_off[ti])
+        ti = ti + 1
+    }
+
+    // Pad header+infos to 32-byte alignment
+    let hdr_raw: u64 = g_meta_pos[0]
+    let hdr_aln: u64 = (hdr_raw + 31) & 0xFFFFFFFFFFFFFFE0
+    let pi: u64 = hdr_raw
+    loop {
+        if pi >= hdr_aln { break }
+        _ = ptr_write_u8(base + pi, 0)
+        pi = pi + 1
+    }
+
+    // O_WRONLY | O_CREAT | O_TRUNC = 1 | 64 | 512 = 577, mode 0644 = 420
+    let fd: i64 = sys_open_file(path_cstr, 577, 420)
+    if fd < 0 { return fd }
+    let w1: i64 = sys_syscall(1, u64(fd), base, hdr_aln)
+    let w2: i64 = sys_syscall(1, u64(fd), gw_data_base(), g_data_pos[0])
+    _ = sys_close(fd)
+    if w1 != i64(hdr_aln) or w2 != i64(g_data_pos[0]) { return -99 }
+    i64(hdr_aln + g_data_pos[0])
+
+// Helper to add a 1D F32 tensor `blk.L.<sfx>`
+fn gw_add_blk_1d(layer: u64, sfx_p: u64, sfx_n: u64, len: u64, center: f32, amp: f32) cap(io) -> u64 =
+    let nl: u64 = m_fmt_blk_name(layer, sfx_p, sfx_n)
+    let p: u64 = gw_add_tensor(ptr_of(m_tname_buf), nl, 1, len, 1, 1, 0, len << 2)
+    _ = gw_fill_f32_norm(p, len, center, amp)
+    p
+
+// Helper to add a 2D [cols=d0, rows=d1] tensor `blk.L.<sfx>`
+fn gw_add_blk_2d(layer: u64, sfx_p: u64, sfx_n: u64, cols: u64, rows: u64, gtype: u64, amp: f32) cap(io) -> u64 =
+    let nl: u64 = m_fmt_blk_name(layer, sfx_p, sfx_n)
+    let nb: u64 = m_tensor_matrix_bytes(gtype, rows, cols)
+    let p: u64 = gw_add_tensor(ptr_of(m_tname_buf), nl, 2, cols, rows, 1, gtype, nb)
+    _ = gw_fill_matrix(p, gtype, rows, cols, amp)
+    p
+
+// Helper to add a 3D [cols=d0, rows=d1, n_exp=d2] stacked MoE tensor `blk.L.<sfx>`
+fn gw_add_blk_3d(layer: u64, sfx_p: u64, sfx_n: u64, cols: u64, rows: u64, n_exp: u64, gtype: u64, amp: f32) cap(io) -> u64 =
+    let nl: u64 = m_fmt_blk_name(layer, sfx_p, sfx_n)
+    let one_b: u64 = m_tensor_matrix_bytes(gtype, rows, cols)
+    let p: u64 = gw_add_tensor(ptr_of(m_tname_buf), nl, 3, cols, rows, n_exp, gtype, one_b * n_exp)
+    let e: u64 = 0
+    loop {
+        if e >= n_exp { break }
+        _ = gw_fill_matrix(p + e * one_b, gtype, rows, cols, amp)
+        e = e + 1
+    }
+    p
+
+// Helper to add per-expert 2D `blk.L.<pfx><E>.weight`
+fn gw_add_blk_exp_2d(layer: u64, pfx_p: u64, pfx_n: u64, eid: u64, cols: u64, rows: u64, gtype: u64, amp: f32) cap(io) -> u64 =
+    let p: u64 = m_fmt_blk_name(layer, pfx_p, pfx_n)
+    if eid >= 10 { m_tname_buf[p] = u8(48 + eid / 10); p = p + 1 }
+    m_tname_buf[p] = u8(48 + (eid % 10)); p = p + 1
+    let i: u64 = 0
+    loop {
+        if i >= TN_W_SFX.len { break }
+        m_tname_buf[p] = TN_W_SFX[i]; p = p + 1; i = i + 1
+    }
+    let nb: u64 = m_tensor_matrix_bytes(gtype, rows, cols)
+    let dp: u64 = gw_add_tensor(ptr_of(m_tname_buf), p, 2, cols, rows, 1, gtype, nb)
+    _ = gw_fill_matrix(dp, gtype, rows, cols, amp)
+    dp
+
+// ---------------------------------------------------------------------------
+// 3. Synthetic GGUF Builders for All 6 Architectures
+// ---------------------------------------------------------------------------
+
+// Arch 1: `llama` (Q8_0, interleaved RoPE, tied embeddings)
+fn build_gguf_llama() cap(io) -> i64 =
+    let dim: u64 = 64; let hdim: u64 = 128; let n_lay: u64 = 2
+    let nh: u64 = 4; let nkvh: u64 = 2; let hd: u64 = 16; let kv_dim: u64 = 32; let vocab: u64 = 64
+    let gt: u64 = 8 // Q8_0
+    _ = gw_reset(0x1111222233334444)
+    _ = gw_kv_str(ptr_of(K_GEN_ARCH), K_GEN_ARCH.len, ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_DIM),     K_SFX_DIM.len,     dim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_HIDDEN),  K_SFX_HIDDEN.len,  hdim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_LAYERS),  K_SFX_LAYERS.len,  n_lay)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_HEADS),   K_SFX_HEADS.len,   nh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_KVHEADS), K_SFX_KVHEADS.len, nkvh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_CTX),     K_SFX_CTX.len,     64)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_ROPEFRQ), K_SFX_ROPEFRQ.len, 10000.0)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_LLAMA), K_ARCH_LLAMA.len, ptr_of(K_SFX_RMSEPS),  K_SFX_RMSEPS.len,  1.0e-5)
+    _ = gw_emit_vocab_kv(vocab)
+
+    let pe: u64 = gw_add_tensor(ptr_of(TN_EMBD), TN_EMBD.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(pe, gt, vocab, dim, 0.35)
+    let pon: u64 = gw_add_tensor(ptr_of(TN_OUT_NORM), TN_OUT_NORM.len, 1, dim, 1, 1, 0, dim << 2)
+    _ = gw_fill_f32_norm(pon, dim, 1.0, 0.1)
+
+    let l: u64 = 0
+    loop {
+        if l >= n_lay { break }
+        _ = gw_add_blk_1d(l, ptr_of(TN_ATTN_NRM), TN_ATTN_NRM.len, dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WQ),       TN_WQ.len,       dim, dim,    gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WK),       TN_WK.len,       dim, kv_dim, gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WV),       TN_WV.len,       dim, kv_dim, gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WO),       TN_WO.len,       dim, dim,    gt, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_FFN_NRM),  TN_FFN_NRM.len,  dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WGATE),    TN_WGATE.len,    dim, hdim,   gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WUP),      TN_WUP.len,      dim, hdim,   gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WDOWN),    TN_WDOWN.len,    hdim, dim,   gt, 0.10)
+        l = l + 1
+    }
+    gw_write_file(ptr_of(P_LLAMA))
+
+// Arch 2: `qwen2` (Q4_0 + QKV bias, NeoX RoPE, untied lm_head)
+fn build_gguf_qwen2() cap(io) -> i64 =
+    let dim: u64 = 64; let hdim: u64 = 128; let n_lay: u64 = 2
+    let nh: u64 = 4; let nkvh: u64 = 2; let kv_dim: u64 = 32; let vocab: u64 = 64
+    let gt: u64 = 2 // Q4_0 (auto-repacked to Q4_0_8x8!)
+    _ = gw_reset(0x2222333344445555)
+    _ = gw_kv_str(ptr_of(K_GEN_ARCH), K_GEN_ARCH.len, ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_DIM),     K_SFX_DIM.len,     dim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_HIDDEN),  K_SFX_HIDDEN.len,  hdim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_LAYERS),  K_SFX_LAYERS.len,  n_lay)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_HEADS),   K_SFX_HEADS.len,   nh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_KVHEADS), K_SFX_KVHEADS.len, nkvh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_CTX),     K_SFX_CTX.len,     64)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_ROPEFRQ), K_SFX_ROPEFRQ.len, 1000000.0)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_QWEN2), K_ARCH_QWEN2.len, ptr_of(K_SFX_RMSEPS),  K_SFX_RMSEPS.len,  1.0e-6)
+    _ = gw_emit_vocab_kv(vocab)
+
+    let pe: u64 = gw_add_tensor(ptr_of(TN_EMBD), TN_EMBD.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(pe, gt, vocab, dim, 0.35)
+    let pon: u64 = gw_add_tensor(ptr_of(TN_OUT_NORM), TN_OUT_NORM.len, 1, dim, 1, 1, 0, dim << 2)
+    _ = gw_fill_f32_norm(pon, dim, 1.0, 0.1)
+    let po: u64 = gw_add_tensor(ptr_of(TN_OUTPUT), TN_OUTPUT.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(po, gt, vocab, dim, 0.25)
+
+    let l: u64 = 0
+    loop {
+        if l >= n_lay { break }
+        _ = gw_add_blk_1d(l, ptr_of(TN_ATTN_NRM), TN_ATTN_NRM.len, dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WQ),       TN_WQ.len,       dim, dim,    gt, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_BQ),       TN_BQ.len,       dim, 0.0, 0.08)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WK),       TN_WK.len,       dim, kv_dim, gt, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_BK),       TN_BK.len,       kv_dim, 0.0, 0.08)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WV),       TN_WV.len,       dim, kv_dim, gt, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_BV),       TN_BV.len,       kv_dim, 0.0, 0.08)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WO),       TN_WO.len,       dim, dim,    gt, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_FFN_NRM),  TN_FFN_NRM.len,  dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WGATE),    TN_WGATE.len,    dim, hdim,   gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WUP),      TN_WUP.len,      dim, hdim,   gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WDOWN),    TN_WDOWN.len,    hdim, dim,   gt, 0.10)
+        l = l + 1
+    }
+    gw_write_file(ptr_of(P_QWEN2))
+
+// Arch 3: `qwen3` (Q4_K + Q6_K emb/lm_head + explicit key_length=128 => q_dim=512 != dim=256 + QK-norm!)
+fn build_gguf_qwen3() cap(io) -> i64 =
+    let dim: u64 = 256; let hdim: u64 = 256; let n_lay: u64 = 2
+    let nh: u64 = 4; let nkvh: u64 = 2; let hd: u64 = 128
+    let q_dim: u64 = nh * hd; let kv_dim: u64 = nkvh * hd; let vocab: u64 = 64
+    let gt: u64 = 12   // Q4_K
+    let gt6: u64 = 14  // Q6_K (tests Q6_K embedding + lm_head!)
+    _ = gw_reset(0x3333444455556666)
+    _ = gw_kv_str(ptr_of(K_GEN_ARCH), K_GEN_ARCH.len, ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_DIM),     K_SFX_DIM.len,     dim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_HIDDEN),  K_SFX_HIDDEN.len,  hdim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_LAYERS),  K_SFX_LAYERS.len,  n_lay)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_HEADS),   K_SFX_HEADS.len,   nh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_KVHEADS), K_SFX_KVHEADS.len, nkvh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_KEYLEN),  K_SFX_KEYLEN.len,  hd)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_VALLEN),  K_SFX_VALLEN.len,  hd)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_CTX),     K_SFX_CTX.len,     64)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_ROPEFRQ), K_SFX_ROPEFRQ.len, 1000000.0)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_QWEN3), K_ARCH_QWEN3.len, ptr_of(K_SFX_RMSEPS),  K_SFX_RMSEPS.len,  1.0e-6)
+    _ = gw_emit_vocab_kv(vocab)
+
+    let pe: u64 = gw_add_tensor(ptr_of(TN_EMBD), TN_EMBD.len, 2, dim, vocab, 1, gt6, m_tensor_matrix_bytes(gt6, vocab, dim))
+    _ = gw_fill_matrix(pe, gt6, vocab, dim, 0.25)
+    let pon: u64 = gw_add_tensor(ptr_of(TN_OUT_NORM), TN_OUT_NORM.len, 1, dim, 1, 1, 0, dim << 2)
+    _ = gw_fill_f32_norm(pon, dim, 1.0, 0.1)
+    let po: u64 = gw_add_tensor(ptr_of(TN_OUTPUT), TN_OUTPUT.len, 2, dim, vocab, 1, gt6, m_tensor_matrix_bytes(gt6, vocab, dim))
+    _ = gw_fill_matrix(po, gt6, vocab, dim, 0.18)
+
+    let l: u64 = 0
+    loop {
+        if l >= n_lay { break }
+        _ = gw_add_blk_1d(l, ptr_of(TN_ATTN_NRM), TN_ATTN_NRM.len, dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WQ),       TN_WQ.len,       dim, q_dim,  gt, 0.06)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WK),       TN_WK.len,       dim, kv_dim, gt, 0.06)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WV),       TN_WV.len,       dim, kv_dim, gt, 0.06)
+        _ = gw_add_blk_1d(l, ptr_of(TN_QNRM),     TN_QNRM.len,     hd,  1.0, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_KNRM),     TN_KNRM.len,     hd,  1.0, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WO),       TN_WO.len,       q_dim, dim,  gt, 0.05)
+        _ = gw_add_blk_1d(l, ptr_of(TN_FFN_NRM),  TN_FFN_NRM.len,  dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WGATE),    TN_WGATE.len,    dim, hdim,   gt, 0.06)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WUP),      TN_WUP.len,      dim, hdim,   gt, 0.06)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WDOWN),    TN_WDOWN.len,    hdim, dim,   gt, 0.05)
+        l = l + 1
+    }
+    gw_write_file(ptr_of(P_QWEN3))
+
+// Arch 4: `gemma2` (F16 + sqrt(dim) embd scale + 1+w RMSNorm + post-norms + GeGLU +
+//         attn_logit_softcapping + final_logit_softcapping + sliding_window=3 + key_length=32!)
+fn build_gguf_gemma2() cap(io) -> i64 =
+    let dim: u64 = 64; let hdim: u64 = 128; let n_lay: u64 = 2
+    let nh: u64 = 4; let nkvh: u64 = 2; let hd: u64 = 32
+    let q_dim: u64 = nh * hd; let kv_dim: u64 = nkvh * hd; let vocab: u64 = 64
+    let gt: u64 = 1 // F16
+    _ = gw_reset(0x4444555566667777)
+    _ = gw_kv_str(ptr_of(K_GEN_ARCH), K_GEN_ARCH.len, ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_DIM),     K_SFX_DIM.len,     dim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_HIDDEN),  K_SFX_HIDDEN.len,  hdim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_LAYERS),  K_SFX_LAYERS.len,  n_lay)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_HEADS),   K_SFX_HEADS.len,   nh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_KVHEADS), K_SFX_KVHEADS.len, nkvh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_KEYLEN),  K_SFX_KEYLEN.len,  hd)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_CTX),     K_SFX_CTX.len,     64)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_ROPEFRQ), K_SFX_ROPEFRQ.len, 10000.0)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_RMSEPS),  K_SFX_RMSEPS.len,  1.0e-6)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_ATTNCAP), K_SFX_ATTNCAP.len, 50.0)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_FINCAP),  K_SFX_FINCAP.len,  30.0)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_GEMMA2), K_ARCH_GEMMA2.len, ptr_of(K_SFX_SLIDWIN), K_SFX_SLIDWIN.len, 3)
+    _ = gw_emit_vocab_kv(vocab)
+
+    let pe: u64 = gw_add_tensor(ptr_of(TN_EMBD), TN_EMBD.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(pe, gt, vocab, dim, 0.12)
+    // Gemma RMSNorm weights centered around 0.0 (used as 1.0 + w!)
+    let pon: u64 = gw_add_tensor(ptr_of(TN_OUT_NORM), TN_OUT_NORM.len, 1, dim, 1, 1, 0, dim << 2)
+    _ = gw_fill_f32_norm(pon, dim, 0.0, 0.12)
+
+    let l: u64 = 0
+    loop {
+        if l >= n_lay { break }
+        _ = gw_add_blk_1d(l, ptr_of(TN_ATTN_NRM),  TN_ATTN_NRM.len,  dim, 0.0, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WQ),        TN_WQ.len,        dim, q_dim,  gt, 0.14)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WK),        TN_WK.len,        dim, kv_dim, gt, 0.14)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WV),        TN_WV.len,        dim, kv_dim, gt, 0.14)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WO),        TN_WO.len,        q_dim, dim,  gt, 0.10)
+        _ = gw_add_blk_1d(l, ptr_of(TN_POST_ANRM), TN_POST_ANRM.len, dim, 0.0, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_FFN_NRM),   TN_FFN_NRM.len,   dim, 0.0, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WGATE),     TN_WGATE.len,     dim, hdim,   gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WUP),       TN_WUP.len,       dim, hdim,   gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WDOWN),     TN_WDOWN.len,     hdim, dim,   gt, 0.10)
+        _ = gw_add_blk_1d(l, ptr_of(TN_POST_FNRM), TN_POST_FNRM.len, dim, 0.0, 0.12)
+        l = l + 1
+    }
+    gw_write_file(ptr_of(P_GEMMA2))
+
+// Arch 5: `phi3` (Q8_0 + fused attn_qkv + fused gate|up ffn_up, NeoX RoPE)
+fn build_gguf_phi3() cap(io) -> i64 =
+    let dim: u64 = 64; let hdim: u64 = 128; let n_lay: u64 = 2
+    let nh: u64 = 4; let nkvh: u64 = 2; let kv_dim: u64 = 32; let vocab: u64 = 64
+    let qkv_tot: u64 = dim + (kv_dim << 1)
+    let gt: u64 = 8 // Q8_0
+    _ = gw_reset(0x5555666677778888)
+    _ = gw_kv_str(ptr_of(K_GEN_ARCH), K_GEN_ARCH.len, ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_DIM),     K_SFX_DIM.len,     dim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_HIDDEN),  K_SFX_HIDDEN.len,  hdim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_LAYERS),  K_SFX_LAYERS.len,  n_lay)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_HEADS),   K_SFX_HEADS.len,   nh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_KVHEADS), K_SFX_KVHEADS.len, nkvh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_CTX),     K_SFX_CTX.len,     64)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_ROPEFRQ), K_SFX_ROPEFRQ.len, 10000.0)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_PHI3), K_ARCH_PHI3.len, ptr_of(K_SFX_RMSEPS),  K_SFX_RMSEPS.len,  1.0e-5)
+    _ = gw_emit_vocab_kv(vocab)
+
+    let pe: u64 = gw_add_tensor(ptr_of(TN_EMBD), TN_EMBD.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(pe, gt, vocab, dim, 0.35)
+    let pon: u64 = gw_add_tensor(ptr_of(TN_OUT_NORM), TN_OUT_NORM.len, 1, dim, 1, 1, 0, dim << 2)
+    _ = gw_fill_f32_norm(pon, dim, 1.0, 0.1)
+    let po: u64 = gw_add_tensor(ptr_of(TN_OUTPUT), TN_OUTPUT.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(po, gt, vocab, dim, 0.25)
+
+    let l: u64 = 0
+    loop {
+        if l >= n_lay { break }
+        _ = gw_add_blk_1d(l, ptr_of(TN_ATTN_NRM), TN_ATTN_NRM.len, dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WQKV),     TN_WQKV.len,     dim, qkv_tot,   gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WO),       TN_WO.len,       dim, dim,       gt, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_FFN_NRM),  TN_FFN_NRM.len,  dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WUP),      TN_WUP.len,      dim, hdim << 1, gt, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WDOWN),    TN_WDOWN.len,    hdim, dim,      gt, 0.10)
+        l = l + 1
+    }
+    gw_write_file(ptr_of(P_PHI3))
+
+// Arch 6: `qwen3moe` (Q4_K + 4 experts / top-2 + stacked 3D layer 0 + per-expert 2D layer 1 +
+//         shared expert w/ sigmoid gate on layer 0 & un-gated on layer 1 + QK-norm!)
+fn build_gguf_qwen3moe() cap(io) -> i64 =
+    let dim: u64 = 256; let exp_hdim: u64 = 256; let sh_hdim: u64 = 256; let n_lay: u64 = 2
+    let nh: u64 = 4; let nkvh: u64 = 2; let hd: u64 = 64
+    let q_dim: u64 = nh * hd; let kv_dim: u64 = nkvh * hd; let vocab: u64 = 64
+    let n_exp: u64 = 4; let top_k: u64 = 2
+    let gt: u64 = 12 // Q4_K
+    _ = gw_reset(0x6666777788889999)
+    _ = gw_kv_str(ptr_of(K_GEN_ARCH), K_GEN_ARCH.len, ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_DIM),      K_SFX_DIM.len,      dim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_HIDDEN),   K_SFX_HIDDEN.len,   exp_hdim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_LAYERS),   K_SFX_LAYERS.len,   n_lay)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_HEADS),    K_SFX_HEADS.len,    nh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_KVHEADS),  K_SFX_KVHEADS.len,  nkvh)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_KEYLEN),   K_SFX_KEYLEN.len,   hd)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_CTX),      K_SFX_CTX.len,      64)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_ROPEFRQ),  K_SFX_ROPEFRQ.len,  1000000.0)
+    _ = gw_kv_arch_f32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_RMSEPS),   K_SFX_RMSEPS.len,   1.0e-6)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_EXPCNT),   K_SFX_EXPCNT.len,   n_exp)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_EXPUSED),  K_SFX_EXPUSED.len,  top_k)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_EXPFFN),   K_SFX_EXPFFN.len,   exp_hdim)
+    _ = gw_kv_arch_u32(ptr_of(K_ARCH_QWEN3MOE), K_ARCH_QWEN3MOE.len, ptr_of(K_SFX_EXPSHCNT), K_SFX_EXPSHCNT.len, 1)
+    _ = gw_emit_vocab_kv(vocab)
+
+    let pe: u64 = gw_add_tensor(ptr_of(TN_EMBD), TN_EMBD.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(pe, gt, vocab, dim, 0.25)
+    let pon: u64 = gw_add_tensor(ptr_of(TN_OUT_NORM), TN_OUT_NORM.len, 1, dim, 1, 1, 0, dim << 2)
+    _ = gw_fill_f32_norm(pon, dim, 1.0, 0.1)
+    let po: u64 = gw_add_tensor(ptr_of(TN_OUTPUT), TN_OUTPUT.len, 2, dim, vocab, 1, gt, m_tensor_matrix_bytes(gt, vocab, dim))
+    _ = gw_fill_matrix(po, gt, vocab, dim, 0.18)
+
+    let l: u64 = 0
+    loop {
+        if l >= n_lay { break }
+        _ = gw_add_blk_1d(l, ptr_of(TN_ATTN_NRM), TN_ATTN_NRM.len, dim, 1.0, 0.1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WQ),       TN_WQ.len,       dim, q_dim,  gt, 0.06)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WK),       TN_WK.len,       dim, kv_dim, gt, 0.06)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WV),       TN_WV.len,       dim, kv_dim, gt, 0.06)
+        _ = gw_add_blk_1d(l, ptr_of(TN_QNRM),     TN_QNRM.len,     hd,  1.0, 0.12)
+        _ = gw_add_blk_1d(l, ptr_of(TN_KNRM),     TN_KNRM.len,     hd,  1.0, 0.12)
+        _ = gw_add_blk_2d(l, ptr_of(TN_WO),       TN_WO.len,       q_dim, dim,  gt, 0.06)
+        _ = gw_add_blk_1d(l, ptr_of(TN_FFN_NRM),  TN_FFN_NRM.len,  dim, 1.0, 0.1)
+        // Router weights in F32 (stronger amplitude so top-2 selection has clean margin!)
+        _ = gw_add_blk_2d(l, ptr_of(TN_MOE_RTR),  TN_MOE_RTR.len,  dim, n_exp, 0, 0.25)
+        if l == 0 {
+            // Layer 0: 3D stacked expert tensors
+            _ = gw_add_blk_3d(l, ptr_of(TN_MOE_G_EXPS), TN_MOE_G_EXPS.len, dim, exp_hdim, n_exp, gt, 0.06)
+            _ = gw_add_blk_3d(l, ptr_of(TN_MOE_U_EXPS), TN_MOE_U_EXPS.len, dim, exp_hdim, n_exp, gt, 0.06)
+            _ = gw_add_blk_3d(l, ptr_of(TN_MOE_D_EXPS), TN_MOE_D_EXPS.len, exp_hdim, dim, n_exp, gt, 0.05)
+        } else {
+            // Layer 1: per-expert 2D tensors (`blk.1.ffn_gate.0..3.weight`, etc.)
+            let e: u64 = 0
+            loop {
+                if e >= n_exp { break }
+                _ = gw_add_blk_exp_2d(l, ptr_of(TN_MOE_G_PFX), TN_MOE_G_PFX.len, e, dim, exp_hdim, gt, 0.06)
+                _ = gw_add_blk_exp_2d(l, ptr_of(TN_MOE_U_PFX), TN_MOE_U_PFX.len, e, dim, exp_hdim, gt, 0.06)
+                _ = gw_add_blk_exp_2d(l, ptr_of(TN_MOE_D_PFX), TN_MOE_D_PFX.len, e, exp_hdim, dim, gt, 0.05)
+                e = e + 1
+            }
+        }
+        // Shared expert on both layers (with sigmoid gate on layer 0, un-gated on layer 1)
+        _ = gw_add_blk_2d(l, ptr_of(TN_SH_GATE), TN_SH_GATE.len, dim, sh_hdim, gt, 0.05)
+        _ = gw_add_blk_2d(l, ptr_of(TN_SH_UP),   TN_SH_UP.len,   dim, sh_hdim, gt, 0.05)
+        _ = gw_add_blk_2d(l, ptr_of(TN_SH_DOWN), TN_SH_DOWN.len, sh_hdim, dim, gt, 0.05)
+        if l == 0 {
+            _ = gw_add_blk_1d(l, ptr_of(TN_SH_GINP), TN_SH_GINP.len, dim, 0.0, 0.15)
+        }
+        l = l + 1
+    }
+    gw_write_file(ptr_of(P_QWEN3MOE))
+
+// ---------------------------------------------------------------------------
+// 4. Independent Scalar FP64 Reference Transformer (Reads Raw GGUF Directly!)
+// ---------------------------------------------------------------------------
+
+fn ref_f64_get(p: u64, idx: u64) with Inline cap(io) -> f64 =
+    let tmp: [f64; 1]
+    _ = ptr_write_u64(ptr_of(tmp), ptr_read_u64(p + (idx << 3)))
+    tmp[0]
+
+fn ref_f64_set(p: u64, idx: u64, v: f64) with Inline cap(io) -> u64 =
+    let tmp: [f64; 1]
+    tmp[0] = v
+    ptr_write_u64(p + (idx << 3), ptr_read_u64(ptr_of(tmp)))
+
+// Independent scalar dequantizer of row `row` (length `K`) from raw GGUF tensor into `out_f64`
+fn ref_dequant_row_f64(w_ptr: u64, gtype: u64, row: u64, K: u64, out_f64: u64) cap(io) -> u64 =
+    if gtype == 0 {
+        let src: u64 = w_ptr + row * (K << 2)
+        let i: u64 = 0
+        loop {
+            if i >= K { break }
+            _ = ref_f64_set(out_f64, i, f64(bits_to_f32(u32(ptr_read_u32(src + (i << 2))))))
+            i = i + 1
+        }
+        return 0
+    }
+    if gtype == 1 {
+        let src: u64 = w_ptr + row * (K << 1)
+        let i: u64 = 0
+        loop {
+            if i >= K { break }
+            _ = ref_f64_set(out_f64, i, f64(f16_to_f32_exact(u32(ptr_read_u16(src + (i << 1))))))
+            i = i + 1
+        }
+        return 0
+    }
+    if gtype == 8 {
+        let n_blk: u64 = K >> 5
+        let src: u64 = w_ptr + row * (n_blk * 34)
+        let b: u64 = 0
+        loop {
+            if b >= n_blk { break }
+            let d: f64 = f64(f16_to_f32_exact(u32(ptr_read_u16(src))))
+            let j: u64 = 0
+            loop {
+                if j >= 32 { break }
+                let qv: i64 = i64(i8(ptr_read_u8(src + 2 + j)))
+                _ = ref_f64_set(out_f64, (b << 5) + j, d * f64_from_i64(qv))
+                j = j + 1
+            }
+            src = src + 34
+            b = b + 1
+        }
+        return 0
+    }
+    if gtype == 2 {
+        let n_blk: u64 = K >> 5
+        let src: u64 = w_ptr + row * (n_blk * 18)
+        let b: u64 = 0
+        loop {
+            if b >= n_blk { break }
+            let d: f64 = f64(f16_to_f32_exact(u32(ptr_read_u16(src))))
+            let j: u64 = 0
+            loop {
+                if j >= 16 { break }
+                let pk: u64 = u64(ptr_read_u8(src + 2 + j))
+                let lo: i64 = i64(pk & 15) - 8
+                let hi: i64 = i64(pk >> 4) - 8
+                _ = ref_f64_set(out_f64, (b << 5) + j,      d * f64_from_i64(lo))
+                _ = ref_f64_set(out_f64, (b << 5) + j + 16, d * f64_from_i64(hi))
+                j = j + 1
+            }
+            src = src + 18
+            b = b + 1
+        }
+        return 0
+    }
+    if gtype == 12 {
+        // Independent scalar Q4_K decode
+        let n_sb: u64 = K >> 8
+        let src: u64 = w_ptr + row * (n_sb * 144)
+        let sc: [u64; 8]
+        let mn: [u64; 8]
+        let sb: u64 = 0
+        loop {
+            if sb >= n_sb { break }
+            let d: f64 = f64(f16_to_f32_exact(u32(ptr_read_u16(src))))
+            let dmin: f64 = f64(f16_to_f32_exact(u32(ptr_read_u16(src + 2))))
+            let j: u64 = 0
+            loop {
+                if j >= 4 { break }
+                sc[j] = u64(ptr_read_u8(src + 4 + j)) & 63
+                mn[j] = u64(ptr_read_u8(src + 8 + j)) & 63
+                sc[j + 4] = (u64(ptr_read_u8(src + 12 + j)) & 15) | ((u64(ptr_read_u8(src + 4 + j)) >> 6) << 4)
+                mn[j + 4] = (u64(ptr_read_u8(src + 12 + j)) >> 4) | ((u64(ptr_read_u8(src + 8 + j)) >> 6) << 4)
+                j = j + 1
+            }
+            let c: u64 = 0
+            loop {
+                if c >= 4 { break }
+                let d1: f64 = d * f64_from_i64(i64(sc[c * 2]))
+                let m1: f64 = dmin * f64_from_i64(i64(mn[c * 2]))
+                let d2: f64 = d * f64_from_i64(i64(sc[c * 2 + 1]))
+                let m2: f64 = dmin * f64_from_i64(i64(mn[c * 2 + 1]))
+                let base_o: u64 = (sb << 8) + (c << 6)
+                let l: u64 = 0
+                loop {
+                    if l >= 32 { break }
+                    let bv: u64 = u64(ptr_read_u8(src + 16 + (c << 5) + l))
+                    _ = ref_f64_set(out_f64, base_o + l,      d1 * f64_from_i64(i64(bv & 15)) - m1)
+                    _ = ref_f64_set(out_f64, base_o + 32 + l, d2 * f64_from_i64(i64(bv >> 4)) - m2)
+                    l = l + 1
+                }
+                c = c + 1
+            }
+            src = src + 144
+            sb = sb + 1
+        }
+        return 0
+    }
+    if gtype == 14 {
+        // Independent scalar Q6_K decode
+        let n_sb: u64 = K >> 8
+        let src: u64 = w_ptr + row * (n_sb * 210)
+        let sb: u64 = 0
+        loop {
+            if sb >= n_sb { break }
+            let d: f64 = f64(f16_to_f32_exact(u32(ptr_read_u16(src + 208))))
+            let h: u64 = 0
+            loop {
+                if h >= 2 { break }
+                let ql: u64 = src + (h << 6)
+                let qh: u64 = src + 128 + (h << 5)
+                let sc: u64 = src + 192 + (h << 3)
+                let base_o: u64 = (sb << 8) + (h << 7)
+                let l: u64 = 0
+                loop {
+                    if l >= 32 { break }
+                    let is: u64 = l >> 4
+                    let ql0: u64 = u64(ptr_read_u8(ql + l))
+                    let ql1: u64 = u64(ptr_read_u8(ql + l + 32))
+                    let qhv: u64 = u64(ptr_read_u8(qh + l))
+                    let q1: i64 = i64((ql0 & 15) | (((qhv >> 0) & 3) << 4)) - 32
+                    let q2: i64 = i64((ql1 & 15) | (((qhv >> 2) & 3) << 4)) - 32
+                    let q3: i64 = i64((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32
+                    let q4: i64 = i64((ql1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32
+                    let s0: f64 = d * f64_from_i64(i64(i8(ptr_read_u8(sc + is))))
+                    let s2: f64 = d * f64_from_i64(i64(i8(ptr_read_u8(sc + is + 2))))
+                    let s4: f64 = d * f64_from_i64(i64(i8(ptr_read_u8(sc + is + 4))))
+                    let s6: f64 = d * f64_from_i64(i64(i8(ptr_read_u8(sc + is + 6))))
+                    _ = ref_f64_set(out_f64, base_o + l,      s0 * f64_from_i64(q1))
+                    _ = ref_f64_set(out_f64, base_o + l + 32, s2 * f64_from_i64(q2))
+                    _ = ref_f64_set(out_f64, base_o + l + 64, s4 * f64_from_i64(q3))
+                    _ = ref_f64_set(out_f64, base_o + l + 96, s6 * f64_from_i64(q4))
+                    l = l + 1
+                }
+                h = h + 1
+            }
+            src = src + 210
+            sb = sb + 1
+        }
+        return 0
+    }
+    0
+
+// Independent FP64 matrix-vector multiply using raw GGUF tensor (NOT repacked!)
+// Note: when `sim_q8_1 == 1` and `gtype` is quantized (2,8,12,13,14,23), simulates
+// GGML's exact dynamic Q8_1 activation quantization in scalar FP64!
+fn ref_matvec_gguf(w_ptr: u64, gtype: u64, bias_p: u64, x_f64: u64, out_f64: u64, N: u64, K: u64, sim_q8_1: u64) cap(io) -> u64 =
+    let row_buf: u64 = g_ref_ptrs[11]
+    let xq_buf: u64 = g_ref_ptrs[10]
+    let x_use: u64 = x_f64
+    if sim_q8_1 == 1 and (gtype == 2 or gtype == 8 or gtype == 12 or gtype == 13 or gtype == 14 or gtype == 23) {
+        let nb: u64 = K >> 5
+        let b: u64 = 0
+        loop {
+            if b >= nb { break }
+            let base: u64 = b << 5
+            let amax: f64 = 0.0
+            let j: u64 = 0
+            loop {
+                if j >= 32 { break }
+                let av: f64 = abs_f64(ref_f64_get(x_f64, base + j))
+                if av > amax { amax = av }
+                j = j + 1
+            }
+            let d: f64 = amax / 127.0
+            let id: f64 = if amax > 0.0 { 127.0 / amax } else { 0.0 }
+            j = 0
+            loop {
+                if j >= 32 { break }
+                let xv: f64 = ref_f64_get(x_f64, base + j) * id
+                let qi: i64 = if xv >= 0.0 { f64_to_i64(xv + 0.5) } else { f64_to_i64(xv - 0.5) }
+                _ = ref_f64_set(xq_buf, base + j, f64_from_i64(qi) * d)
+                j = j + 1
+            }
+            b = b + 1
+        }
+        x_use = xq_buf
+    }
+    let r: u64 = 0
+    loop {
+        if r >= N { break }
+        _ = ref_dequant_row_f64(w_ptr, gtype, r, K, row_buf)
+        let s: f64 = 0.0
+        let k: u64 = 0
+        loop {
+            if k >= K { break }
+            s = s + ref_f64_get(row_buf, k) * ref_f64_get(x_use, k)
+            k = k + 1
+        }
+        if bias_p != 0 {
+            s = s + f64(bits_to_f32(u32(ptr_read_u32(bias_p + (r << 2)))))
+        }
+        _ = ref_f64_set(out_f64, r, s)
+        r = r + 1
+    }
+    0
+
+fn ref_rmsnorm_f64(out_p: u64, x_p: u64, w_f32_p: u64, n: u64, eps: f64, plus1: u64) cap(io) -> u64 =
+    let ss: f64 = 0.0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let v: f64 = ref_f64_get(x_p, i)
+        ss = ss + v * v
+        i = i + 1
+    }
+    let inv: f64 = 1.0 / f64_sqrt_newton(ss / f64_from_i64(i64(n)) + eps)
+    i = 0
+    loop {
+        if i >= n { break }
+        let w: f64 = f64(bits_to_f32(u32(ptr_read_u32(w_f32_p + (i << 2)))))
+        let weff: f64 = if plus1 != 0 { 1.0 + w } else { w }
+        _ = ref_f64_set(out_p, i, ref_f64_get(x_p, i) * inv * weff)
+        i = i + 1
+    }
+    0
+
+fn ref_rope_f64(vec_p: u64, n_heads: u64, hd: u64, pos: u64, theta: f64, is_neox: u64) cap(io) -> u64 =
+    let half: u64 = hd >> 1
+    let ln_th: f64 = ln_f64(theta)
+    let hd_f: f64 = f64_from_i64(i64(hd))
+    let pf: f64 = f64_from_i64(i64(pos))
+    let h: u64 = 0
+    loop {
+        if h >= n_heads { break }
+        let hp: u64 = vec_p + h * (hd << 3)
+        let j: u64 = 0
+        loop {
+            if j >= half { break }
+            let ang: f64 = pf * exp_f64((0.0 - ln_th) * f64_from_i64(i64(j * 2)) / hd_f)
+            let c: f64 = sin_cos_f64(ang, 1)
+            let s: f64 = sin_cos_f64(ang, 0)
+            let i0: u64 = if is_neox != 0 { j } else { j * 2 }
+            let i1: u64 = if is_neox != 0 { j + half } else { j * 2 + 1 }
+            let x0: f64 = ref_f64_get(hp, i0)
+            let x1: f64 = ref_f64_get(hp, i1)
+            _ = ref_f64_set(hp, i0, x0 * c - x1 * s)
+            _ = ref_f64_set(hp, i1, x0 * s + x1 * c)
+            j = j + 1
+        }
+        h = h + 1
+    }
+    0
+
+// Independent FP64 single-token forward pass reading ORIGINAL tensors directly from `gguf.vlv`!
+fn ref_forward_token(tok_id: u64, pos: u64, out_logits_f64: u64) cap(io) -> u64 =
+    let arch: u64 = gguf_meta[5]
+    let dim: u64 = gguf_meta[6]
+    let hdim: u64 = gguf_meta[7]
+    let n_lay: u64 = gguf_meta[8]
+    let nh: u64 = gguf_meta[9]
+    let nkvh: u64 = gguf_meta[10]
+    let vocab: u64 = gguf_meta[11]
+    let hd: u64 = if gguf_meta_ext[0] > 0 { gguf_meta_ext[0] } else { dim / nh }
+    let q_dim: u64 = nh * hd
+    let kv_dim: u64 = nkvh * hd
+    let n_rep: u64 = nh / nkvh
+    let is_gemma: u64 = if arch == 4 { 1 } else { 0 }
+    let is_neox: u64 = if arch == 1 { 0 } else { 1 }
+    let eps: f64 = f64(bits_to_f32(u32(gguf_meta[15])))
+    let theta: f64 = f64(bits_to_f32(u32(gguf_meta[14])))
+    let attn_cap: f64 = if gguf_meta_ext[2] != 0 { f64(bits_to_f32(u32(gguf_meta_ext[2]))) } else { 0.0 }
+    let final_cap: f64 = if gguf_meta_ext[3] != 0 { f64(bits_to_f32(u32(gguf_meta_ext[3]))) } else { 0.0 }
+    let win: u64 = gguf_meta_ext[4]
+    let n_exp: u64 = gguf_meta_ext[5]
+    let top_k: u64 = gguf_meta_ext[6]
+    let exp_hd: u64 = if gguf_meta_ext[7] > 0 { gguf_meta_ext[7] } else { hdim }
+
+    let rx: u64 = g_ref_ptrs[0]
+    let rxb: u64 = g_ref_ptrs[1]
+    let rxb2: u64 = g_ref_ptrs[2]
+    let rq: u64 = g_ref_ptrs[3]
+    let rk: u64 = g_ref_ptrs[4]
+    let rv: u64 = g_ref_ptrs[5]
+    let rgate: u64 = g_ref_ptrs[6]
+    let rup: u64 = g_ref_ptrs[7]
+    let rftmp: u64 = g_ref_ptrs[8]
+    let rotmp: u64 = g_ref_ptrs[9]
+    let rkv: u64 = g_ref_ptrs[12]
+
+    // 1. Embedding lookup (+ Gemma sqrt(dim) scale)
+    let ie: u64 = u64(gguf_find_tensor(ptr_of(TN_EMBD), TN_EMBD.len))
+    _ = ref_dequant_row_f64(gguf_tensor_ptr(ie), gguf_tensor_type(ie), tok_id, dim, rx)
+    if is_gemma == 1 {
+        let sc: f64 = f64_sqrt_newton(f64_from_i64(i64(dim)))
+        let i: u64 = 0
+        loop {
+            if i >= dim { break }
+            _ = ref_f64_set(rx, i, ref_f64_get(rx, i) * sc)
+            i = i + 1
+        }
+    }
+
+    let l: u64 = 0
+    loop {
+        if l >= n_lay { break }
+        // Pre-attention RMSNorm
+        let ian: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_ATTN_NRM), TN_ATTN_NRM.len))
+        _ = ref_rmsnorm_f64(rxb, rx, gguf_tensor_ptr(ian), dim, eps, is_gemma)
+
+        // QKV (fused Phi-3 or separate)
+        let iqkv: i64 = m_find_blk_tensor(l, ptr_of(TN_WQKV), TN_WQKV.len)
+        if iqkv >= 0 {
+            let qkv_tot: u64 = q_dim + (kv_dim << 1)
+            _ = ref_matvec_gguf(gguf_tensor_ptr(u64(iqkv)), gguf_tensor_type(u64(iqkv)), 0, rxb, rftmp, qkv_tot, dim, 1)
+            let i: u64 = 0
+            loop { if i >= q_dim { break }; _ = ref_f64_set(rq, i, ref_f64_get(rftmp, i)); i = i + 1 }
+            i = 0
+            loop { if i >= kv_dim { break }; _ = ref_f64_set(rk, i, ref_f64_get(rftmp, q_dim + i)); i = i + 1 }
+            i = 0
+            loop { if i >= kv_dim { break }; _ = ref_f64_set(rv, i, ref_f64_get(rftmp, q_dim + kv_dim + i)); i = i + 1 }
+        } else {
+            let iq: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_WQ), TN_WQ.len))
+            let ik: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_WK), TN_WK.len))
+            let iv: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_WV), TN_WV.len))
+            let ibq: i64 = m_find_blk_tensor(l, ptr_of(TN_BQ), TN_BQ.len)
+            let ibk: i64 = m_find_blk_tensor(l, ptr_of(TN_BK), TN_BK.len)
+            let ibv: i64 = m_find_blk_tensor(l, ptr_of(TN_BV), TN_BV.len)
+            let bqp: u64 = if ibq >= 0 { gguf_tensor_ptr(u64(ibq)) } else { 0 }
+            let bkp: u64 = if ibk >= 0 { gguf_tensor_ptr(u64(ibk)) } else { 0 }
+            let bvp: u64 = if ibv >= 0 { gguf_tensor_ptr(u64(ibv)) } else { 0 }
+            _ = ref_matvec_gguf(gguf_tensor_ptr(iq), gguf_tensor_type(iq), bqp, rxb, rq, q_dim,  dim, 1)
+            _ = ref_matvec_gguf(gguf_tensor_ptr(ik), gguf_tensor_type(ik), bkp, rxb, rk, kv_dim, dim, 1)
+            _ = ref_matvec_gguf(gguf_tensor_ptr(iv), gguf_tensor_type(iv), bvp, rxb, rv, kv_dim, dim, 1)
+        }
+
+        // Optional per-head QK-Norm
+        let iqn: i64 = m_find_blk_tensor(l, ptr_of(TN_QNRM), TN_QNRM.len)
+        let ikn: i64 = m_find_blk_tensor(l, ptr_of(TN_KNRM), TN_KNRM.len)
+        if iqn >= 0 {
+            let h: u64 = 0
+            loop {
+                if h >= nh { break }
+                let hp: u64 = rq + h * (hd << 3)
+                _ = ref_rmsnorm_f64(hp, hp, gguf_tensor_ptr(u64(iqn)), hd, eps, is_gemma)
+                h = h + 1
+            }
+        }
+        if ikn >= 0 {
+            let h: u64 = 0
+            loop {
+                if h >= nkvh { break }
+                let hp: u64 = rk + h * (hd << 3)
+                _ = ref_rmsnorm_f64(hp, hp, gguf_tensor_ptr(u64(ikn)), hd, eps, is_gemma)
+                h = h + 1
+            }
+        }
+
+        // RoPE
+        _ = ref_rope_f64(rq, nh, hd, pos, theta, is_neox)
+        _ = ref_rope_f64(rk, nkvh, hd, pos, theta, is_neox)
+
+        // Store K, V into ref KV cache rounded to FP16 (matching PagedAttention FP16 KV pool!)
+        let k_slot: u64 = rkv + ((l * 16 + pos) * 2) * (256 << 3)
+        let v_slot: u64 = k_slot + (256 << 3)
+        let i: u64 = 0
+        loop {
+            if i >= kv_dim { break }
+            let kf16: f64 = f64(f16_to_f32_exact(u32(f32_to_f16(f32(ref_f64_get(rk, i))))))
+            let vf16: f64 = f64(f16_to_f32_exact(u32(f32_to_f16(f32(ref_f64_get(rv, i))))))
+            _ = ref_f64_set(k_slot, i, kf16)
+            _ = ref_f64_set(v_slot, i, vf16)
+            i = i + 1
+        }
+
+        // Attention (with Gemma sliding window on even layers + softcap)
+        let seq_len: u64 = pos + 1
+        let eff_win: u64 = if is_gemma == 1 and win > 0 and (l & 1) == 0 { win } else { 0 }
+        let t_start: u64 = if eff_win > 0 and seq_len > eff_win { seq_len - eff_win } else { 0 }
+        let ascale: f64 = 1.0 / f64_sqrt_newton(f64_from_i64(i64(hd)))
+        let scores: [f64; 16]
+        let h: u64 = 0
+        loop {
+            if h >= nh { break }
+            let kvh: u64 = h / n_rep
+            let qp: u64 = rq + h * (hd << 3)
+            let op: u64 = rxb + h * (hd << 3)
+            let mx: f64 = -1.0e30
+            let t: u64 = t_start
+            loop {
+                if t >= seq_len { break }
+                let kp: u64 = rkv + ((l * 16 + t) * 2) * (256 << 3) + kvh * (hd << 3)
+                let dot: f64 = 0.0
+                let d: u64 = 0
+                loop {
+                    if d >= hd { break }
+                    dot = dot + ref_f64_get(qp, d) * ref_f64_get(kp, d)
+                    d = d + 1
+                }
+                let sc: f64 = dot * ascale
+                if is_gemma == 1 and attn_cap > 0.0 {
+                    sc = attn_cap * tanh_f64(sc / attn_cap)
+                }
+                scores[t] = sc
+                if sc > mx { mx = sc }
+                t = t + 1
+            }
+            let sum_e: f64 = 0.0
+            t = t_start
+            loop {
+                if t >= seq_len { break }
+                let ew: f64 = exp_f64(scores[t] - mx)
+                scores[t] = ew
+                sum_e = sum_e + ew
+                t = t + 1
+            }
+            let d: u64 = 0
+            loop {
+                if d >= hd { break }
+                let acc: f64 = 0.0
+                t = t_start
+                loop {
+                    if t >= seq_len { break }
+                    let vp: u64 = rkv + ((l * 16 + t) * 2 + 1) * (256 << 3) + kvh * (hd << 3)
+                    acc = acc + (scores[t] / sum_e) * ref_f64_get(vp, d)
+                    t = t + 1
+                }
+                _ = ref_f64_set(op, d, acc)
+                d = d + 1
+            }
+            h = h + 1
+        }
+
+        // Wo + optional post_attention_norm + Residual Add
+        let io: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_WO), TN_WO.len))
+        _ = ref_matvec_gguf(gguf_tensor_ptr(io), gguf_tensor_type(io), 0, rxb, rxb2, dim, q_dim, 1)
+        let ipan: i64 = m_find_blk_tensor(l, ptr_of(TN_POST_ANRM), TN_POST_ANRM.len)
+        if ipan >= 0 {
+            _ = ref_rmsnorm_f64(rxb2, rxb2, gguf_tensor_ptr(u64(ipan)), dim, eps, is_gemma)
+        }
+        i = 0
+        loop {
+            if i >= dim { break }
+            _ = ref_f64_set(rx, i, ref_f64_get(rx, i) + ref_f64_get(rxb2, i))
+            i = i + 1
+        }
+
+        // Pre-FFN RMSNorm
+        let ifn: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_FFN_NRM), TN_FFN_NRM.len))
+        _ = ref_rmsnorm_f64(rxb, rx, gguf_tensor_ptr(ifn), dim, eps, is_gemma)
+
+        // FFN: MoE | Phi-3 fused | Gemma GeGLU | Standard SwiGLU
+        let irtr: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_RTR), TN_MOE_RTR.len)
+        if irtr >= 0 {
+            // MoE FP64 reference
+            let rl: [f64; 16]
+            let rp: [f64; 16]
+            _ = ref_matvec_gguf(gguf_tensor_ptr(u64(irtr)), gguf_tensor_type(u64(irtr)), 0, rxb, rftmp, n_exp, dim, 1)
+            let mx: f64 = ref_f64_get(rftmp, 0)
+            let e: u64 = 0
+            loop {
+                if e >= n_exp { break }
+                let v: f64 = ref_f64_get(rftmp, e)
+                rl[e] = v
+                if v > mx { mx = v }
+                e = e + 1
+            }
+            let sume: f64 = 0.0
+            e = 0
+            loop { if e >= n_exp { break }; rp[e] = exp_f64(rl[e] - mx); sume = sume + rp[e]; e = e + 1 }
+            e = 0
+            loop { if e >= n_exp { break }; rp[e] = rp[e] / sume; e = e + 1 }
+
+            // Select top_k
+            let tids: [u64; 8]
+            let twts: [f64; 8]
+            let used: [u64; 16]
+            e = 0
+            loop { if e >= n_exp { break }; used[e] = 0; e = e + 1 }
+            let wsum: f64 = 0.0
+            let k: u64 = 0
+            loop {
+                if k >= top_k { break }
+                let bi: u64 = 0; let bv: f64 = -1.0
+                e = 0
+                loop {
+                    if e >= n_exp { break }
+                    if used[e] == 0 and rp[e] > bv { bv = rp[e]; bi = e }
+                    e = e + 1
+                }
+                used[bi] = 1; tids[k] = bi; twts[k] = bv; wsum = wsum + bv
+                k = k + 1
+            }
+            i = 0
+            loop { if i >= dim { break }; _ = ref_f64_set(rxb2, i, 0.0); i = i + 1 }
+
+            let ige: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_G_EXPS), TN_MOE_G_EXPS.len)
+            let iue: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_U_EXPS), TN_MOE_U_EXPS.len)
+            let ide: i64 = m_find_blk_tensor(l, ptr_of(TN_MOE_D_EXPS), TN_MOE_D_EXPS.len)
+            k = 0
+            loop {
+                if k >= top_k { break }
+                let eid: u64 = tids[k]
+                let ew: f64 = twts[k] / wsum
+                let pwg: u64 = 0; let gtg: u64 = 0
+                let pwu: u64 = 0; let gtu: u64 = 0
+                let pwd: u64 = 0; let gtd: u64 = 0
+                if ige >= 0 {
+                    gtg = gguf_tensor_type(u64(ige)); gtu = gguf_tensor_type(u64(iue)); gtd = gguf_tensor_type(u64(ide))
+                    pwg = gguf_tensor_ptr(u64(ige)) + eid * m_tensor_matrix_bytes(gtg, exp_hd, dim)
+                    pwu = gguf_tensor_ptr(u64(iue)) + eid * m_tensor_matrix_bytes(gtu, exp_hd, dim)
+                    pwd = gguf_tensor_ptr(u64(ide)) + eid * m_tensor_matrix_bytes(gtd, dim, exp_hd)
+                } else {
+                    let eg: u64 = u64(m_find_blk_exp_tensor(l, ptr_of(TN_MOE_G_PFX), TN_MOE_G_PFX.len, eid))
+                    let eu: u64 = u64(m_find_blk_exp_tensor(l, ptr_of(TN_MOE_U_PFX), TN_MOE_U_PFX.len, eid))
+                    let ed: u64 = u64(m_find_blk_exp_tensor(l, ptr_of(TN_MOE_D_PFX), TN_MOE_D_PFX.len, eid))
+                    pwg = gguf_tensor_ptr(eg); gtg = gguf_tensor_type(eg)
+                    pwu = gguf_tensor_ptr(eu); gtu = gguf_tensor_type(eu)
+                    pwd = gguf_tensor_ptr(ed); gtd = gguf_tensor_type(ed)
+                }
+                _ = ref_matvec_gguf(pwg, gtg, 0, rxb, rgate, exp_hd, dim, 1)
+                _ = ref_matvec_gguf(pwu, gtu, 0, rxb, rup,   exp_hd, dim, 1)
+                let j: u64 = 0
+                loop {
+                    if j >= exp_hd { break }
+                    let g: f64 = ref_f64_get(rgate, j)
+                    let u: f64 = ref_f64_get(rup, j)
+                    _ = ref_f64_set(rgate, j, (g / (1.0 + exp_f64(0.0 - g))) * u)
+                    j = j + 1
+                }
+                _ = ref_matvec_gguf(pwd, gtd, 0, rgate, rotmp, dim, exp_hd, 1)
+                j = 0
+                loop {
+                    if j >= dim { break }
+                    _ = ref_f64_set(rxb2, j, ref_f64_get(rxb2, j) + ew * ref_f64_get(rotmp, j))
+                    j = j + 1
+                }
+                k = k + 1
+            }
+
+            // Shared expert
+            let isg: i64 = m_find_blk_tensor(l, ptr_of(TN_SH_GATE), TN_SH_GATE.len)
+            if isg >= 0 {
+                let isu: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_SH_UP),   TN_SH_UP.len))
+                let isd: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_SH_DOWN), TN_SH_DOWN.len))
+                let sh_hd: u64 = gguf_tensor_dim(u64(isg), 1)
+                _ = ref_matvec_gguf(gguf_tensor_ptr(u64(isg)), gguf_tensor_type(u64(isg)), 0, rxb, rgate, sh_hd, dim, 1)
+                _ = ref_matvec_gguf(gguf_tensor_ptr(isu),      gguf_tensor_type(isu),      0, rxb, rup,   sh_hd, dim, 1)
+                let j: u64 = 0
+                loop {
+                    if j >= sh_hd { break }
+                    let g: f64 = ref_f64_get(rgate, j)
+                    let u: f64 = ref_f64_get(rup, j)
+                    _ = ref_f64_set(rgate, j, (g / (1.0 + exp_f64(0.0 - g))) * u)
+                    j = j + 1
+                }
+                _ = ref_matvec_gguf(gguf_tensor_ptr(isd), gguf_tensor_type(isd), 0, rgate, rotmp, dim, sh_hd, 1)
+                let sh_sc: f64 = 1.0
+                let isgi: i64 = m_find_blk_tensor(l, ptr_of(TN_SH_GINP), TN_SH_GINP.len)
+                if isgi >= 0 {
+                    let gp: u64 = gguf_tensor_ptr(u64(isgi))
+                    let dot: f64 = 0.0
+                    j = 0
+                    loop {
+                        if j >= dim { break }
+                        dot = dot + f64(bits_to_f32(u32(ptr_read_u32(gp + (j << 2))))) * ref_f64_get(rxb, j)
+                        j = j + 1
+                    }
+                    sh_sc = 1.0 / (1.0 + exp_f64(0.0 - dot))
+                }
+                j = 0
+                loop {
+                    if j >= dim { break }
+                    _ = ref_f64_set(rxb2, j, ref_f64_get(rxb2, j) + sh_sc * ref_f64_get(rotmp, j))
+                    j = j + 1
+                }
+            }
+        } else {
+            let ig: i64 = m_find_blk_tensor(l, ptr_of(TN_WGATE), TN_WGATE.len)
+            let iu: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_WUP),   TN_WUP.len))
+            let id: u64 = u64(m_find_blk_tensor(l, ptr_of(TN_WDOWN), TN_WDOWN.len))
+            if ig < 0 {
+                // Phi-3 fused gate|up in `ffn_up.weight`
+                _ = ref_matvec_gguf(gguf_tensor_ptr(iu), gguf_tensor_type(iu), 0, rxb, rftmp, hdim << 1, dim, 1)
+                let j: u64 = 0
+                loop {
+                    if j >= hdim { break }
+                    let g: f64 = ref_f64_get(rftmp, j)
+                    let u: f64 = ref_f64_get(rftmp, hdim + j)
+                    _ = ref_f64_set(rgate, j, (g / (1.0 + exp_f64(0.0 - g))) * u)
+                    j = j + 1
+                }
+            } else {
+                _ = ref_matvec_gguf(gguf_tensor_ptr(u64(ig)), gguf_tensor_type(u64(ig)), 0, rxb, rgate, hdim, dim, 1)
+                _ = ref_matvec_gguf(gguf_tensor_ptr(iu),      gguf_tensor_type(iu),      0, rxb, rup,   hdim, dim, 1)
+                let j: u64 = 0
+                loop {
+                    if j >= hdim { break }
+                    let g: f64 = ref_f64_get(rgate, j)
+                    let u: f64 = ref_f64_get(rup, j)
+                    if is_gemma == 1 {
+                        let inner: f64 = 0.7978845608028654 * (g + 0.044715 * g * g * g)
+                        let gelu: f64 = 0.5 * g * (1.0 + tanh_f64(inner))
+                        _ = ref_f64_set(rgate, j, gelu * u)
+                    } else {
+                        _ = ref_f64_set(rgate, j, (g / (1.0 + exp_f64(0.0 - g))) * u)
+                    }
+                    j = j + 1
+                }
+            }
+            _ = ref_matvec_gguf(gguf_tensor_ptr(id), gguf_tensor_type(id), 0, rgate, rxb2, dim, hdim, 1)
+        }
+
+        // Optional post_ffw_norm + Residual Add
+        let ipfn: i64 = m_find_blk_tensor(l, ptr_of(TN_POST_FNRM), TN_POST_FNRM.len)
+        if ipfn >= 0 {
+            _ = ref_rmsnorm_f64(rxb2, rxb2, gguf_tensor_ptr(u64(ipfn)), dim, eps, is_gemma)
+        }
+        i = 0
+        loop {
+            if i >= dim { break }
+            _ = ref_f64_set(rx, i, ref_f64_get(rx, i) + ref_f64_get(rxb2, i))
+            i = i + 1
+        }
+        l = l + 1
+    }
+
+    // Final RMSNorm + LM head + optional Gemma final_logit_softcap
+    let ion: u64 = u64(gguf_find_tensor(ptr_of(TN_OUT_NORM), TN_OUT_NORM.len))
+    _ = ref_rmsnorm_f64(rxb, rx, gguf_tensor_ptr(ion), dim, eps, is_gemma)
+    let iout: i64 = gguf_find_tensor(ptr_of(TN_OUTPUT), TN_OUTPUT.len)
+    let ilm: u64 = if iout >= 0 { u64(iout) } else { ie }
+    _ = ref_matvec_gguf(gguf_tensor_ptr(ilm), gguf_tensor_type(ilm), 0, rxb, out_logits_f64, vocab, dim, 1)
+    if is_gemma == 1 and final_cap > 0.0 {
+        let v: u64 = 0
+        loop {
+            if v >= vocab { break }
+            let lv: f64 = ref_f64_get(out_logits_f64, v)
+            _ = ref_f64_set(out_logits_f64, v, final_cap * tanh_f64(lv / final_cap))
+            v = v + 1
+        }
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. End-to-End Verification Runner for One Architecture
+// ---------------------------------------------------------------------------
+
+fn verify_arch(name_cstr: u64, path_cstr: u64, expected_arch: u64) cap(io) -> i64 =
+    let rc: i64 = model_load(path_cstr, 4, 64, 16)
+    if rc < 0 {
+        _ = io_put_cstr("FAIL model_load "); _ = io_put_cstr(name_cstr)
+        _ = io_put_cstr(" rc="); _ = io_put_i64(rc); _ = io_nl(); _ = io_flush()
+        return -10
+    }
+    if m_cfg[1] != expected_arch {
+        _ = io_put_cstr("FAIL arch_id "); _ = io_put_cstr(name_cstr)
+        _ = io_put_cstr(" got="); _ = io_put_u64(m_cfg[1])
+        _ = io_put_cstr(" exp="); _ = io_put_u64(expected_arch); _ = io_nl(); _ = io_flush()
+        _ = model_close()
+        return -11
+    }
+
+    let vocab: u64 = m_cfg[10]
+    let ptoks: [u32; 8]
+    ptoks[0] = 3; ptoks[1] = 17; ptoks[2] = 41; ptoks[3] = 8; ptoks[4] = 52
+    let next_tok: u64 = 29
+
+    // 1. Run FP64 reference over positions 0..4 (prefill) and pos 5 (decode)
+    let p: u64 = 0
+    loop {
+        if p >= 5 { break }
+        _ = ref_forward_token(u64(ptoks[p]), p, ptr_of(g_lg_ref_pf))
+        p = p + 1
+    }
+    _ = ref_forward_token(next_tok, 5, ptr_of(g_lg_ref_dc))
+
+    // 2. Run Velvet Engine: `model_prefill_seq` (B=5) + `model_decode_one` (B=1 at pos 5)
+    let s0_i: i64 = kv_seq_alloc(1)
+    if s0_i < 0 { _ = model_close(); return -12 }
+    let s0: u64 = u64(s0_i)
+    _ = kv_seq_ensure_blocks(s0, 16)
+
+    let lg_pf: u64 = model_prefill_seq(s0, ptr_of(ptoks), 0, 5)
+    let max_err_pf: f64 = 0.0
+    let finite_ok: u64 = 1
+    let v: u64 = 0
+    loop {
+        if v >= vocab { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(lg_pf + (v << 2))))
+        if is_finite_f32(fv) == 0 { finite_ok = 0 }
+        let err: f64 = abs_f64(f64(fv) - g_lg_ref_pf[v])
+        if err > max_err_pf { max_err_pf = err }
+        v = v + 1
+    }
+
+    let lg_dc: u64 = model_decode_one(s0, next_tok, 5)
+    let max_err_dc: f64 = 0.0
+    v = 0
+    loop {
+        if v >= vocab { break }
+        let fv: f32 = bits_to_f32(u32(ptr_read_u32(lg_dc + (v << 2))))
+        if is_finite_f32(fv) == 0 { finite_ok = 0 }
+        g_lg_b1_s0[v] = fv
+        let err: f64 = abs_f64(f64(fv) - g_lg_ref_dc[v])
+        if err > max_err_dc { max_err_dc = err }
+        v = v + 1
+    }
+
+    // 3. Batch-vs-B=1 parity check: decode two sequences (s0 at pos 6, s1 at pos 5) in B=2 vs B=1!
+    let s1_i: i64 = kv_seq_alloc(1)
+    let s2_i: i64 = kv_seq_alloc(1)
+    let s3_i: i64 = kv_seq_alloc(1)
+    if s1_i < 0 or s2_i < 0 or s3_i < 0 { _ = model_close(); return -13 }
+    let s1: u64 = u64(s1_i); let s2: u64 = u64(s2_i); let s3: u64 = u64(s3_i)
+    _ = kv_seq_ensure_blocks(s1, 16)
+    _ = kv_seq_ensure_blocks(s2, 16)
+    _ = kv_seq_ensure_blocks(s3, 16)
+
+    // Prefill s1 (5 toks -> decode tok 19 at pos 5 via B=1)
+    _ = model_prefill_seq(s1, ptr_of(ptoks), 0, 5)
+    let lg_s1_b1: u64 = model_decode_one(s1, 19, 5)
+    v = 0
+    loop {
+        if v >= vocab { break }
+        g_lg_b1_s1[v] = bits_to_f32(u32(ptr_read_u32(lg_s1_b1 + (v << 2))))
+        v = v + 1
+    }
+
+    // Prefill s2 & s3 identically (5 toks), then decode BOTH together in ONE B=2 `model_forward_batch(..., all_logits=1)`!
+    _ = model_prefill_seq(s2, ptr_of(ptoks), 0, 5)
+    _ = model_prefill_seq(s3, ptr_of(ptoks), 0, 5)
+    let b_tids: [u32; 2]
+    let b_sids: [u32; 2]
+    let b_poss: [u32; 2]
+    b_tids[0] = u32(next_tok); b_sids[0] = u32(s2); b_poss[0] = 5
+    b_tids[1] = 19;            b_sids[1] = u32(s3); b_poss[1] = 5
+    let lg_b2: u64 = model_forward_batch(ptr_of(b_tids), ptr_of(b_sids), ptr_of(b_poss), 2, 1)
+    let batch_err: f64 = 0.0
+    let v_b: u64 = vocab << 2
+    v = 0
+    loop {
+        if v >= vocab { break }
+        let fv0: f32 = bits_to_f32(u32(ptr_read_u32(lg_b2 + (v << 2))))
+        let fv1: f32 = bits_to_f32(u32(ptr_read_u32(lg_b2 + v_b + (v << 2))))
+        if is_finite_f32(fv0) == 0 or is_finite_f32(fv1) == 0 { finite_ok = 0 }
+        let e0: f64 = abs_f64(f64(fv0) - f64(g_lg_b1_s0[v]))
+        let e1: f64 = abs_f64(f64(fv1) - f64(g_lg_b1_s1[v]))
+        if e0 > batch_err { batch_err = e0 }
+        if e1 > batch_err { batch_err = e1 }
+        v = v + 1
+    }
+
+    _ = kv_seq_free(s0)
+    _ = kv_seq_free(s1)
+    _ = kv_seq_free(s2)
+    _ = kv_seq_free(s3)
+    let kv_ok: u64 = kv_conservation_ok()
+
+    let max_ref_err: f64 = if max_err_pf > max_err_dc { max_err_pf } else { max_err_dc }
+    let pass: u64 = if finite_ok == 1 and kv_ok == 1 and max_ref_err < 0.001 and batch_err < 0.001 { 1 } else { 0 }
+
+    _ = io_put_cstr("ARCH_VERIFY name="); _ = io_put_bytes(gguf_arch_name_ptr(), gguf_arch_name_len())
+    _ = io_put_cstr(" id="); _ = io_put_u64(m_cfg[1])
+    _ = io_put_cstr(" dim="); _ = io_put_u64(m_cfg[2])
+    _ = io_put_cstr(" q_dim="); _ = io_put_u64(m_cfg_ext[0])
+    _ = io_put_cstr(" hd="); _ = io_put_u64(m_cfg[7])
+    _ = io_put_cstr(" eng0="); _ = io_put_f64_6(f64(g_lg_b1_s0[0]))
+    _ = io_put_cstr(" ref0="); _ = io_put_f64_6(g_lg_ref_dc[0])
+    _ = io_put_cstr(" prefill_err="); _ = io_put_f64_6(max_err_pf)
+    _ = io_put_cstr(" decode_err="); _ = io_put_f64_6(max_err_dc)
+    _ = io_put_cstr(" batch_parity_err="); _ = io_put_f64_6(batch_err)
+    _ = io_put_cstr(" finite="); _ = io_put_u64(finite_ok)
+    _ = io_put_cstr(" kv_ok="); _ = io_put_u64(kv_ok)
+    _ = io_put_cstr(" status=")
+    if pass == 1 { _ = io_put_cstr("PASS\n") } else { _ = io_put_cstr("FAIL\n") }
+    _ = io_flush()
+
+    _ = model_close()
+    if pass == 1 { 0 } else { -20 }
+
+// ---------------------------------------------------------------------------
+// Main Entrypoint
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    _ = kernels_init()
+    _ = quant_ext_init()
+    _ = arch_ext_init()
+
+    // Allocate staging & reference arenas
+    let fp: i64 = sys_mmap_anon_rw(16777216)
+    if fp < 0 { return -1 }
+    g_file_arena[0] = u64(fp); g_file_arena[1] = 16777216
+
+    let rp: i64 = sys_mmap_anon_rw(4194304)
+    if rp < 0 { _ = sys_munmap(u64(fp), 16777216); return -2 }
+    g_ref_arena[0] = u64(rp); g_ref_arena[1] = 4194304
+    let cur: u64 = u64(rp)
+    for i in 0..12 {
+        g_ref_ptrs[i] = cur
+        cur = cur + 8192
+    }
+    g_ref_ptrs[12] = cur // KV cache [2][16][2][256] f64
+
+    // Create /tmp/velvet_univ_gguf/ (SYS_mkdir = 83, mode 0755 = 493)
+    _ = sys_syscall(83, ptr_of(DIR_TMP), 493)
+
+    // Construct all 6 spec-compliant GGUF v3 files
+    let r1: i64 = build_gguf_llama()
+    let r2: i64 = build_gguf_qwen2()
+    let r3: i64 = build_gguf_qwen3()
+    let r4: i64 = build_gguf_gemma2()
+    let r5: i64 = build_gguf_phi3()
+    let r6: i64 = build_gguf_qwen3moe()
+    if r1 < 0 or r2 < 0 or r3 < 0 or r4 < 0 or r5 < 0 or r6 < 0 {
+        _ = io_put_cstr("GGUF_WRITE_FAIL\n"); _ = io_flush()
+        return -3
+    }
+
+    _ = io_put_cstr("=== Velvet-LLM Universal 6-Family GGUF Verification ===\n")
+    _ = io_flush()
+
+    let failed: i64 = 0
+    if verify_arch("llama\u0000",    ptr_of(P_LLAMA),    1) != 0 { failed = failed + 1 }
+    if verify_arch("qwen2\u0000",    ptr_of(P_QWEN2),    2) != 0 { failed = failed + 1 }
+    if verify_arch("qwen3\u0000",    ptr_of(P_QWEN3),    3) != 0 { failed = failed + 1 }
+    if verify_arch("gemma2\u0000",   ptr_of(P_GEMMA2),   4) != 0 { failed = failed + 1 }
+    if verify_arch("phi3\u0000",     ptr_of(P_PHI3),     5) != 0 { failed = failed + 1 }
+    if verify_arch("qwen3moe\u0000", ptr_of(P_QWEN3MOE), 6) != 0 { failed = failed + 1 }
+
+    // Cleanly delete all synthetic GGUF files and /tmp/velvet_univ_gguf/
+    _ = sys_syscall(87, ptr_of(P_LLAMA))
+    _ = sys_syscall(87, ptr_of(P_QWEN2))
+    _ = sys_syscall(87, ptr_of(P_QWEN3))
+    _ = sys_syscall(87, ptr_of(P_GEMMA2))
+    _ = sys_syscall(87, ptr_of(P_PHI3))
+    _ = sys_syscall(87, ptr_of(P_QWEN3MOE))
+    _ = sys_syscall(84, ptr_of(DIR_TMP))
+
+    _ = tp_shutdown()
+    _ = sys_munmap(g_file_arena[0], g_file_arena[1])
+    _ = sys_munmap(g_ref_arena[0],  g_ref_arena[1])
+
+    if failed == 0 {
+        _ = io_put_cstr("UNIVERSAL_GGUF_ALL_6_PASS\n")
+        _ = io_flush()
+        return 0
+    }
+    _ = io_put_cstr("UNIVERSAL_GGUF_FAIL count="); _ = io_put_i64(failed); _ = io_nl(); _ = io_flush()
+    1

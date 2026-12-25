@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,">
-<title>Velvet-LLM Browser — 0-Import Pure-Velvet WASM + WebGPU WGSL</title>
+<title>Velvet-LLM Browser — Pure-Velvet WASM + Live WebGPU GPU-Resident Inference</title>
 <style>
-  :root{--bg:#090b0f;--panel:#11161e;--line:#1f2733;--fg:#e7e9ea;--mut:#8b949e;--acc:#38bdf8;--ok:#34d399;--warn:#f59e0b}
+  :root{--bg:#090b0f;--panel:#11161e;--line:#1f2733;--fg:#e7e9ea;--mut:#8b949e;--acc:#38bdf8;--ok:#34d399;--warn:#f59e0b;--err:#f87171}
   *{box-sizing:border-box}
   body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;display:flex;justify-content:center;padding:24px}
-  .wrap{width:min(880px,100%);display:flex;flex-direction:column;gap:14px}
+  .wrap{width:min(940px,100%);display:flex;flex-direction:column;gap:14px}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
   .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
   h1{margin:0;font-size:15px;font-weight:600}
@@ -17,27 +17,31 @@
   .badge{font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid #1e3a4c;color:var(--acc);background:#0c1c26}
   .badge.ok{border-color:#154a3a;color:var(--ok);background:#082019}
   .badge.warn{border-color:#5a3d10;color:var(--warn);background:#241807}
-  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}
+  .badge.err{border-color:#5a1e1e;color:var(--err);background:#260c0c}
+  .grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:12px}
+  @media(max-width:720px){.grid{grid-template-columns:repeat(2,1fr)}}
   .stat{background:#0b0e14;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
   .stat b{display:block;font-size:10px;color:var(--mut);text-transform:uppercase;letter-spacing:.6px;font-weight:500}
-  .stat span{font-size:13px;color:var(--fg)}
+  .stat span{font-size:12.5px;color:var(--fg)}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
   input,select{background:#0b0e14;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 10px;font:inherit;font-size:12px}
-  input.prompt{flex:1;min-width:260px}
+  input.prompt{flex:1;min-width:240px}
   button{background:#161d28;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 12px;font:inherit;font-size:12px;cursor:pointer}
   button:hover{border-color:var(--acc);color:#fff}
   button.primary{background:#0c2d40;border-color:#1d6f96;color:#7dd3fc}
   button.ok{background:#0a2a20;border-color:#1a6e54;color:var(--ok)}
+  button.seg{border-radius:7px;padding:6px 11px;font-size:12px}
+  button.seg.active{background:#0c2d40;border-color:#38bdf8;color:#7dd3fc}
   button:disabled{opacity:.45;cursor:not-allowed}
   .out{background:#07090d;border:1px solid var(--line);border-radius:8px;padding:12px;min-height:110px;white-space:pre-wrap;font-size:13px;line-height:1.55}
-  .log{background:#07090d;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11px;color:var(--mut);white-space:pre-wrap;max-height:200px;overflow:auto}
+  .log{background:#07090d;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11px;color:var(--mut);white-space:pre-wrap;max-height:220px;overflow:auto}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
     <div class="top">
-      <h1>Velvet-LLM Browser &middot; Pure Velvet <code>.wasm</code> + WebGPU WGSL</h1>
+      <h1>Velvet-LLM Browser &middot; Pure Velvet <code>.wasm</code> + Live WebGPU</h1>
       <div class="badges">
         <span class="badge" id="bImp">loading .wasm...</span>
         <span class="badge" id="bCoi">COI: checking</span>
@@ -45,28 +49,32 @@
       </div>
     </div>
     <div class="grid">
-      <div class="stat"><b>Model</b><span id="sModel">Not loaded</span></div>
-      <div class="stat"><b>Architecture</b><span id="sArch">-</span></div>
-      <div class="stat"><b>Decode Speed</b><span id="sSpeed">-</span></div>
-      <div class="stat"><b>WASM Arena</b><span id="sArena">-</span></div>
+      <div class="stat"><b>Backend</b><span id="sBackend">-</span></div>
+      <div class="stat"><b>Load / GPU Upload</b><span id="sLoad">-</span></div>
+      <div class="stat"><b>Prefill tok/s</b><span id="sPrefill">-</span></div>
+      <div class="stat"><b>Decode tok/s</b><span id="sDecode">-</span></div>
+      <div class="stat"><b>Tokens / Model</b><span id="sToks">Not loaded</span></div>
     </div>
     <div class="row">
       <select id="modelSel">
         <option value="/models/SmolLM2-135M-Instruct-Q8_0.gguf">SmolLM2-135M-Instruct-Q8_0.gguf (145 MB)</option>
         <option value="/models/qwen2.5-0.5b-instruct-q8_0.gguf">qwen2.5-0.5b-instruct-q8_0.gguf (676 MB)</option>
+        <option value="/models/qwen2.5-1.5b-instruct-q4_0.gguf">qwen2.5-1.5b-instruct-q4_0.gguf (1.07 GB)</option>
       </select>
-      <button class="primary" id="btnLoad">Load Model into WASM</button>
-      <button class="ok" id="btnWgsl">Validate 12 WebGPU WGSL Kernels</button>
+      <button class="seg active" id="btnModeGpu" title="Full GPU-resident WebGPU inference">WebGPU (GPU)</button>
+      <button class="seg" id="btnModeWasm" title="0-import scalar WASM CPU fallback">WASM (CPU)</button>
+      <button class="primary" id="btnLoad">Load Model</button>
+      <button class="ok" id="btnParity" disabled>Verify GPU vs WASM Parity</button>
     </div>
     <div class="row">
       <input class="prompt" id="promptIn" value="The capital of France is">
       <input id="maxToks" type="number" value="32" min="1" max="256" style="width:74px">
-      <button class="primary" id="btnGen" disabled>Generate (WASM)</button>
+      <button class="primary" id="btnGen" disabled>Generate</button>
       <button id="btnStop" disabled>Stop</button>
     </div>
   </div>
   <div class="card">
-    <div style="font-size:11px;color:var(--mut);margin-bottom:6px">GENERATED OUTPUT (100% Pure-Velvet 0-Import WASM Core — Zero LLM Math in JS)</div>
+    <div style="font-size:11px;color:var(--mut);margin-bottom:6px" id="outHdr">GENERATED OUTPUT (100% Pure-Velvet WASM + Velvet-Emitted WebGPU WGSL — Zero LLM Math in JS)</div>
     <div class="out" id="outText"></div>
   </div>
   <div class="card">
@@ -75,12 +83,11 @@
   </div>
 </div>
 <script>
-// Minimal browser loader shim — ZERO LLM math in JS!
-// All GGUF parsing, BPE tokenization, RoPE, RMSNorm, Q8_0/Q4_0/Q4_K/Q6_K matmul,
-// GQA causal attention, SwiGLU, and argmax execute inside Pure-Velvet 0-import WASM
-// (velvet_llm_wasm.wasm) and Velvet-emitted WebGPU WGSL (velvet_kernels.wgsl).
+// Minimal browser loader & WebGPU command-encoder shim — ZERO LLM math in JS!
+// All GGUF parsing, BPE tokenization, RoPE table generation, CPU fallback math,
+// and all 19 WebGPU WGSL compute shaders are written in 100% Pure Velvet (.vlv).
 //
-// Exact export map of velvet_llm_wasm.wasm (verified via velvetc --lift-wasm):
+// Exact export map of velvet_llm_wasm.wasm (verified via velvetc --lift-wasm, 0 imports):
 //   main -> 0x564C4C4D ("VLLM")
 //   w55  -> wasm_llm_init(gguf_base, gguf_len, arena_base, arena_cap)
 //   w56  -> wasm_llm_get_cfg(field)
@@ -91,21 +98,41 @@
 //   w61  -> wasm_llm_forward_token(tok_id, pos)
 //   w62  -> wasm_llm_decode_tok(tok_id, out_ptr, out_cap)
 //   w63  -> wasm_llm_encode_bytes(text_ptr, text_len, out_toks_ptr, max_toks)
+//   w64  -> wasm_llm_tensor_bytes(layer, kind)
 const $ = id => document.getElementById(id);
 const dec = new TextDecoder();
 const enc = new TextEncoder();
-let W = null, mem = null, modelReady = false, stopFlag = false;
-let ioScratchBase = 0; // small 64KB IO region in WASM linear memory for prompt/toks/decode
+
+let W = null, mem = null, initialWasmBytes = 0, ioScratchBase = 0;
+let modelReady = false, stopFlag = false, loadedModelName = '';
+let backendMode = 'webgpu'; // 'webgpu' | 'wasm'
+
+// WebGPU device, precompiled Velvet WGSL pipelines, and resident model state
+let gpuDevice = null, gpuLimits = null, gpuPipes = null;
+let gpuState = null; // { bufs[], prefillOps[], tailOps[], bStep, bArgmax, bArgmaxRead, maxCtx, vocab, uploadMs, vramBytes }
+const stepScratch = new Uint32Array(4);
+const f32ConvBuf = new ArrayBuffer(4);
+const f32ConvF = new Float32Array(f32ConvBuf);
+const f32ConvU = new Uint32Array(f32ConvBuf);
 
 function log(s) {
   $('log').textContent += s + '\n';
   $('log').scrollTop = $('log').scrollHeight;
 }
+function align64k(n) { return ((n + 65535) & ~65535) >>> 0; }
+function f32ToBits(v) { f32ConvF[0] = v; return f32ConvU[0]; }
 
-function align64k(n) { return (n + 65535) & ~65535; }
+function setMode(mode) {
+  if (mode === 'webgpu' && !gpuPipes) mode = 'wasm';
+  backendMode = mode;
+  $('btnModeGpu').className = 'seg' + (mode === 'webgpu' ? ' active' : '');
+  $('btnModeWasm').className = 'seg' + (mode === 'wasm' ? ' active' : '');
+  $('sBackend').textContent = mode === 'webgpu' ? 'WebGPU (GPU)' : 'WASM (CPU)';
+  $('btnGen').textContent = mode === 'webgpu' ? 'Generate (WebGPU)' : 'Generate (WASM)';
+}
 
 async function bootWasm() {
-  $('bCoi').textContent = window.crossOriginIsolated ? 'COI: isolated (SAB ready)' : 'COI: off';
+  $('bCoi').textContent = window.crossOriginIsolated ? 'COI: isolated' : 'COI: off';
   $('bCoi').className = 'badge ' + (window.crossOriginIsolated ? 'ok' : 'warn');
   const res = await fetch('/velvet_llm_wasm.wasm');
   const bytes = await res.arrayBuffer();
@@ -114,17 +141,481 @@ async function bootWasm() {
   const inst = await WebAssembly.instantiate(mod, {});
   W = inst.exports;
   mem = W.memory;
-  const magic = W.main();
+  initialWasmBytes = align64k(mem.buffer.byteLength);
+  const magic = W.main() >>> 0;
   $('bImp').textContent = `${imports.length} imports · ${(bytes.byteLength/1024).toFixed(1)} KB`;
   $('bImp').className = 'badge ' + (imports.length === 0 && magic === 0x564C4C4D ? 'ok' : 'warn');
   log(`WASM_BOOT ok=${magic === 0x564C4C4D} magic=0x${magic.toString(16).toUpperCase()} imports=${imports.length} size=${bytes.byteLength}B`);
+}
+
+async function initWebGPU() {
+  if (!navigator.gpu) {
+    $('bGpu').textContent = 'WebGPU: unavailable';
+    $('bGpu').className = 'badge warn';
+    $('btnModeGpu').disabled = true;
+    setMode('wasm');
+    log('WEBGPU unavailable in this browser context; using WASM CPU');
+    return;
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) {
+    $('bGpu').textContent = 'WebGPU: no adapter';
+    $('bGpu').className = 'badge warn';
+    $('btnModeGpu').disabled = true;
+    setMode('wasm');
+    log('WEBGPU no adapter found; using WASM CPU');
+    return;
+  }
+  const reqBind = adapter.limits.maxStorageBufferBindingSize;
+  const reqBuf  = adapter.limits.maxBufferSize;
+  gpuDevice = await adapter.requestDevice({
+    requiredLimits: {
+      maxStorageBufferBindingSize: reqBind,
+      maxBufferSize: reqBuf
+    }
+  });
+  gpuLimits = gpuDevice.limits;
+  gpuDevice.addEventListener('uncapturederror', e => {
+    log(`WEBGPU_UNCAPTURED_ERR ${e.error ? e.error.message : e}`);
+  });
+
+  const text = await (await fetch('/velvet_kernels.wgsl')).text();
+  const parts = text.split(/\/\/ === WGSL_SHADER: ([a-z0-9_]+) ===\n/);
+  let ok = 0, total = 0;
+  const pipes = {};
+  for (let i = 1; i + 1 < parts.length; i += 2) {
+    const name = parts[i], code = parts[i + 1].trim();
+    total++;
+    const sm = gpuDevice.createShaderModule({ label: name, code });
+    const info = await sm.getCompilationInfo();
+    const errs = info.messages.filter(m => m.type === 'error');
+    if (errs.length === 0) {
+      pipes[name] = gpuDevice.createComputePipeline({
+        label: name,
+        layout: 'auto',
+        compute: { module: sm, entryPoint: name }
+      });
+      ok++;
+    } else {
+      log(`WGSL_ERR ${name}: ${errs.map(e => e.message).join('; ')}`);
+    }
+  }
+
+  // Live compute smoke test on Velvet-emitted `wgsl_argmax`
+  let dispatchOk = false;
+  if (pipes.wgsl_argmax) {
+    const xData = new Float32Array([-2.5, 0.25, 9.75, 3.1, -0.5, 4.2, 1.0, 2.0]);
+    const pData = new Uint32Array([8, 0, 0, 0, 0, 0, 0, 0]);
+    const bOut = gpuDevice.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const bRead = gpuDevice.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const bX = gpuDevice.createBuffer({ size: xData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const bP = gpuDevice.createBuffer({ size: pData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    gpuDevice.queue.writeBuffer(bX, 0, xData);
+    gpuDevice.queue.writeBuffer(bP, 0, pData);
+    const bg = gpuDevice.createBindGroup({
+      layout: pipes.wgsl_argmax.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: bOut } },
+        { binding: 1, resource: { buffer: bX } },
+        { binding: 2, resource: { buffer: bP } }
+      ]
+    });
+    const encCmd = gpuDevice.createCommandEncoder();
+    const pass = encCmd.beginComputePass();
+    pass.setPipeline(pipes.wgsl_argmax);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encCmd.copyBufferToBuffer(bOut, 0, bRead, 0, 16);
+    gpuDevice.queue.submit([encCmd.finish()]);
+    await bRead.mapAsync(GPUMapMode.READ);
+    const mapped = bRead.getMappedRange();
+    const idx = new Uint32Array(mapped)[0];
+    const val = new Float32Array(mapped)[1];
+    dispatchOk = (idx === 2 && Math.abs(val - 9.75) < 1e-5);
+    bRead.unmap();
+    bOut.destroy(); bRead.destroy(); bX.destroy(); bP.destroy();
+    log(`WEBGPU_BOOT shaders=${ok}/${total} smoke_argmax=${dispatchOk} maxBindMB=${(gpuLimits.maxStorageBufferBindingSize/1048576).toFixed(0)} maxBufMB=${(gpuLimits.maxBufferSize/1048576).toFixed(0)}`);
+  }
+
+  if (ok === total && dispatchOk) {
+    gpuPipes = pipes;
+    $('bGpu').textContent = `WebGPU: ${ok}/${total} WGSL · live OK`;
+    $('bGpu').className = 'badge ok';
+    setMode('webgpu');
+  } else {
+    $('bGpu').textContent = `WebGPU: ${ok}/${total} WGSL (err)`;
+    $('bGpu').className = 'badge err';
+    $('btnModeGpu').disabled = true;
+    setMode('wasm');
+  }
+}
+
+function destroyGpuState() {
+  if (!gpuState) return;
+  for (const b of gpuState.bufs) {
+    try { b.destroy(); } catch (_) {}
+  }
+  gpuState = null;
+}
+
+function gemvPipeName(gtype) {
+  if (gtype === 8) return 'wgsl_q8_0_gemv';
+  if (gtype === 2) return 'wgsl_q4_0_gemv';
+  if (gtype === 12) return 'wgsl_q4_k_gemv';
+  if (gtype === 14) return 'wgsl_q6_k_gemv';
+  if (gtype === 1) return 'wgsl_f16_gemv';
+  if (gtype === 0) return 'wgsl_f32_gemv';
+  throw new Error(`No WGSL GEMV kernel for GGML type ${gtype}`);
+}
+
+function embedPipeName(gtype) {
+  if (gtype === 8) return 'wgsl_embed_q8_0';
+  if (gtype === 2) return 'wgsl_embed_q4_0';
+  if (gtype === 14) return 'wgsl_embed_q6_k';
+  if (gtype === 1) return 'wgsl_embed_f16';
+  if (gtype === 0) return 'wgsl_embed_f32';
+  throw new Error(`No WGSL embed kernel for GGML type ${gtype}`);
+}
+
+// Upload ALL weights & pre-build ALL GPUBindGroups + dispatch schedule ONCE!
+function buildGpuModel() {
+  destroyGpuState();
+  if (!gpuDevice || !gpuPipes) return null;
+  const tu0 = performance.now();
+
+  const dim      = W.w56(0) >>> 0;
+  const nLayers  = W.w56(1) >>> 0;
+  const nHeads   = W.w56(2) >>> 0;
+  const nKv      = W.w56(3) >>> 0;
+  const vocab    = W.w56(4) >>> 0;
+  const hd       = W.w56(5) >>> 0;
+  const hdim     = W.w56(8) >>> 0;
+  const maxCtx   = W.w56(9) >>> 0;
+  const epsBits  = W.w56(14) >>> 0;
+  const kvDim    = W.w56(15) >>> 0;
+  const cosPtr   = W.w56(25) >>> 0;
+  const sinPtr   = W.w56(26) >>> 0;
+  const isNeox   = W.w56(27) >>> 0;
+  const ropeMode = isNeox ? 0 : 1; // 0=NeoX (Qwen2.5), 1=Interleaved (Llama/SmolLM2)
+  const half     = hd >>> 1;
+  const sinBase  = maxCtx * half;
+  const invSdBits = f32ToBits(1.0 / Math.sqrt(hd));
+  const maxBind  = Math.min(gpuLimits.maxStorageBufferBindingSize, gpuLimits.maxBufferSize);
+
+  const bufs = [];
+  let vramBytes = 0;
+
+  function allocStorage(size, extraUsage = 0) {
+    const aligned = Math.max(16, (size + 3) & ~3);
+    const b = gpuDevice.createBuffer({ size: aligned, usage: GPUBufferUsage.STORAGE | extraUsage });
+    bufs.push(b);
+    vramBytes += aligned;
+    return b;
+  }
+
+  function makeUniform(p0, p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0, p7 = 0) {
+    const b = gpuDevice.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true });
+    new Uint32Array(b.getMappedRange()).set([p0 >>> 0, p1 >>> 0, p2 >>> 0, p3 >>> 0, p4 >>> 0, p5 >>> 0, p6 >>> 0, p7 >>> 0]);
+    b.unmap();
+    bufs.push(b);
+    return b;
+  }
+
+  // Upload raw tensor slice directly via mappedAtCreation with +4B safe tail for read_u32_2!
+  function uploadSlice(wasmPtr, byteLen) {
+    const allocSize = ((byteLen + 3) & ~3) + 4;
+    const b = gpuDevice.createBuffer({ size: allocSize, usage: GPUBufferUsage.STORAGE, mappedAtCreation: true });
+    new Uint8Array(b.getMappedRange()).set(new Uint8Array(mem.buffer, wasmPtr, byteLen));
+    b.unmap();
+    bufs.push(b);
+    vramBytes += allocSize;
+    return b;
+  }
+
+  // Automatically chunks huge matrices (e.g. 191 MB Qwen2.5-1.5B LM head) if > maxStorageBufferBindingSize!
+  // Uses Pure-Velvet `wasm_llm_tensor_bytes` (w64) for exact tensor byte sizing!
+  function uploadMatrix(layer, kind, rows, cols) {
+    const wasmPtr = W.w57(layer, kind) >>> 0;
+    const gtype   = W.w58(layer, kind) >>> 0;
+    const totalB  = W.w64(layer, kind) >>> 0;
+    const rb      = Math.floor(totalB / rows);
+    const maxRows = Math.max(1, Math.floor((maxBind - 256) / rb));
+    const chunks = [];
+    for (let r0 = 0; r0 < rows; r0 += maxRows) {
+      const r1 = Math.min(rows, r0 + maxRows);
+      const count = r1 - r0;
+      const buf = uploadSlice(wasmPtr + r0 * rb, count * rb);
+      chunks.push({ buf, rowStart: r0, rowCount: count, gtype, cols });
+    }
+    return chunks;
+  }
+
+  function makeBG(pipe, entries) {
+    return gpuDevice.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } }))
+    });
+  }
+
+  // Activation, KV cache, RoPE, Step & Argmax GPU buffers
+  const bX          = allocStorage(dim * 4);
+  const bXb         = allocStorage(dim * 4);
+  const bXb2        = allocStorage(dim * 4);
+  const bQ          = allocStorage(dim * 4);
+  const bK          = allocStorage(kvDim * 4);
+  const bV          = allocStorage(kvDim * 4);
+  const bGate       = allocStorage(hdim * 4);
+  const bUp         = allocStorage(hdim * 4);
+  const bLogits     = allocStorage(vocab * 4);
+  const layKvElems  = maxCtx * kvDim;
+  const bKCache     = allocStorage(nLayers * layKvElems * 4);
+  const bVCache     = allocStorage(nLayers * layKvElems * 4);
+  const bArgmax     = allocStorage(16, GPUBufferUsage.COPY_SRC);
+  const bArgmaxRead = gpuDevice.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  bufs.push(bArgmaxRead);
+  const bStep       = gpuDevice.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  bufs.push(bStep);
+
+  // Upload Pure-Velvet precomputed double-precision RoPE cos/sin table into 1 contiguous buffer
+  const ropeBytes = sinBase * 2 * 4;
+  const bRope = gpuDevice.createBuffer({ size: ropeBytes, usage: GPUBufferUsage.STORAGE, mappedAtCreation: true });
+  const ropeDst = new Float32Array(bRope.getMappedRange());
+  ropeDst.set(new Float32Array(mem.buffer, cosPtr, sinBase), 0);
+  ropeDst.set(new Float32Array(mem.buffer, sinPtr, sinBase), sinBase);
+  bRope.unmap();
+  bufs.push(bRope);
+  vramBytes += ropeBytes;
+
+  // Global weights (share GPUBuffer(s) when output.weight is tied to token_embd.weight!)
+  const embPtr  = W.w57(0, 12) >>> 0;
+  const embType = W.w58(0, 12) >>> 0;
+  const onrmPtr = W.w57(0, 13) >>> 0;
+  const lmPtr   = W.w57(0, 14) >>> 0;
+  const lmType  = W.w58(0, 14) >>> 0;
+
+  const embChunks = uploadMatrix(0, 12, vocab, dim);
+  const tiedLm = (lmPtr === embPtr && lmType === embType);
+  const lmChunks = tiedLm ? embChunks : uploadMatrix(0, 14, vocab, dim);
+  const outNormBuf = uploadSlice(onrmPtr, W.w64(0, 13) >>> 0);
+
+  // Shared static uniforms & reusable bind groups
+  const uRmsDim  = makeUniform(dim, epsBits, 0);
+  const uResDim  = makeUniform(dim);
+  const uSwiglu  = makeUniform(hdim);
+  const uRope    = makeUniform(hd, sinBase, ropeMode);
+  const uBiasQ   = makeUniform(dim, 0);
+  const uBiasKV  = makeUniform(kvDim, 0);
+  const uArgmax  = makeUniform(vocab);
+
+  const bgRopeQ  = makeBG(gpuPipes.wgsl_rope, [bQ, bRope, uRope, bStep]);
+  const bgRopeK  = makeBG(gpuPipes.wgsl_rope, [bK, bRope, uRope, bStep]);
+  const bgRes    = makeBG(gpuPipes.wgsl_residual_add, [bX, bXb2, uResDim]);
+  const bgSwiglu = makeBG(gpuPipes.wgsl_swiglu, [bGate, bUp, uSwiglu]);
+
+  const wgDim  = (dim + 63) >>> 6;
+  const wgKv   = (kvDim + 63) >>> 6;
+  const wgHdim = (hdim + 63) >>> 6;
+  const wgHalf = (half + 63) >>> 6;
+  const wgHd   = (hd + 63) >>> 6;
+
+  function pushGemv(ops, chunks, xBuf, yBuf) {
+    for (const ch of chunks) {
+      const pipe = gpuPipes[gemvPipeName(ch.gtype)];
+      const p0 = (ch.gtype === 8 || ch.gtype === 2) ? (ch.cols >>> 5)
+               : (ch.gtype === 12 || ch.gtype === 14) ? (ch.cols >>> 8)
+               : ch.cols;
+      const gx = ch.rowCount <= 65535 ? ch.rowCount : 32768;
+      const gy = Math.ceil(ch.rowCount / gx);
+      const uP = makeUniform(p0, 0, ch.rowCount, gx, ch.rowStart);
+      const bg = makeBG(pipe, [yBuf, ch.buf, xBuf, uP]);
+      ops.push({ pipe, bg, gx, gy, gz: 1 });
+    }
+  }
+
+  const prefillOps = [];
+
+  // 0. Embedding gather (handles both single-buffer and row-chunked embeddings!)
+  const embPipe = gpuPipes[embedPipeName(embType)];
+  for (const ch of embChunks) {
+    const uEmb = makeUniform(dim, 0, ch.rowStart, ch.rowStart + ch.rowCount);
+    const bgEmb = makeBG(embPipe, [bX, ch.buf, uEmb, bStep]);
+    prefillOps.push({ pipe: embPipe, bg: bgEmb, gx: wgDim, gy: 1, gz: 1 });
+  }
+
+  // 1. All Transformer Layers (pre-uploaded & pre-bound ONCE!)
+  for (let l = 0; l < nLayers; l++) {
+    const layOff = l * layKvElems;
+    const bAttnNorm = uploadSlice(W.w57(l, 0) >>> 0, W.w64(l, 0) >>> 0);
+    const bFfnNorm  = uploadSlice(W.w57(l, 8) >>> 0, W.w64(l, 8) >>> 0);
+
+    const wqCh    = uploadMatrix(l, 1, dim, dim);
+    const wkCh    = uploadMatrix(l, 3, kvDim, dim);
+    const wvCh    = uploadMatrix(l, 5, kvDim, dim);
+    const woCh    = uploadMatrix(l, 7, dim, dim);
+    const wgateCh = uploadMatrix(l, 9, hdim, dim);
+    const wupCh   = uploadMatrix(l, 10, hdim, dim);
+    const wdownCh = uploadMatrix(l, 11, dim, hdim);
+
+    // 1a. Attention RMSNorm: bX -> bXb
+    prefillOps.push({
+      pipe: gpuPipes.wgsl_rmsnorm,
+      bg: makeBG(gpuPipes.wgsl_rmsnorm, [bXb, bX, bAttnNorm, uRmsDim]),
+      gx: 1, gy: 1, gz: 1
+    });
+
+    // 1b. Q, K, V projections
+    pushGemv(prefillOps, wqCh, bXb, bQ);
+    pushGemv(prefillOps, wkCh, bXb, bK);
+    pushGemv(prefillOps, wvCh, bXb, bV);
+
+    // 1b2. Optional QKV biases (Qwen2.5-0.5B, Qwen2.5-1.5B)
+    const bqBytes = W.w64(l, 2) >>> 0;
+    const bkBytes = W.w64(l, 4) >>> 0;
+    const bvBytes = W.w64(l, 6) >>> 0;
+    if (bqBytes !== 0) {
+      const buf = uploadSlice(W.w57(l, 2) >>> 0, bqBytes);
+      prefillOps.push({ pipe: gpuPipes.wgsl_vec_add_off, bg: makeBG(gpuPipes.wgsl_vec_add_off, [bQ, buf, uBiasQ]), gx: wgDim, gy: 1, gz: 1 });
+    }
+    if (bkBytes !== 0) {
+      const buf = uploadSlice(W.w57(l, 4) >>> 0, bkBytes);
+      prefillOps.push({ pipe: gpuPipes.wgsl_vec_add_off, bg: makeBG(gpuPipes.wgsl_vec_add_off, [bK, buf, uBiasKV]), gx: wgKv, gy: 1, gz: 1 });
+    }
+    if (bvBytes !== 0) {
+      const buf = uploadSlice(W.w57(l, 6) >>> 0, bvBytes);
+      prefillOps.push({ pipe: gpuPipes.wgsl_vec_add_off, bg: makeBG(gpuPipes.wgsl_vec_add_off, [bV, buf, uBiasKV]), gx: wgKv, gy: 1, gz: 1 });
+    }
+
+    // 1c. RoPE on Q & K
+    prefillOps.push({ pipe: gpuPipes.wgsl_rope, bg: bgRopeQ, gx: wgHalf, gy: nHeads, gz: 1 });
+    prefillOps.push({ pipe: gpuPipes.wgsl_rope, bg: bgRopeK, gx: wgHalf, gy: nKv, gz: 1 });
+
+    // 1d. KV cache scatter into layer l
+    const uKv = makeUniform(hd, nKv, layOff);
+    prefillOps.push({
+      pipe: gpuPipes.wgsl_kv_scatter,
+      bg: makeBG(gpuPipes.wgsl_kv_scatter, [bKCache, bVCache, bK, bV, uKv, bStep]),
+      gx: wgHd, gy: nKv, gz: 1
+    });
+
+    // 1e. Online-softmax causal GQA Attention -> bXb
+    const uAttn = makeUniform(nHeads, nKv, hd, invSdBits, layOff);
+    prefillOps.push({
+      pipe: gpuPipes.wgsl_gqa_attention,
+      bg: makeBG(gpuPipes.wgsl_gqa_attention, [bXb, bQ, bKCache, bVCache, uAttn, bStep]),
+      gx: nHeads, gy: 1, gz: 1
+    });
+
+    // 1f. Wo projection -> bXb2 + Residual add bX += bXb2
+    pushGemv(prefillOps, woCh, bXb, bXb2);
+    prefillOps.push({ pipe: gpuPipes.wgsl_residual_add, bg: bgRes, gx: wgDim, gy: 1, gz: 1 });
+
+    // 1g. FFN RMSNorm: bX -> bXb
+    prefillOps.push({
+      pipe: gpuPipes.wgsl_rmsnorm,
+      bg: makeBG(gpuPipes.wgsl_rmsnorm, [bXb, bX, bFfnNorm, uRmsDim]),
+      gx: 1, gy: 1, gz: 1
+    });
+
+    // 1h. Wgate, Wup, SwiGLU, Wdown, Residual add
+    pushGemv(prefillOps, wgateCh, bXb, bGate);
+    pushGemv(prefillOps, wupCh, bXb, bUp);
+    prefillOps.push({ pipe: gpuPipes.wgsl_swiglu, bg: bgSwiglu, gx: wgHdim, gy: 1, gz: 1 });
+    pushGemv(prefillOps, wdownCh, bGate, bXb2);
+    prefillOps.push({ pipe: gpuPipes.wgsl_residual_add, bg: bgRes, gx: wgDim, gy: 1, gz: 1 });
+  }
+
+  // 2. Final RMSNorm + LM Head + GPU Argmax (tailOps)
+  const tailOps = [];
+  tailOps.push({
+    pipe: gpuPipes.wgsl_rmsnorm,
+    bg: makeBG(gpuPipes.wgsl_rmsnorm, [bXb, bX, outNormBuf, uRmsDim]),
+    gx: 1, gy: 1, gz: 1
+  });
+  pushGemv(tailOps, lmChunks, bXb, bLogits);
+  tailOps.push({
+    pipe: gpuPipes.wgsl_argmax,
+    bg: makeBG(gpuPipes.wgsl_argmax, [bArgmax, bLogits, uArgmax]),
+    gx: 1, gy: 1, gz: 1
+  });
+
+  const uploadMs = performance.now() - tu0;
+  gpuState = {
+    bufs, prefillOps, tailOps, bStep, bArgmax, bArgmaxRead,
+    maxCtx, vocab, uploadMs, vramBytes, tiedLm,
+    embChunks: embChunks.length, lmChunks: lmChunks.length
+  };
+  return gpuState;
+}
+
+// Single-command-encoder prefill step (no LM head / no readback!)
+function gpuSubmitPrefillOnly(tokId, pos) {
+  stepScratch[0] = tokId >>> 0;
+  stepScratch[1] = pos >>> 0;
+  stepScratch[2] = (pos + 1) >>> 0;
+  stepScratch[3] = 0;
+  gpuDevice.queue.writeBuffer(gpuState.bStep, 0, stepScratch);
+  const encCmd = gpuDevice.createCommandEncoder();
+  const pass = encCmd.beginComputePass();
+  const ops = gpuState.prefillOps;
+  let lastPipe = null;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.pipe !== lastPipe) { pass.setPipeline(op.pipe); lastPipe = op.pipe; }
+    pass.setBindGroup(0, op.bg);
+    pass.dispatchWorkgroups(op.gx, op.gy, op.gz);
+  }
+  pass.end();
+  gpuDevice.queue.submit([encCmd.finish()]);
+}
+
+// Single-command-encoder full decode step (All layers + LM head + Argmax -> 8B readback!)
+async function gpuForwardToken(tokId, pos) {
+  stepScratch[0] = tokId >>> 0;
+  stepScratch[1] = pos >>> 0;
+  stepScratch[2] = (pos + 1) >>> 0;
+  stepScratch[3] = 0;
+  gpuDevice.queue.writeBuffer(gpuState.bStep, 0, stepScratch);
+  const encCmd = gpuDevice.createCommandEncoder();
+  const pass = encCmd.beginComputePass();
+  let lastPipe = null;
+  const ops = gpuState.prefillOps;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.pipe !== lastPipe) { pass.setPipeline(op.pipe); lastPipe = op.pipe; }
+    pass.setBindGroup(0, op.bg);
+    pass.dispatchWorkgroups(op.gx, op.gy, op.gz);
+  }
+  const tail = gpuState.tailOps;
+  for (let i = 0; i < tail.length; i++) {
+    const op = tail[i];
+    if (op.pipe !== lastPipe) { pass.setPipeline(op.pipe); lastPipe = op.pipe; }
+    pass.setBindGroup(0, op.bg);
+    pass.dispatchWorkgroups(op.gx, op.gy, op.gz);
+  }
+  pass.end();
+  encCmd.copyBufferToBuffer(gpuState.bArgmax, 0, gpuState.bArgmaxRead, 0, 8);
+  gpuDevice.queue.submit([encCmd.finish()]);
+  await gpuState.bArgmaxRead.mapAsync(GPUMapMode.READ);
+  let nextTok = 0;
+  try {
+    nextTok = new Uint32Array(gpuState.bArgmaxRead.getMappedRange())[0];
+  } finally {
+    gpuState.bArgmaxRead.unmap();
+  }
+  return nextTok;
 }
 
 async function loadModel() {
   if (!W) return;
   $('btnLoad').disabled = true;
   $('btnGen').disabled = true;
+  $('btnParity').disabled = true;
+  modelReady = false;
+  destroyGpuState();
+
   const url = $('modelSel').value;
+  loadedModelName = url.split('/').pop().replace('.gguf', '');
   log(`FETCH ${url}...`);
   const t0 = performance.now();
   const res = await fetch(url);
@@ -132,157 +623,202 @@ async function loadModel() {
   const ggufBytes = new Uint8Array(await res.arrayBuffer());
   const fetchMs = performance.now() - t0;
 
-  // Layout inside WASM linear memory: [existing][64KB IO scratch][GGUF][64MB Arena]
-  const curBytes = mem.buffer.byteLength;
-  ioScratchBase = align64k(curBytes);
+  // Reuse flat WASM linear memory layout: [initialWasmBytes][64KB IO][GGUF][64MB Arena]
+  ioScratchBase = initialWasmBytes;
   const ggufBase = ioScratchBase + 65536;
   const ggufAligned = align64k(ggufBytes.byteLength);
   const arenaBase = ggufBase + ggufAligned;
   const arenaCap = 64 * 1024 * 1024;
   const needBytes = arenaBase + arenaCap;
+  const curBytes = mem.buffer.byteLength;
   if (needBytes > curBytes) {
-    const addPages = Math.ceil((needBytes - curBytes) / 65536);
-    mem.grow(addPages);
+    mem.grow(Math.ceil((needBytes - curBytes) / 65536));
   }
   new Uint8Array(mem.buffer, ggufBase, ggufBytes.byteLength).set(ggufBytes);
 
   const ti0 = performance.now();
-  const rc = W.w55(ggufBase, ggufBytes.byteLength, arenaBase, arenaCap);
+  const rc = W.w55(ggufBase, ggufBytes.byteLength, arenaBase, arenaCap) >>> 0;
   const initMs = performance.now() - ti0;
   if (rc !== 1) {
     log(`WASM_INIT_ERR rc=${rc}`);
     $('btnLoad').disabled = false;
     return;
   }
-  const dim = W.w56(0), layers = W.w56(1), heads = W.w56(2), kv = W.w56(3);
-  const vocab = W.w56(4), hd = W.w56(5), arch = W.w56(6), used = W.w56(7), maxCtx = W.w56(9);
-  $('sModel').textContent = url.split('/').pop().replace('.gguf', '');
-  $('sArch').textContent = `arch=${arch} d=${dim} L=${layers} H=${heads}/${kv}`;
-  $('sArena').textContent = `${(used / 1048576).toFixed(1)} MB (ctx=${maxCtx})`;
-  log(`WASM_LLM_INIT ok=1 fetch_ms=${fetchMs.toFixed(0)} init_ms=${initMs.toFixed(1)} dim=${dim} layers=${layers} vocab=${vocab} arena_mb=${(used/1048576).toFixed(2)}`);
+
+  const dim = W.w56(0) >>> 0, layers = W.w56(1) >>> 0, heads = W.w56(2) >>> 0, kv = W.w56(3) >>> 0;
+  const vocab = W.w56(4) >>> 0, hd = W.w56(5) >>> 0, arch = W.w56(6) >>> 0, used = W.w56(7) >>> 0;
+  const maxCtx = W.w56(9) >>> 0, isNeox = W.w56(27) >>> 0;
+  log(`WASM_LLM_INIT ok=1 fetch_ms=${fetchMs.toFixed(0)} init_ms=${initMs.toFixed(1)} arch=${arch} neox=${isNeox} dim=${dim} L=${layers} H=${heads}/${kv} hd=${hd} vocab=${vocab} ctx=${maxCtx} arena_mb=${(used/1048576).toFixed(1)}`);
+
+  let uploadMs = 0;
+  if (gpuDevice && gpuPipes) {
+    try {
+      const gs = buildGpuModel();
+      uploadMs = gs.uploadMs;
+      log(`WEBGPU_UPLOAD ok=1 upload_ms=${uploadMs.toFixed(1)} vram_mb=${(gs.vramBytes/1048576).toFixed(1)} ops=${gs.prefillOps.length}+${gs.tailOps.length} tied_lm=${gs.tiedLm} emb_chunks=${gs.embChunks} lm_chunks=${gs.lmChunks}`);
+    } catch (e) {
+      log(`WEBGPU_UPLOAD_ERR ${e.message}`);
+      destroyGpuState();
+      setMode('wasm');
+    }
+  }
+
+  $('sLoad').textContent = `${(fetchMs + initMs).toFixed(0)}ms` + (gpuState ? ` / ${uploadMs.toFixed(0)}ms` : '');
+  $('sToks').textContent = `${loadedModelName} (L=${layers})`;
+  $('sPrefill').textContent = '-';
+  $('sDecode').textContent = '-';
   modelReady = true;
   $('btnGen').disabled = false;
+  $('btnParity').disabled = !gpuState;
   $('btnLoad').disabled = false;
+}
+
+function encodePrompt(prompt) {
+  const pBytes = enc.encode(prompt);
+  const pPtr = ioScratchBase;
+  const toksPtr = ioScratchBase + 16384;
+  new Uint8Array(mem.buffer, pPtr, pBytes.length).set(pBytes);
+  const nPrompt = W.w63(pPtr, pBytes.length, toksPtr, 2048) >>> 0;
+  return Array.from(new Uint32Array(mem.buffer, toksPtr, nPrompt));
+}
+
+function decodeTok(tokId) {
+  const decPtr = ioScratchBase + 32768;
+  const dlen = W.w62(tokId >>> 0, decPtr, 256) >>> 0;
+  return dec.decode(new Uint8Array(mem.buffer, decPtr, dlen));
 }
 
 async function generate() {
   if (!modelReady) return;
   stopFlag = false;
   $('btnGen').disabled = true;
+  $('btnParity').disabled = true;
+  $('btnLoad').disabled = true;
   $('btnStop').disabled = false;
+
+  const useGpu = (backendMode === 'webgpu' && !!gpuState);
   const prompt = $('promptIn').value;
   const maxNew = Math.max(1, Math.min(256, parseInt($('maxToks').value, 10) || 32));
-  const pBytes = enc.encode(prompt);
-  const pPtr = ioScratchBase;
-  const toksPtr = ioScratchBase + 16384;
-  const decPtr = ioScratchBase + 32768;
-  new Uint8Array(mem.buffer, pPtr, pBytes.length).set(pBytes);
+  const maxCtx = W.w56(9) >>> 0;
+  const promptIds = encodePrompt(prompt);
+  const nPrompt = promptIds.length;
+  if (nPrompt === 0) {
+    $('btnGen').disabled = false; $('btnStop').disabled = true; $('btnLoad').disabled = false; $('btnParity').disabled = !gpuState;
+    return;
+  }
 
-  const nPrompt = W.w63(pPtr, pBytes.length, toksPtr, 2048);
-  const pView = new Uint32Array(mem.buffer, toksPtr, nPrompt);
-  const promptIds = Array.from(pView);
-  log(`PROMPT_TOKS n=${nPrompt} ids=[${promptIds.join(',')}]`);
-
-  W.w59(); // wasm_llm_reset
+  $('outHdr').textContent = useGpu
+    ? 'GENERATED OUTPUT (100% Live GPU-Resident WebGPU — Single Command Encoder / Token, Zero JS Math)'
+    : 'GENERATED OUTPUT (100% Pure-Velvet 0-Import WASM CPU Core — Zero JS Math)';
   $('outText').textContent = prompt;
+  log(`GEN_START backend=${useGpu ? 'webgpu' : 'wasm'} prompt_toks=${nPrompt} ids=[${promptIds.join(',')}]`);
+
   let nextTok = 0;
   const tp0 = performance.now();
-  for (let pos = 0; pos < nPrompt; pos++) {
-    nextTok = W.w61(promptIds[pos], pos);
+  if (useGpu) {
+    for (let pos = 0; pos < nPrompt - 1; pos++) {
+      gpuSubmitPrefillOnly(promptIds[pos], pos);
+    }
+    nextTok = await gpuForwardToken(promptIds[nPrompt - 1], nPrompt - 1);
+  } else {
+    W.w59(); // wasm_llm_reset
+    for (let pos = 0; pos < nPrompt; pos++) {
+      nextTok = W.w61(promptIds[pos], pos) >>> 0;
+    }
   }
   const preMs = performance.now() - tp0;
+  const preTps = preMs > 0 ? (nPrompt * 1000 / preMs) : 0;
+  $('sPrefill').textContent = `${preTps.toFixed(1)} tok/s`;
 
   const genIds = [];
   let pos = nPrompt;
   const td0 = performance.now();
-  for (let i = 0; i < maxNew && !stopFlag; i++) {
+  for (let i = 0; i < maxNew && !stopFlag && pos < maxCtx; i++) {
     genIds.push(nextTok);
-    const dlen = W.w62(nextTok, decPtr, 256);
-    const piece = dec.decode(new Uint8Array(mem.buffer, decPtr, dlen));
-    $('outText').textContent += piece;
+    $('outText').textContent += decodeTok(nextTok);
     const elapsed = (performance.now() - td0) / 1000;
-    if (i > 0 && elapsed > 0) $('sSpeed').textContent = `${(i / elapsed).toFixed(2)} tok/s`;
-    await new Promise(r => setTimeout(r, 0));
-    if (i + 1 < maxNew && !stopFlag) {
-      nextTok = W.w61(nextTok, pos++);
+    if (i > 0 && elapsed > 0) $('sDecode').textContent = `${(i / elapsed).toFixed(2)} tok/s`;
+    $('sToks').textContent = `${genIds.length}/${maxNew} toks`;
+    if (i + 1 < maxNew && !stopFlag && pos < maxCtx) {
+      if (useGpu) {
+        nextTok = await gpuForwardToken(nextTok, pos++);
+      } else {
+        await new Promise(r => setTimeout(r, 0));
+        nextTok = W.w61(nextTok, pos++) >>> 0;
+      }
     }
   }
   const decMs = performance.now() - td0;
-  const tps = genIds.length > 1 ? ((genIds.length - 1) * 1000 / decMs) : 0;
-  $('sSpeed').textContent = `${tps.toFixed(2)} tok/s`;
-  log(`PREFILL ms=${preMs.toFixed(1)} DECODE toks=${genIds.length} ms=${decMs.toFixed(1)} tok_s=${tps.toFixed(2)}`);
+  const decSteps = Math.max(0, genIds.length - 1);
+  const decTps = (decSteps > 0 && decMs > 0) ? (decSteps * 1000 / decMs) : 0;
+  $('sDecode').textContent = `${decTps.toFixed(2)} tok/s`;
+  $('sToks').textContent = `${genIds.length} toks (${loadedModelName})`;
+  log(`GEN_DONE backend=${useGpu ? 'webgpu' : 'wasm'} prefill_ms=${preMs.toFixed(1)} prefill_tps=${preTps.toFixed(1)} decode_toks=${genIds.length} decode_ms=${decMs.toFixed(1)} decode_tps=${decTps.toFixed(2)}`);
   log(`GEN_IDS [${genIds.join(',')}]`);
+
   $('btnGen').disabled = false;
   $('btnStop').disabled = true;
+  $('btnLoad').disabled = false;
+  $('btnParity').disabled = !gpuState;
 }
 
-async function validateWebGPU() {
-  if (!navigator.gpu) {
-    $('bGpu').textContent = 'WebGPU: unavailable';
-    $('bGpu').className = 'badge warn';
-    log('WEBGPU unavailable in this browser context');
-    return;
+async function verifyParity() {
+  if (!modelReady || !gpuState) return;
+  $('btnParity').disabled = true;
+  $('btnGen').disabled = true;
+  $('btnLoad').disabled = true;
+  const prompt = $('promptIn').value;
+  const promptIds = encodePrompt(prompt);
+  const nPrompt = promptIds.length;
+  const checkN = 8;
+  log(`PARITY_START model=${loadedModelName} prompt_toks=${nPrompt} check_toks=${checkN}...`);
+
+  // 1. Run WebGPU
+  const tg0 = performance.now();
+  for (let pos = 0; pos < nPrompt - 1; pos++) gpuSubmitPrefillOnly(promptIds[pos], pos);
+  let gTok = await gpuForwardToken(promptIds[nPrompt - 1], nPrompt - 1);
+  const gpuIds = [gTok];
+  let gPos = nPrompt;
+  for (let i = 1; i < checkN; i++) {
+    gTok = await gpuForwardToken(gTok, gPos++);
+    gpuIds.push(gTok);
   }
-  const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) {
-    $('bGpu').textContent = 'WebGPU: no adapter';
-    $('bGpu').className = 'badge warn';
-    log('WEBGPU no adapter');
-    return;
+  const gpuMs = performance.now() - tg0;
+
+  // 2. Run WASM CPU
+  const tw0 = performance.now();
+  W.w59();
+  let wTok = 0;
+  for (let pos = 0; pos < nPrompt; pos++) wTok = W.w61(promptIds[pos], pos) >>> 0;
+  const wasmIds = [wTok];
+  let wPos = nPrompt;
+  for (let i = 1; i < checkN; i++) {
+    await new Promise(r => setTimeout(r, 0));
+    wTok = W.w61(wTok, wPos++) >>> 0;
+    wasmIds.push(wTok);
   }
-  const device = await adapter.requestDevice();
-  const text = await (await fetch('/velvet_kernels.wgsl')).text();
-  const parts = text.split(/\/\/ === WGSL_SHADER: ([a-z0-9_]+) ===\n/);
-  let ok = 0, total = 0;
-  const modules = {};
-  for (let i = 1; i + 1 < parts.length; i += 2) {
-    const name = parts[i], code = parts[i + 1].trim();
-    total++;
-    const sm = device.createShaderModule({ label: name, code });
-    const info = await sm.getCompilationInfo();
-    const errs = info.messages.filter(m => m.type === 'error');
-    if (errs.length === 0) { ok++; modules[name] = sm; }
-    else log(`WGSL_ERR ${name}: ${errs.map(e => e.message).join('; ')}`);
-  }
-  // Live WebGPU compute dispatch smoke test on Velvet-emitted `wgsl_swiglu` + `wgsl_argmax`
-  let dispatchOk = false;
-  if (modules.wgsl_argmax) {
-    const xData = new Float32Array([-2.5, 0.25, 9.75, 3.1, -0.5, 4.2, 1.0, 2.0]);
-    const pData = new Uint32Array([8, 0, 0, 0, 0, 0, 0, 0]);
-    const bOut = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    const bRead = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const bX = device.createBuffer({ size: xData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const bP = device.createBuffer({ size: pData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(bX, 0, xData);
-    device.queue.writeBuffer(bP, 0, pData);
-    const pipe = device.createComputePipeline({ layout: 'auto', compute: { module: modules.wgsl_argmax, entryPoint: 'wgsl_argmax' } });
-    const bg = device.createBindGroup({
-      layout: pipe.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: bOut } }, { binding: 1, resource: { buffer: bX } }, { binding: 2, resource: { buffer: bP } }]
-    });
-    const encCmd = device.createCommandEncoder();
-    const pass = encCmd.beginComputePass();
-    pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
-    encCmd.copyBufferToBuffer(bOut, 0, bRead, 0, 16);
-    device.queue.submit([encCmd.finish()]);
-    await bRead.mapAsync(GPUMapMode.READ);
-    const mapped = bRead.getMappedRange();
-    const resU32 = new Uint32Array(mapped);
-    const resF32 = new Float32Array(mapped);
-    dispatchOk = (resU32[0] === 2 && Math.abs(resF32[1] - 9.75) < 1e-5);
-    log(`WEBGPU_DISPATCH wgsl_argmax idx=${resU32[0]} val=${resF32[1]} ok=${dispatchOk}`);
-    bRead.unmap();
-  }
-  $('bGpu').textContent = `WebGPU: ${ok}/${total} WGSL` + (dispatchOk ? ' · live OK' : '');
-  $('bGpu').className = 'badge ' + (ok === total ? 'ok' : 'warn');
-  log(`WGSL_COMPILE passed=${ok}/${total}`);
+  const wasmMs = performance.now() - tw0;
+
+  let matched = 0;
+  for (let i = 0; i < checkN; i++) if (gpuIds[i] === wasmIds[i]) matched++;
+  const speedup = gpuMs > 0 ? (wasmMs / gpuMs) : 0;
+  log(`PARITY_RESULT matched=${matched}/${checkN} speedup=${speedup.toFixed(2)}x gpu_ms=${gpuMs.toFixed(1)} wasm_ms=${wasmMs.toFixed(1)} status=${matched === checkN ? 'PASS' : 'DIFF'}`);
+  log(`  GPU_IDS  [${gpuIds.join(',')}]`);
+  log(`  WASM_IDS [${wasmIds.join(',')}]`);
+
+  $('btnParity').disabled = false;
+  $('btnGen').disabled = false;
+  $('btnLoad').disabled = false;
 }
 
+$('btnModeGpu').onclick = () => setMode('webgpu');
+$('btnModeWasm').onclick = () => setMode('wasm');
 $('btnLoad').onclick = loadModel;
 $('btnGen').onclick = generate;
 $('btnStop').onclick = () => { stopFlag = true; };
-$('btnWgsl').onclick = validateWebGPU;
-bootWasm().then(() => { if (navigator.gpu) validateWebGPU(); else { $('bGpu').textContent = 'WebGPU: n/a'; $('bGpu').className = 'badge warn'; } });
+$('btnParity').onclick = verifyParity;
+
+bootWasm().then(() => initWebGPU());
 </script>
 </body>
 </html>
