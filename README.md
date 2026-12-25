@@ -134,3 +134,9 @@ curl http://127.0.0.1:8080/metrics
 - **Prebuilt binaries** for Linux x86-64 (Intel & AMD) are in [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest).
 - **Source & compiler:** All engine code in `src/`, `tests/`, and `wasm/` is pure Velvet (`.vlv`). The `velvetc` compiler repo is not public yet, so use the prebuilt release binaries to benchmark right now.
 - **Platforms:** Linux x86-64 only (no macOS / Windows builds yet).
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution details.
