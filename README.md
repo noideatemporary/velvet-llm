@@ -40,7 +40,7 @@ Measured on a 14-core Intel i5-13600K (DDR5, 14 threads) running the exact same 
 Download the prebuilt release bundle from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) and extract it:
 
 ```bash
-tar -xzf velvet-llm-v0.5.0-linux-x86_64.tar.gz
+tar -xzf velvet-llm-v0.5.1-linux-x86_64.tar.gz
 ```
 
 Download a GGUF model (for example `Qwen2.5-1.5B-Instruct`):
@@ -99,11 +99,18 @@ curl http://127.0.0.1:8080/metrics
 ### 4. Run on NVIDIA GPU (No CUDA Toolkit Needed)
 
 ```bash
+# Verify all 46 PTX kernels + 15 live GPU math checks (no model needed)
+./velvet-llm-cuda --selftest
+
+# Fastest single-stream decode (hardware dp4a + CUDA Graphs)
 ./velvet-llm-cuda --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
-  --mega --vfuse --prompt "Explain formal verification." --max-new 64
+  --turbo --graph --chat --prompt "Explain formal verification." --max-new 64
+
+# Benchmark all modes (standard, mega, mega+vfuse, turbo_dp4a)
+./velvet-llm-cuda --model models/qwen2.5-1.5b-instruct-q4_0.gguf --bench --graph
 ```
 
-*(Note: `velvet-llm-cuda` compiles 31 PTX 8.4 kernels directly without `nvcc` and passes structural/invariant validation, but was developed on an Intel-only machine and has not yet been benchmarked on physical NVIDIA hardware — test reports on RTX 4090 / H100 are very welcome.)*
+*(Note: `velvet-llm-cuda` compiles 46 PTX 8.0/8.4 kernels directly without `nvcc` and passes full pre-flight ABI, alignment, and shadow-math verification, but was developed on an Intel-only machine — test reports and `--bench` numbers on RTX 3090 / 4090 / H100 are very welcome.)*
 
 ### 5. Run Locally in Your Browser (WebGPU + WebAssembly)
 

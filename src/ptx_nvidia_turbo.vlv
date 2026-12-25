@@ -1,0 +1,2560 @@
+// ===========================================================================
+// Velvet-LLM Hand-Tuned NVIDIA PTX 8.0 (`sm_80`) Hardware-`dp4a` Turbo Suite
+// (`src/ptx_nvidia_turbo.vlv`) — Zero nvcc, Zero VIR4 Overhead, 100% Velvet!
+// ---------------------------------------------------------------------------
+// Portable across Ampere (RTX 3090 / A100), Ada (RTX 4090 / L40S),
+// Hopper (H100 / H200), and Blackwell (B200 / RTX 5090)!
+//
+// Reusable pure-Velvet library (0 `fn main()`, 0 `include`s, clean
+// `ptxt_`/`PTXT_` prefixes, zero symbol collisions with `cuda_model.vlv`,
+// `gpu_kernels_ext.vlv`, `gpu_mega_kernels.vlv`, or `ptx_tc_persistent.vlv`).
+//
+// Emits 15 complete, standalone, NUL-terminated NVIDIA PTX 8.0 (`sm_80`)
+// modules covering 100% of a full Transformer forward pass:
+//    0. `ptxt_embed_q8_0`                  — Q8_0 token embedding (exact f16)
+//    1. `ptxt_embed_q4_0`                  — Q4_0 token embedding (exact f16)
+//    2. `ptxt_rmsnorm_q8_1_fused`          — Fused Residual + RMSNorm + 36B Q8_1
+//    3. `ptxt_quant_q8_1`                  — Warp-level FP32 -> 36B Q8_1 (0 smem)
+//    4. `ptxt_q4_0_dp4a_gemv`              — 4-warps/CTA Q4_0 dp4a GEMV (u16-safe)
+//    5. `ptxt_q8_0_dp4a_gemv`              — 4-warps/CTA Q8_0 dp4a GEMV (u16-safe)
+//    6. `ptxt_q4_k_dp4a_gemv`              — 4-warps/CTA Q4_K dp4a GEMV (16B-aligned)
+//    7. `ptxt_q6_k_dp4a_gemv`              — 4-warps/CTA Q6_K dp4a GEMV (u16-safe)
+//    8. `ptxt_q4_0_dp4a_gemm4`             — 4-token weight-reusing Q4_0 dp4a GEMM4
+//    9. `ptxt_q8_0_dp4a_gemm4`             — 4-token weight-reusing Q8_0 dp4a GEMM4
+//   10. `ptxt_ffn_gate_up_swiglu_q4_dp4a`  — Fused Gate+Up+SwiGLU Q4_0 dp4a
+//   11. `ptxt_ffn_gate_up_swiglu_q8_dp4a`  — Fused Gate+Up+SwiGLU Q8_0 dp4a
+//   12. `ptxt_rope_kv_scatter`             — Fused QKV Bias + RoPE + PagedKV scatter
+//   13. `ptxt_flash_paged_attn`            — 1-Warp/Head Online-Softmax GQA FlashAttn
+//                                            with KV-page bounding-box culling!
+//   14. `ptxt_argmax`                      — 2-stage parallel GPU argmax -> u32 ID
+//
+// Also includes:
+//   - Wall-1 Formal Verification (`PtxtTurboLaws`): Alignment-Safety, Q8_1
+//     4B-stride, 4-warp grid coverage, <=16KiB static smem, s32 dp4a non-overflow
+//   - Strict 2-Pass PTX 8.0 ISA + Type + Alignment + Branch Validator
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Public Kernel ID & Format Constants (`PTXT_*`)
+// ---------------------------------------------------------------------------
+
+const PTXT_KERNEL_COUNT:             u32 = 15
+const PTXT_K_EMBED_Q8_0:             u32 = 0
+const PTXT_K_EMBED_Q4_0:             u32 = 1
+const PTXT_K_RMSNORM_Q8_1_FUSED:     u32 = 2
+const PTXT_K_QUANT_Q8_1:             u32 = 3
+const PTXT_K_Q4_0_DP4A_GEMV:         u32 = 4
+const PTXT_K_Q8_0_DP4A_GEMV:         u32 = 5
+const PTXT_K_Q4_K_DP4A_GEMV:         u32 = 6
+const PTXT_K_Q6_K_DP4A_GEMV:         u32 = 7
+const PTXT_K_Q4_0_DP4A_GEMM4:        u32 = 8
+const PTXT_K_Q8_0_DP4A_GEMM4:        u32 = 9
+const PTXT_K_FFN_GUS_Q4_DP4A:        u32 = 10
+const PTXT_K_FFN_GUS_Q8_DP4A:        u32 = 11
+const PTXT_K_ROPE_KV_SCATTER:        u32 = 12
+const PTXT_K_FLASH_PAGED_ATTN:       u32 = 13
+const PTXT_K_ARGMAX:                 u32 = 14
+
+const PTXT_FMT_Q4_0:                 u32 = 2
+const PTXT_FMT_Q8_0:                 u32 = 8
+const PTXT_FMT_Q8_1:                 u32 = 9
+const PTXT_FMT_Q4_K:                 u32 = 12
+const PTXT_FMT_Q6_K:                 u32 = 14
+
+const PTXT_NAME_00: [u8] = "ptxt_embed_q8_0\u0000"
+const PTXT_NAME_01: [u8] = "ptxt_embed_q4_0\u0000"
+const PTXT_NAME_02: [u8] = "ptxt_rmsnorm_q8_1_fused\u0000"
+const PTXT_NAME_03: [u8] = "ptxt_quant_q8_1\u0000"
+const PTXT_NAME_04: [u8] = "ptxt_q4_0_dp4a_gemv\u0000"
+const PTXT_NAME_05: [u8] = "ptxt_q8_0_dp4a_gemv\u0000"
+const PTXT_NAME_06: [u8] = "ptxt_q4_k_dp4a_gemv\u0000"
+const PTXT_NAME_07: [u8] = "ptxt_q6_k_dp4a_gemv\u0000"
+const PTXT_NAME_08: [u8] = "ptxt_q4_0_dp4a_gemm4\u0000"
+const PTXT_NAME_09: [u8] = "ptxt_q8_0_dp4a_gemm4\u0000"
+const PTXT_NAME_10: [u8] = "ptxt_ffn_gate_up_swiglu_q4_dp4a\u0000"
+const PTXT_NAME_11: [u8] = "ptxt_ffn_gate_up_swiglu_q8_dp4a\u0000"
+const PTXT_NAME_12: [u8] = "ptxt_rope_kv_scatter\u0000"
+const PTXT_NAME_13: [u8] = "ptxt_flash_paged_attn\u0000"
+const PTXT_NAME_14: [u8] = "ptxt_argmax\u0000"
+
+// ===========================================================================
+// 1. Wall-1 Formal Verification (`PtxtTurboLaws`) — Pure Functions & Laws
+//    Zero state, zero cap(io), zero loops, zero syscalls -> 0 unknown!
+// ===========================================================================
+
+fn ptxt_count() with Inline -> u32
+    ensures result == 15
+=
+    PTXT_KERNEL_COUNT
+
+fn ptxt_block_bytes(fmt: u32) with Inline -> u32
+    ensures fmt == 2 implies result == 18
+    ensures fmt == 8 implies result == 34
+    ensures fmt == 9 implies result == 36
+    ensures fmt == 12 implies result == 144
+    ensures fmt == 14 implies result == 210
+=
+    if fmt == 2 { 18 }
+    else if fmt == 8 { 34 }
+    else if fmt == 9 { 36 }
+    else if fmt == 12 { 144 }
+    else if fmt == 14 { 210 }
+    else { 0 }
+
+// Guaranteed byte alignment of every block `b` (including odd `b = 1, 3, ...`)
+// assuming tensor base is >= 16-byte aligned (GGUF default = 32-byte aligned).
+fn ptxt_block_min_align(fmt: u32) with Inline -> u32
+    ensures fmt == 2 implies result == 2
+    ensures fmt == 8 implies result == 2
+    ensures fmt == 9 implies result == 4
+    ensures fmt == 12 implies result == 16
+    ensures fmt == 14 implies result == 2
+=
+    if fmt == 2 or fmt == 8 or fmt == 14 { 2 }
+    else if fmt == 9 { 4 }
+    else if fmt == 12 { 16 }
+    else { 0 }
+
+// Returns 1 iff 4-byte `ld.global.u32` is strictly alignment-safe on ALL blocks
+fn ptxt_u32_load_safe(fmt: u32) with Inline -> u32
+    ensures result <= 1
+    ensures fmt == 2 implies result == 0
+    ensures fmt == 8 implies result == 0
+    ensures fmt == 14 implies result == 0
+    ensures fmt == 9 implies result == 1
+    ensures fmt == 12 implies result == 1
+=
+    if ptxt_block_min_align(fmt) >= 4 { 1 } else { 0 }
+
+// 4-warps/CTA (1 warp = 1 output row) grid launch dimension
+fn ptxt_grid_4warps(m: u32 in 1..=262144) with Inline -> u32
+    ensures result >= 1
+    ensures result <= 65536
+    ensures result * 4 >= m
+    ensures result * 4 <= m + 3
+=
+    (m + 3) / 4
+
+// Exact static shared-memory footprint (bytes) per emitted kernel (all <= 2048 B!)
+fn ptxt_smem_bytes(idx: u32 in 0..=14) with Inline -> u32
+    ensures result <= 16384
+    ensures result <= 2048
+=
+    if idx == PTXT_K_RMSNORM_Q8_1_FUSED { 128 }
+    else if idx == PTXT_K_FLASH_PAGED_ATTN { 2048 }
+    else if idx == PTXT_K_ARGMAX { 64 }
+    else { 0 }
+
+// Max absolute value of a single 32-weight Q8_0 x Q8_1 `dp4a.s32.s32` block sum:
+//   32 * 128 * 127 = 520,192 (<< 2^31 - 1, zero s32 overflow!)
+fn ptxt_q8_block_max_dot() with Inline -> u32
+    ensures result == 520192
+    ensures result < 2147483647
+=
+    32 * 128 * 127
+
+// Max absolute value of combined 32-weight Q6_K `sc0*dot0 + sc1*dot1` in s32:
+//   2 * 128 * (16 * 32 * 127) = 16,646,144 (<< 2^31 - 1, zero s32 overflow!)
+fn ptxt_q6k_sub_max_scaled_dot() with Inline -> u32
+    ensures result == 16646144
+    ensures result < 2147483647
+=
+    2 * 128 * 16 * 32 * 127
+
+// Exact Q6_K 6-bit (0..63) -> signed (-32..31) range check
+fn ptxt_q6k_signed_val(q6: u32 in 0..=63) with Inline -> i32
+    ensures result >= -32
+    ensures result <= 31
+=
+    i32(q6) - 32
+
+// Exact `Q8_1` byte offset for block `b` (multiple of 4!)
+fn ptxt_q8_1_byte_off(b: u32 in 0..=65536) with Inline -> u32
+    ensures result == b * 36
+    ensures (result % 4) == 0
+=
+    b * 36
+
+law ptxt_law_q4_0_needs_u16_loads():
+    ptxt_u32_load_safe(2) == 0 and (ptxt_block_bytes(2) % 4) == 2
+
+law ptxt_law_q8_0_needs_u16_loads():
+    ptxt_u32_load_safe(8) == 0 and (ptxt_block_bytes(8) % 4) == 2
+
+law ptxt_law_q6_k_needs_u16_loads():
+    ptxt_u32_load_safe(14) == 0 and (ptxt_block_bytes(14) % 4) == 2
+
+law ptxt_law_q4_k_and_q8_1_u32_safe():
+    ptxt_u32_load_safe(12) == 1 and ptxt_u32_load_safe(9) == 1 and
+    (ptxt_block_bytes(12) % 16) == 0 and (ptxt_block_bytes(9) % 4) == 0
+
+law ptxt_law_4warps_covers_vocab(m: u32 in 1..=262144):
+    ptxt_grid_4warps(m) * 4 >= m and ptxt_grid_4warps(m) * 4 <= m + 3
+
+law ptxt_law_all_smem_under_16k(idx: u32 in 0..=14):
+    ptxt_smem_bytes(idx) <= 16384
+
+law ptxt_law_gemv_zero_smem():
+    ptxt_smem_bytes(4) == 0 and ptxt_smem_bytes(5) == 0 and
+    ptxt_smem_bytes(6) == 0 and ptxt_smem_bytes(7) == 0 and
+    ptxt_smem_bytes(8) == 0 and ptxt_smem_bytes(9) == 0 and
+    ptxt_smem_bytes(10) == 0 and ptxt_smem_bytes(11) == 0
+
+law ptxt_law_dp4a_no_s32_overflow():
+    ptxt_q8_block_max_dot() < 2147483647 and ptxt_q6k_sub_max_scaled_dot() < 2147483647
+
+law ptxt_law_q8_1_always_4b_aligned(b: u32 in 0..=65536):
+    (ptxt_q8_1_byte_off(b) % 4) == 0
+
+// ===========================================================================
+// 2. Pure-Velvet PTX 8.0 Stream Emitter Primitives (Zero-Heap Static State)
+// ===========================================================================
+
+// Active output cursor: [0]=dst_ptr, [1]=cap_bytes, [2]=pos, [3]=overflow
+state ptxt_emit_st: [u64; 4].align(64)
+
+// Validator telemetry stats (`ptxt_val_stats[0..16]`):
+//   0=bytes, 1=entries, 2=brace_pairs, 3=paren_pairs, 4=bracket_pairs,
+//   5=decl_regs, 6=used_regs, 7=undecl_regs, 8=labels_def, 9=branches_ok,
+//   10=branches_bad, 11=bad_type_or_align, 12=dp4a_ops, 13=shfl_ops,
+//   14=bar_ops, 15=err_mask
+state ptxt_val_stats: [u32; 16].align(64)
+
+// Validator symbol tables (256 typed registers + 128 labels)
+state ptxt_reg_hash:  [u64; 256].align(64)
+state ptxt_reg_kind:  [u32; 256].align(64) // 1=pred, 2=b16, 3=b32, 4=b64, 5=f32
+state ptxt_lbl_hash:  [u64; 128].align(64)
+state ptxt_sym_cnt:   [u32; 4].align(64)   // [0]=n_regs, [1]=n_lbls
+
+fn ptxt_out_begin(dst: u64, capacity: u64) cap(io) -> u32 =
+    ptxt_emit_st[0] = dst
+    ptxt_emit_st[1] = capacity
+    ptxt_emit_st[2] = 0
+    ptxt_emit_st[3] = 0
+    if dst == 0 or capacity == 0 {
+        ptxt_emit_st[3] = 1
+        return 1
+    }
+    _ = ptr_write_u8(dst, 0)
+    0
+
+fn ptxt_put(s: u64) cap(io) -> u32 =
+    if ptxt_emit_st[3] != 0 { return 1 }
+    let dst: u64 = ptxt_emit_st[0]
+    let capacity: u64 = ptxt_emit_st[1]
+    let pos: u64 = ptxt_emit_st[2]
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        if pos + 1 >= capacity {
+            ptxt_emit_st[3] = 1
+            return 1
+        }
+        _ = ptr_write_u8(dst + pos, u64(ch))
+        pos = pos + 1
+        i = i + 1
+    }
+    ptxt_emit_st[2] = pos
+    _ = ptr_write_u8(dst + pos, 0)
+    0
+
+fn ptxt_ln(s: u64) cap(io) -> u32 =
+    _ = ptxt_put(s)
+    ptxt_put("\n")
+
+fn ptxt_emit_u32_dec(v: u32) cap(io) -> u32 =
+    let buf: [u8; 16]
+    let n: u32 = 0
+    let x: u32 = v
+    if x == 0 {
+        buf[0] = 48
+        n = 1
+    } else {
+        loop {
+            if x == 0 { break }
+            buf[n] = u8(48 + (x % 10))
+            x = x / 10
+            n = n + 1
+        }
+    }
+    let out: [u8; 16]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        out[i] = buf[n - 1 - i]
+        i = i + 1
+    }
+    out[n] = 0
+    ptxt_put(ptr_of(out))
+
+fn ptxt_emit_hdr(title: u64) cap(io) -> u32 =
+    _ = ptxt_put("// Velvet-LLM Pure-PTX 8.0 Turbo: ")
+    _ = ptxt_ln(title)
+    _ = ptxt_ln(".version 8.0")
+    _ = ptxt_ln(".target sm_80")
+    _ = ptxt_ln(".address_size 64")
+    ptxt_ln("")
+
+// ===========================================================================
+// 3. Shared Compact PTX 8.0 Codegen Helpers
+// ===========================================================================
+
+// 5-shuffle warp float sum reduction (100% strictly typed via mov.b32!)
+fn ptxt_emit_warp_sum_f32(f_acc: u64, f_tmp: u64, r_a: u64, r_b: u64) cap(io) -> u32 =
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        _ = ptxt_put("    mov.b32 "); _ = ptxt_put(r_a); _ = ptxt_put(", "); _ = ptxt_put(f_acc); _ = ptxt_ln(";")
+        _ = ptxt_put("    shfl.sync.bfly.b32 "); _ = ptxt_put(r_b); _ = ptxt_put(", "); _ = ptxt_put(r_a)
+        _ = ptxt_put(", "); _ = ptxt_emit_u32_dec(d); _ = ptxt_ln(", 31, 0xffffffff;")
+        _ = ptxt_put("    mov.b32 "); _ = ptxt_put(f_tmp); _ = ptxt_put(", "); _ = ptxt_put(r_b); _ = ptxt_ln(";")
+        _ = ptxt_put("    add.f32 "); _ = ptxt_put(f_acc); _ = ptxt_put(", "); _ = ptxt_put(f_acc); _ = ptxt_put(", "); _ = ptxt_put(f_tmp); _ = ptxt_ln(";")
+        d = d >> 1
+    }
+    0
+
+// 5-shuffle warp float max reduction
+fn ptxt_emit_warp_max_f32(f_val: u64, f_tmp: u64, r_a: u64, r_b: u64) cap(io) -> u32 =
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        _ = ptxt_put("    mov.b32 "); _ = ptxt_put(r_a); _ = ptxt_put(", "); _ = ptxt_put(f_val); _ = ptxt_ln(";")
+        _ = ptxt_put("    shfl.sync.bfly.b32 "); _ = ptxt_put(r_b); _ = ptxt_put(", "); _ = ptxt_put(r_a)
+        _ = ptxt_put(", "); _ = ptxt_emit_u32_dec(d); _ = ptxt_ln(", 31, 0xffffffff;")
+        _ = ptxt_put("    mov.b32 "); _ = ptxt_put(f_tmp); _ = ptxt_put(", "); _ = ptxt_put(r_b); _ = ptxt_ln(";")
+        _ = ptxt_put("    max.f32 "); _ = ptxt_put(f_val); _ = ptxt_put(", "); _ = ptxt_put(f_val); _ = ptxt_put(", "); _ = ptxt_put(f_tmp); _ = ptxt_ln(";")
+        d = d >> 1
+    }
+    0
+
+// 5-shuffle warp s32 sum reduction
+fn ptxt_emit_warp_sum_s32(r_acc: u64, r_tmp: u64) cap(io) -> u32 =
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        _ = ptxt_put("    shfl.sync.bfly.b32 "); _ = ptxt_put(r_tmp); _ = ptxt_put(", "); _ = ptxt_put(r_acc)
+        _ = ptxt_put(", "); _ = ptxt_emit_u32_dec(d); _ = ptxt_ln(", 31, 0xffffffff;")
+        _ = ptxt_put("    add.s32 "); _ = ptxt_put(r_acc); _ = ptxt_put(", "); _ = ptxt_put(r_acc); _ = ptxt_put(", "); _ = ptxt_put(r_tmp); _ = ptxt_ln(";")
+        d = d >> 1
+    }
+    0
+
+// Alignment-safe 2x u16 -> b32 packed load at `[rd_base + off]` and `[rd_base + off + 2]`
+fn ptxt_emit_ld_u16_pair(r_dst: u64, h0: u64, h1: u64, rd_base: u64, off: u32) cap(io) -> u32 =
+    _ = ptxt_put("    ld.global.u16 "); _ = ptxt_put(h0); _ = ptxt_put(", ["); _ = ptxt_put(rd_base)
+    if off != 0 { _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(off) }
+    _ = ptxt_ln("];")
+    _ = ptxt_put("    ld.global.u16 "); _ = ptxt_put(h1); _ = ptxt_put(", ["); _ = ptxt_put(rd_base)
+    _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(off + 2); _ = ptxt_ln("];")
+    _ = ptxt_put("    mov.b32 "); _ = ptxt_put(r_dst); _ = ptxt_put(", {"); _ = ptxt_put(h0); _ = ptxt_put(", "); _ = ptxt_put(h1); _ = ptxt_ln("};")
+    0
+
+// 8x dp4a.s32.s32 for one 32-weight Q4_0 block (`rd_w` 2B-aligned, `rd_x` 4B-aligned Q8_1)
+fn ptxt_emit_q4_blk_dp4a(rd_w: u64, rd_x: u64, r_dot: u64) cap(io) -> u32 =
+    _ = ptxt_put("    mov.b32 "); _ = ptxt_put(r_dot); _ = ptxt_ln(", 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 4 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xlo: u32 = 4 + (j << 2)
+        let xhi: u32 = 20 + (j << 2)
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", rd_w, woff)
+        _ = ptxt_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxt_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxt_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        _ = ptxt_put("    ld.global.b32 %r_x0, ["); _ = ptxt_put(rd_x); _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(xlo); _ = ptxt_ln("];")
+        _ = ptxt_put("    ld.global.b32 %r_x1, ["); _ = ptxt_put(rd_x); _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(xhi); _ = ptxt_ln("];")
+        _ = ptxt_put("    dp4a.s32.s32 "); _ = ptxt_put(r_dot); _ = ptxt_put(", %r_ql, %r_x0, "); _ = ptxt_put(r_dot); _ = ptxt_ln(";")
+        _ = ptxt_put("    dp4a.s32.s32 "); _ = ptxt_put(r_dot); _ = ptxt_put(", %r_qh, %r_x1, "); _ = ptxt_put(r_dot); _ = ptxt_ln(";")
+        j = j + 1
+    }
+    0
+
+// 8x dp4a.s32.s32 for one 32-weight Q8_0 block (`rd_w` 2B-aligned, `rd_x` 4B-aligned Q8_1)
+fn ptxt_emit_q8_blk_dp4a(rd_w: u64, rd_x: u64, r_dot: u64) cap(io) -> u32 =
+    _ = ptxt_put("    mov.b32 "); _ = ptxt_put(r_dot); _ = ptxt_ln(", 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 8 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xoff: u32 = 4 + (j << 2)
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", rd_w, woff)
+        _ = ptxt_put("    ld.global.b32 %r_x0, ["); _ = ptxt_put(rd_x); _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(xoff); _ = ptxt_ln("];")
+        _ = ptxt_put("    dp4a.s32.s32 "); _ = ptxt_put(r_dot); _ = ptxt_put(", %r_pk, %r_x0, "); _ = ptxt_put(r_dot); _ = ptxt_ln(";")
+        j = j + 1
+    }
+    0
+
+// Warp-level FP32 -> 36B Q8_1 quantizer body:
+//   Inputs in registers: `%f_y` (lane's float value), `%rd_qblk` (4B-aligned block ptr), `%r_lane` (0..31)
+//   Clobbers: `%f_am`, `%f_t`, `%f_d`, `%f_id`, `%f_sx`, `%r_s0`, `%r_s1`, `%r_qi`, `%r_qs`, `%h_d`, `%h_s`, `%rd_ql`, `%p_nz`, `%p_l0`
+fn ptxt_emit_q8_1_quant_body() cap(io) -> u32 =
+    _ = ptxt_ln("    abs.f32 %f_am, %f_y;")
+    _ = ptxt_emit_warp_max_f32("%f_am", "%f_t", "%r_s0", "%r_s1")
+    // d = amax / 127.0 (1.0/127.0 = 0x3C010204)
+    _ = ptxt_ln("    mul.f32 %f_d, %f_am, 0f3C010204;")
+    _ = ptxt_ln("    setp.gt.f32 %p_nz, %f_am, 0f00000000;")
+    _ = ptxt_ln("    rcp.approx.f32 %f_id, %f_d;")
+    _ = ptxt_ln("    selp.f32 %f_id, %f_id, 0f00000000, %p_nz;")
+    _ = ptxt_ln("    mul.f32 %f_t, %f_y, %f_id;")
+    _ = ptxt_ln("    cvt.rni.s32.f32 %r_qi, %f_t;")
+    _ = ptxt_ln("    min.s32 %r_qi, %r_qi, 127;")
+    _ = ptxt_ln("    max.s32 %r_qi, %r_qi, -127;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_ql, %r_lane;")
+    _ = ptxt_ln("    add.u64 %rd_ql, %rd_qblk, %rd_ql;")
+    _ = ptxt_ln("    st.global.u8 [%rd_ql + 4], %r_qi;")
+    _ = ptxt_ln("    mov.b32 %r_qs, %r_qi;")
+    _ = ptxt_emit_warp_sum_s32("%r_qs", "%r_s0")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @%p_l0 cvt.rn.f32.s32 %f_t, %r_qs;")
+    _ = ptxt_ln("    @%p_l0 mul.f32 %f_sx, %f_d, %f_t;")
+    _ = ptxt_ln("    @%p_l0 cvt.rn.f16.f32 %h_d, %f_d;")
+    _ = ptxt_ln("    @%p_l0 cvt.rn.f16.f32 %h_s, %f_sx;")
+    _ = ptxt_ln("    @%p_l0 mov.b32 %r_s1, {%h_d, %h_s};")
+    _ = ptxt_ln("    @%p_l0 st.global.b32 [%rd_qblk], %r_s1;")
+    0
+
+// SiLU(gate) * up -> %f_g
+fn ptxt_emit_silu_mul(f_g: u64, f_u: u64, f_t: u64) cap(io) -> u32 =
+    _ = ptxt_put("    neg.f32 "); _ = ptxt_put(f_t); _ = ptxt_put(", "); _ = ptxt_put(f_g); _ = ptxt_ln(";")
+    _ = ptxt_put("    mul.f32 "); _ = ptxt_put(f_t); _ = ptxt_put(", "); _ = ptxt_put(f_t); _ = ptxt_ln(", 0f3FB8AA3B;")
+    _ = ptxt_put("    ex2.approx.f32 "); _ = ptxt_put(f_t); _ = ptxt_put(", "); _ = ptxt_put(f_t); _ = ptxt_ln(";")
+    _ = ptxt_put("    add.f32 "); _ = ptxt_put(f_t); _ = ptxt_put(", "); _ = ptxt_put(f_t); _ = ptxt_ln(", 0f3F800000;")
+    _ = ptxt_put("    rcp.approx.f32 "); _ = ptxt_put(f_t); _ = ptxt_put(", "); _ = ptxt_put(f_t); _ = ptxt_ln(";")
+    _ = ptxt_put("    mul.f32 "); _ = ptxt_put(f_g); _ = ptxt_put(", "); _ = ptxt_put(f_g); _ = ptxt_put(", "); _ = ptxt_put(f_t); _ = ptxt_ln(";")
+    _ = ptxt_put("    mul.f32 "); _ = ptxt_put(f_g); _ = ptxt_put(", "); _ = ptxt_put(f_g); _ = ptxt_put(", "); _ = ptxt_put(f_u); _ = ptxt_ln(";")
+    0
+
+// 4-warps/CTA prologue (1 warp = 1 output row, computes `%r_row`, `%r_lane`, exits OOB warp cleanly)
+fn ptxt_emit_4warp_prologue(exit_lbl: u64) cap(io) -> u32 =
+    _ = ptxt_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxt_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxt_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxt_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxt_ln("    shl.b32 %r_row, %r_cta, 2;")
+    _ = ptxt_ln("    add.u32 %r_row, %r_row, %r_warp;")
+    _ = ptxt_ln("    setp.ge.u32 %p_oob, %r_row, %r_m;")
+    _ = ptxt_put("    @%p_oob bra "); _ = ptxt_put(exit_lbl); _ = ptxt_ln(";")
+    0
+
+// ===========================================================================
+// 4. Kernels 0 & 1: `ptxt_embed_q8_0` & `ptxt_embed_q4_0`
+// ===========================================================================
+
+fn ptxt_emit_embed_q8_0() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Q8_0 GPU Token Embedding Lookup (exact f16 subnormal scale)")
+    _ = ptxt_ln(".visible .entry ptxt_embed_q8_0(")
+    _ = ptxt_ln("    .param .u64 p_out,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_tok,")
+    _ = ptxt_ln("    .param .u32 p_dim,")
+    _ = ptxt_ln("    .param .u64 p_woff,")
+    _ = ptxt_ln("    .param .u32 p_tidx")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob;")
+    _ = ptxt_ln("    .reg .b16 %h_d;")
+    _ = ptxt_ln("    .reg .b32 %r_gid, %r_cta, %r_nt, %r_dim, %r_tidx, %r_tok, %r_nb, %r_blk, %r_lane;")
+    _ = ptxt_ln("    .reg .s32 %rs_qb;")
+    _ = ptxt_ln("    .reg .b64 %rd_out, %rd_w, %rd_tok, %rd_woff, %rd_p, %rd_off, %rd_bidx;")
+    _ = ptxt_ln("    .reg .f32 %f_d, %f_q, %f_y;")
+    _ = ptxt_ln("    ld.param.u64 %rd_out, [p_out];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_tok, [p_tok];")
+    _ = ptxt_ln("    ld.param.u32 %r_dim, [p_dim];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_ln("    ld.param.u32 %r_tidx, [p_tidx];")
+    _ = ptxt_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxt_ln("    mov.u32 %r_nt, %ntid.x;")
+    _ = ptxt_ln("    mov.u32 %r_gid, %tid.x;")
+    _ = ptxt_ln("    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_gid;")
+    _ = ptxt_ln("    setp.ge.u32 %p_oob, %r_gid, %r_dim;")
+    _ = ptxt_ln("    @%p_oob bra L_E8_DONE;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_tidx, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_tok, %rd_off;")
+    _ = ptxt_ln("    ld.global.u32 %r_tok, [%rd_p];")
+    _ = ptxt_ln("    shr.u32 %r_nb, %r_dim, 5;")
+    _ = ptxt_ln("    shr.u32 %r_blk, %r_gid, 5;")
+    _ = ptxt_ln("    and.b32 %r_lane, %r_gid, 31;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_bidx, %r_tok, %r_nb;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_blk;")
+    _ = ptxt_ln("    add.u64 %rd_bidx, %rd_bidx, %rd_off;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_bidx, 34;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.u16 %h_d, [%rd_p];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_d, %h_d;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_lane;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.s8 %rs_qb, [%rd_p + 2];")
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_q, %rs_qb;")
+    _ = ptxt_ln("    mul.f32 %f_y, %f_q, %f_d;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_gid, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_out, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_y;")
+    _ = ptxt_ln("L_E8_DONE:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+fn ptxt_emit_embed_q4_0() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Q4_0 GPU Token Embedding Lookup (exact f16 subnormal scale)")
+    _ = ptxt_ln(".visible .entry ptxt_embed_q4_0(")
+    _ = ptxt_ln("    .param .u64 p_out,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_tok,")
+    _ = ptxt_ln("    .param .u32 p_dim,")
+    _ = ptxt_ln("    .param .u64 p_woff,")
+    _ = ptxt_ln("    .param .u32 p_tidx")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_hi;")
+    _ = ptxt_ln("    .reg .b16 %h_d;")
+    _ = ptxt_ln("    .reg .b32 %r_gid, %r_cta, %r_nt, %r_dim, %r_tidx, %r_tok, %r_nb, %r_blk, %r_lane, %r_idx, %r_bv, %r_nib;")
+    _ = ptxt_ln("    .reg .b64 %rd_out, %rd_w, %rd_tok, %rd_woff, %rd_p, %rd_off, %rd_bidx;")
+    _ = ptxt_ln("    .reg .f32 %f_d, %f_q, %f_y;")
+    _ = ptxt_ln("    ld.param.u64 %rd_out, [p_out];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_tok, [p_tok];")
+    _ = ptxt_ln("    ld.param.u32 %r_dim, [p_dim];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_ln("    ld.param.u32 %r_tidx, [p_tidx];")
+    _ = ptxt_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxt_ln("    mov.u32 %r_nt, %ntid.x;")
+    _ = ptxt_ln("    mov.u32 %r_gid, %tid.x;")
+    _ = ptxt_ln("    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_gid;")
+    _ = ptxt_ln("    setp.ge.u32 %p_oob, %r_gid, %r_dim;")
+    _ = ptxt_ln("    @%p_oob bra L_E4_DONE;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_tidx, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_tok, %rd_off;")
+    _ = ptxt_ln("    ld.global.u32 %r_tok, [%rd_p];")
+    _ = ptxt_ln("    shr.u32 %r_nb, %r_dim, 5;")
+    _ = ptxt_ln("    shr.u32 %r_blk, %r_gid, 5;")
+    _ = ptxt_ln("    and.b32 %r_lane, %r_gid, 31;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_bidx, %r_tok, %r_nb;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_blk;")
+    _ = ptxt_ln("    add.u64 %rd_bidx, %rd_bidx, %rd_off;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_bidx, 18;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.u16 %h_d, [%rd_p];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_d, %h_d;")
+    _ = ptxt_ln("    and.b32 %r_idx, %r_lane, 15;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_idx;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.u8 %r_bv, [%rd_p + 2];")
+    _ = ptxt_ln("    and.b32 %r_idx, %r_lane, 16;")
+    _ = ptxt_ln("    setp.ne.u32 %p_hi, %r_idx, 0;")
+    _ = ptxt_ln("    @%p_hi shr.u32 %r_bv, %r_bv, 4;")
+    _ = ptxt_ln("    and.b32 %r_nib, %r_bv, 15;")
+    _ = ptxt_ln("    sub.s32 %r_nib, %r_nib, 8;")
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_q, %r_nib;")
+    _ = ptxt_ln("    mul.f32 %f_y, %f_q, %f_d;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_gid, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_out, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_y;")
+    _ = ptxt_ln("L_E4_DONE:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 5. Kernel 2: `ptxt_rmsnorm_q8_1_fused`
+//    Fused Residual Add (optional if res_p!=0) + RMSNorm + FP32 out (optional)
+//    + 36B Q8_1 Quantization in 1 single launch! (Grid=(rows,1,1), Block=256)
+// ===========================================================================
+
+fn ptxt_emit_rmsnorm_q8_1_fused() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Fused Residual Add + RMSNorm + 36B Q8_1 Activation Quantizer")
+    _ = ptxt_ln(".visible .entry ptxt_rmsnorm_q8_1_fused(")
+    _ = ptxt_ln("    .param .u64 p_out_f32,")
+    _ = ptxt_ln("    .param .u64 p_out_q8,")
+    _ = ptxt_ln("    .param .u64 p_res,")
+    _ = ptxt_ln("    .param .u64 p_x,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u32 p_woff,")
+    _ = ptxt_ln("    .param .u32 p_dim,")
+    _ = ptxt_ln("    .param .f32 p_eps")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .shared .align 16 .b8 smem[128];")
+    _ = ptxt_ln("    .reg .pred %p_res, %p_of32, %p_done, %p_l0, %p_t0, %p_nz;")
+    _ = ptxt_ln("    .reg .b16 %h_d, %h_s;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_row, %r_dim, %r_woff, %r_nb, %r_j, %r_b, %r_wi;")
+    _ = ptxt_ln("    .reg .b32 %r_s0, %r_s1, %r_qi, %r_qs;")
+    _ = ptxt_ln("    .reg .b64 %rd_of32, %rd_oq8, %rd_res, %rd_x, %rd_w, %rd_sm, %rd_sp, %rd_rb, %rd_qb, %rd_qblk, %rd_ql, %rd_p, %rd_off;")
+    _ = ptxt_ln("    .reg .f32 %f_eps, %f_ss, %f_v, %f_r, %f_w, %f_inv, %f_y, %f_am, %f_t, %f_d, %f_id, %f_sx;")
+    _ = ptxt_ln("    ld.param.u64 %rd_of32, [p_out_f32];")
+    _ = ptxt_ln("    ld.param.u64 %rd_oq8, [p_out_q8];")
+    _ = ptxt_ln("    ld.param.u64 %rd_res, [p_res];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u32 %r_woff, [p_woff];")
+    _ = ptxt_ln("    ld.param.u32 %r_dim, [p_dim];")
+    _ = ptxt_ln("    ld.param.f32 %f_eps, [p_eps];")
+    _ = ptxt_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxt_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxt_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxt_ln("    mov.u32 %r_row, %ctaid.x;")
+    _ = ptxt_ln("    mov.u64 %rd_sm, smem;")
+    _ = ptxt_ln("    setp.ne.u64 %p_res, %rd_res, 0;")
+    _ = ptxt_ln("    setp.ne.u64 %p_of32, %rd_of32, 0;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_rb, %r_row, %r_dim;")
+    _ = ptxt_ln("    shl.b64 %rd_rb, %rd_rb, 2;")
+    // Pass 1: optional residual add + sum-of-squares
+    _ = ptxt_ln("    mov.f32 %f_ss, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_j, %r_tid;")
+    _ = ptxt_ln("L_RN_P1:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_j, %r_dim;")
+    _ = ptxt_ln("    @%p_done bra L_RN_RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_j, 4;")
+    _ = ptxt_ln("    add.u64 %rd_off, %rd_rb, %rd_off;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_v, [%rd_p];")
+    _ = ptxt_ln("    @!%p_res bra L_RN_NORES1;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_res, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_r, [%rd_p];")
+    _ = ptxt_ln("    add.f32 %f_v, %f_r, %f_v;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_v;")
+    _ = ptxt_ln("L_RN_NORES1:")
+    _ = ptxt_ln("    fma.rn.f32 %f_ss, %f_v, %f_v, %f_ss;")
+    _ = ptxt_ln("    add.u32 %r_j, %r_j, 256;")
+    _ = ptxt_ln("    bra L_RN_P1;")
+    _ = ptxt_ln("L_RN_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_ss", "%f_t", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_RN_SYNC1;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_warp, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxt_ln("    st.shared.f32 [%rd_sp], %f_ss;")
+    _ = ptxt_ln("L_RN_SYNC1:")
+    _ = ptxt_ln("    bar.sync 0;")
+    _ = ptxt_ln("    setp.eq.u32 %p_t0, %r_tid, 0;")
+    _ = ptxt_ln("    @!%p_t0 bra L_RN_SYNC2;")
+    _ = ptxt_ln("    mov.f32 %f_ss, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_wi, 0;")
+    _ = ptxt_ln("L_RN_WSUM:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_wi, 8;")
+    _ = ptxt_ln("    @%p_done bra L_RN_INV;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_wi, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxt_ln("    ld.shared.f32 %f_t, [%rd_sp];")
+    _ = ptxt_ln("    add.f32 %f_ss, %f_ss, %f_t;")
+    _ = ptxt_ln("    add.u32 %r_wi, %r_wi, 1;")
+    _ = ptxt_ln("    bra L_RN_WSUM;")
+    _ = ptxt_ln("L_RN_INV:")
+    _ = ptxt_ln("    cvt.rn.f32.u32 %f_t, %r_dim;")
+    _ = ptxt_ln("    rcp.approx.f32 %f_t, %f_t;")
+    _ = ptxt_ln("    fma.rn.f32 %f_ss, %f_ss, %f_t, %f_eps;")
+    _ = ptxt_ln("    rsqrt.approx.f32 %f_inv, %f_ss;")
+    _ = ptxt_ln("    st.shared.f32 [%rd_sm], %f_inv;")
+    _ = ptxt_ln("L_RN_SYNC2:")
+    _ = ptxt_ln("    bar.sync 0;")
+    _ = ptxt_ln("    ld.shared.f32 %f_inv, [%rd_sm];")
+    // Pass 2: warp-per-32-elem-block RMSNorm + optional FP32 store + 36B Q8_1 quant
+    _ = ptxt_ln("    shr.u32 %r_nb, %r_dim, 5;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_qb, %r_row, %r_nb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_qb, %rd_qb, 36;")
+    _ = ptxt_ln("    add.u64 %rd_qb, %rd_oq8, %rd_qb;")
+    _ = ptxt_ln("    mov.b32 %r_b, %r_warp;")
+    _ = ptxt_ln("L_RN_P2:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_done bra L_RN_EXIT;")
+    _ = ptxt_ln("    shl.b32 %r_j, %r_b, 5;")
+    _ = ptxt_ln("    add.u32 %r_j, %r_j, %r_lane;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_j, 4;")
+    _ = ptxt_ln("    add.u64 %rd_off, %rd_rb, %rd_off;")
+    _ = ptxt_ln("    @%p_res add.u64 %rd_p, %rd_res, %rd_off;")
+    _ = ptxt_ln("    @!%p_res add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_v, [%rd_p];")
+    _ = ptxt_ln("    add.u32 %r_wi, %r_woff, %r_j;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_wi, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_p;")
+    _ = ptxt_ln("    ld.global.f32 %f_w, [%rd_p];")
+    _ = ptxt_ln("    mul.f32 %f_y, %f_v, %f_inv;")
+    _ = ptxt_ln("    mul.f32 %f_y, %f_y, %f_w;")
+    _ = ptxt_ln("    @!%p_of32 bra L_RN_QUANT;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_of32, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_y;")
+    _ = ptxt_ln("L_RN_QUANT:")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxt_ln("    add.u64 %rd_qblk, %rd_qb, %rd_off;")
+    _ = ptxt_emit_q8_1_quant_body()
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, 8;")
+    _ = ptxt_ln("    bra L_RN_P2;")
+    _ = ptxt_ln("L_RN_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 6. Kernel 3: `ptxt_quant_q8_1`
+//    Fast warp-level FP32 -> 36B Q8_1 quantizer (4 warps/CTA, 0 smem, 0 bar!)
+//    Grid = ((nb + 3)/4, rows, 1), Block = (128, 1, 1)
+// ===========================================================================
+
+fn ptxt_emit_quant_q8_1() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Fast Warp-Level FP32 -> 36B Q8_1 Quantizer (0 smem, 0 bar.sync)")
+    _ = ptxt_ln(".visible .entry ptxt_quant_q8_1(")
+    _ = ptxt_ln("    .param .u64 p_out_q8,")
+    _ = ptxt_ln("    .param .u64 p_x,")
+    _ = ptxt_ln("    .param .u32 p_nb")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_nz, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h_d, %h_s;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nb, %r_b, %r_idx;")
+    _ = ptxt_ln("    .reg .b32 %r_s0, %r_s1, %r_qi, %r_qs;")
+    _ = ptxt_ln("    .reg .b64 %rd_oq8, %rd_x, %rd_bidx, %rd_qblk, %rd_ql, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_y, %f_am, %f_t, %f_d, %f_id, %f_sx;")
+    _ = ptxt_ln("    ld.param.u64 %rd_oq8, [p_out_q8];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x];")
+    _ = ptxt_ln("    ld.param.u32 %r_nb, [p_nb];")
+    _ = ptxt_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxt_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxt_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxt_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxt_ln("    mov.u32 %r_row, %ctaid.y;")
+    _ = ptxt_ln("    shl.b32 %r_b, %r_cta, 2;")
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, %r_warp;")
+    _ = ptxt_ln("    setp.ge.u32 %p_oob, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_oob bra L_QQ_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_bidx, %r_row, %r_nb;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_b;")
+    _ = ptxt_ln("    add.u64 %rd_bidx, %rd_bidx, %rd_off;")
+    _ = ptxt_ln("    shl.b64 %rd_off, %rd_bidx, 5;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_p, %r_lane;")
+    _ = ptxt_ln("    add.u64 %rd_off, %rd_off, %rd_p;")
+    _ = ptxt_ln("    shl.b64 %rd_off, %rd_off, 2;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_y, [%rd_p];")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_bidx, 36;")
+    _ = ptxt_ln("    add.u64 %rd_qblk, %rd_oq8, %rd_off;")
+    _ = ptxt_emit_q8_1_quant_body()
+    _ = ptxt_ln("L_QQ_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 7. Kernel 4: `ptxt_q4_0_dp4a_gemv`
+//    Hardware dp4a.s32.s32 4-warps/CTA (1 warp = 1 row) Q4_0 GEMV!
+//    Alignment-safe u16->b32 loads, 8x dp4a/block, -8*s_x compensation, 0 smem!
+// ===========================================================================
+
+fn ptxt_emit_q4_0_dp4a_gemv() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Hardware dp4a.s32.s32 4-Warps/CTA Q4_0 GEMV (u16-safe, 0 smem)")
+    _ = ptxt_ln(".visible .entry ptxt_q4_0_dp4a_gemv(")
+    _ = ptxt_ln("    .param .u64 p_y,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x_q8,")
+    _ = ptxt_ln("    .param .u32 p_nb,")
+    _ = ptxt_ln("    .param .u32 p_m,")
+    _ = ptxt_ln("    .param .u64 p_woff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx, %h_sx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nb, %r_m, %r_b;")
+    _ = ptxt_ln("    .reg .b32 %r_ds, %r_pk, %r_ql, %r_qh, %r_x0, %r_x1, %r_dot, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_acc, %f_dw, %f_dx, %f_sx, %f_dot, %f_blk, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nb, [p_nb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_emit_4warp_prologue("L_Q4G_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 18;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mov.f32 %f_acc, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxt_ln("L_Q4G_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_done bra L_Q4G_RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 18;")
+    _ = ptxt_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxt_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxt_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    _ = ptxt_emit_q4_blk_dp4a("%rd_wb", "%rd_xb", "%r_dot")
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxt_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+    _ = ptxt_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+    _ = ptxt_ln("    fma.rn.f32 %f_acc, %f_dw, %f_blk, %f_acc;")
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxt_ln("    bra L_Q4G_LOOP;")
+    _ = ptxt_ln("L_Q4G_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_acc", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_Q4G_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_acc;")
+    _ = ptxt_ln("L_Q4G_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 8. Kernel 5: `ptxt_q8_0_dp4a_gemv`
+//    Hardware dp4a.s32.s32 4-warps/CTA (1 warp = 1 row) Q8_0 GEMV!
+//    Alignment-safe u16->b32 loads, 8x dp4a/block, cvt.f32.f16, 0 smem!
+// ===========================================================================
+
+fn ptxt_emit_q8_0_dp4a_gemv() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Hardware dp4a.s32.s32 4-Warps/CTA Q8_0 GEMV (u16-safe, 0 smem)")
+    _ = ptxt_ln(".visible .entry ptxt_q8_0_dp4a_gemv(")
+    _ = ptxt_ln("    .param .u64 p_y,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x_q8,")
+    _ = ptxt_ln("    .param .u32 p_nb,")
+    _ = ptxt_ln("    .param .u32 p_m,")
+    _ = ptxt_ln("    .param .u64 p_woff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nb, %r_m, %r_b;")
+    _ = ptxt_ln("    .reg .b32 %r_pk, %r_x0, %r_dot, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_acc, %f_dw, %f_dx, %f_sc, %f_dot, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nb, [p_nb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_emit_4warp_prologue("L_Q8G_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 34;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mov.f32 %f_acc, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxt_ln("L_Q8G_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_done bra L_Q8G_RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 34;")
+    _ = ptxt_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxt_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxt_emit_q8_blk_dp4a("%rd_wb", "%rd_xb", "%r_dot")
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxt_ln("    mul.f32 %f_sc, %f_dw, %f_dx;")
+    _ = ptxt_ln("    fma.rn.f32 %f_acc, %f_sc, %f_dot, %f_acc;")
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxt_ln("    bra L_Q8G_LOOP;")
+    _ = ptxt_ln("L_Q8G_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_acc", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_Q8G_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_acc;")
+    _ = ptxt_ln("L_Q8G_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 9. Kernel 6: `ptxt_q4_k_dp4a_gemv`
+//    Hardware dp4a.s32.s32 4-warps/CTA Q4_K (144B / 256, 16B-aligned!) GEMV!
+//    1 lane strides 32-weight sub-blocks, 16B-aligned u32 loads, 8x dp4a/sub!
+// ===========================================================================
+
+fn ptxt_emit_q4_k_dp4a_gemv() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Hardware dp4a.s32.s32 4-Warps/CTA Q4_K GEMV (16B-aligned u32 loads)")
+    _ = ptxt_ln(".visible .entry ptxt_q4_k_dp4a_gemv(")
+    _ = ptxt_ln("    .param .u64 p_y,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x_q8,")
+    _ = ptxt_ln("    .param .u32 p_nsb,")
+    _ = ptxt_ln("    .param .u32 p_m,")
+    _ = ptxt_ln("    .param .u64 p_woff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_hi4, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h_d, %h_dm, %h_dx, %h_sx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nsb, %r_m, %r_tsub, %r_sub;")
+    _ = ptxt_ln("    .reg .b32 %r_sb, %r_sbi, %r_c, %r_hi, %r_j, %r_b0, %r_b1, %r_b2, %r_sc, %r_mn, %r_t0, %r_t1;")
+    _ = ptxt_ln("    .reg .b32 %r_ds, %r_pk, %r_qn, %r_xq, %r_dot, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_qs, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_acc, %f_d, %f_dm, %f_sc, %f_mn, %f_dx, %f_sx, %f_dot, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nsb, [p_nsb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_emit_4warp_prologue("L_Q4K_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nsb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 144;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    shl.b32 %r_tsub, %r_nsb, 3;")
+    _ = ptxt_ln("    mov.f32 %f_acc, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_sub, %r_lane;")
+    _ = ptxt_ln("L_Q4K_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_sub, %r_tsub;")
+    _ = ptxt_ln("    @%p_done bra L_Q4K_RED;")
+    _ = ptxt_ln("    shr.u32 %r_sb, %r_sub, 3;")
+    _ = ptxt_ln("    and.b32 %r_sbi, %r_sub, 7;")
+    _ = ptxt_ln("    shr.u32 %r_c, %r_sbi, 1;")
+    _ = ptxt_ln("    and.b32 %r_hi, %r_sbi, 1;")
+    _ = ptxt_ln("    shl.b32 %r_hi, %r_hi, 2;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_sb, 144;")
+    _ = ptxt_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    // Decode f16 d, f16 dmin via 16B-aligned b32 load
+    _ = ptxt_ln("    ld.global.b32 %r_ds, [%rd_wb];")
+    _ = ptxt_ln("    mov.b32 {%h_d, %h_dm}, %r_ds;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_d, %h_d;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dm, %h_dm;")
+    // Unpack 6-bit scale & min for sub-block `r_sbi` (0..7)
+    _ = ptxt_ln("    and.b32 %r_j, %r_sbi, 3;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_j;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_wb, %rd_off;")
+    _ = ptxt_ln("    ld.global.u8 %r_b0, [%rd_p + 4];")
+    _ = ptxt_ln("    ld.global.u8 %r_b1, [%rd_p + 8];")
+    _ = ptxt_ln("    ld.global.u8 %r_b2, [%rd_p + 12];")
+    _ = ptxt_ln("    setp.ge.u32 %p_hi4, %r_sbi, 4;")
+    _ = ptxt_ln("    and.b32 %r_sc, %r_b0, 63;")
+    _ = ptxt_ln("    and.b32 %r_mn, %r_b1, 63;")
+    _ = ptxt_ln("    @!%p_hi4 bra L_Q4K_SC_OK;")
+    _ = ptxt_ln("    and.b32 %r_t0, %r_b2, 15;")
+    _ = ptxt_ln("    shr.u32 %r_t1, %r_b0, 6;")
+    _ = ptxt_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxt_ln("    or.b32 %r_sc, %r_t0, %r_t1;")
+    _ = ptxt_ln("    shr.u32 %r_t0, %r_b2, 4;")
+    _ = ptxt_ln("    shr.u32 %r_t1, %r_b1, 6;")
+    _ = ptxt_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxt_ln("    or.b32 %r_mn, %r_t0, %r_t1;")
+    _ = ptxt_ln("L_Q4K_SC_OK:")
+    _ = ptxt_ln("    cvt.rn.f32.u32 %f_sc, %r_sc;")
+    _ = ptxt_ln("    cvt.rn.f32.u32 %f_mn, %r_mn;")
+    _ = ptxt_ln("    mul.f32 %f_sc, %f_d, %f_sc;")
+    _ = ptxt_ln("    mul.f32 %f_mn, %f_dm, %f_mn;")
+    // Load Q8_1 block header (d_x, s_x) for sub-block `r_sub`
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_sub, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxt_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    // 8x aligned u32 loads of qs[c*32 .. c*32+31] + 8x dp4a.s32.s32
+    _ = ptxt_ln("    shl.b32 %r_t0, %r_c, 5;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxt_ln("    add.u64 %rd_qs, %rd_wb, %rd_off;")
+    _ = ptxt_ln("    mov.b32 %r_dot, 0;")
+    let g: u32 = 0
+    loop {
+        if g >= 8 { break }
+        let qoff: u32 = 16 + (g << 2)
+        let xoff: u32 = 4 + (g << 2)
+        _ = ptxt_put("    ld.global.b32 %r_pk, [%rd_qs + "); _ = ptxt_emit_u32_dec(qoff); _ = ptxt_ln("];")
+        _ = ptxt_ln("    shr.u32 %r_qn, %r_pk, %r_hi;")
+        _ = ptxt_ln("    and.b32 %r_qn, %r_qn, 0x0f0f0f0f;")
+        _ = ptxt_put("    ld.global.b32 %r_xq, [%rd_xb + "); _ = ptxt_emit_u32_dec(xoff); _ = ptxt_ln("];")
+        _ = ptxt_ln("    dp4a.s32.s32 %r_dot, %r_qn, %r_xq, %r_dot;")
+        g = g + 1
+    }
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxt_ln("    mul.f32 %f_tmp, %f_sc, %f_dx;")
+    _ = ptxt_ln("    fma.rn.f32 %f_acc, %f_tmp, %f_dot, %f_acc;")
+    _ = ptxt_ln("    neg.f32 %f_mn, %f_mn;")
+    _ = ptxt_ln("    fma.rn.f32 %f_acc, %f_mn, %f_sx, %f_acc;")
+    _ = ptxt_ln("    add.u32 %r_sub, %r_sub, 32;")
+    _ = ptxt_ln("    bra L_Q4K_LOOP;")
+    _ = ptxt_ln("L_Q4K_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_acc", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_Q4K_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_acc;")
+    _ = ptxt_ln("L_Q4K_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 10. Kernel 7: `ptxt_q6_k_dp4a_gemv`
+//     Hardware dp4a.s32.s32 4-warps/CTA Q6_K (210B / 256, 2B-aligned!) GEMV!
+//     Alignment-safe u16 loads for ql/qh/d + exact cvt.f32.f16 subnormals +
+//     branchless 6-bit (0..63 -> -32..31) sign-shift + 8x dp4a.s32.s32!
+// ===========================================================================
+
+fn ptxt_emit_q6_k_dp4a_gemv() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Hardware dp4a.s32.s32 4-Warps/CTA Q6_K GEMV (u16-safe, exact f16)")
+    _ = ptxt_ln(".visible .entry ptxt_q6_k_dp4a_gemv(")
+    _ = ptxt_ln("    .param .u64 p_y,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x_q8,")
+    _ = ptxt_ln("    .param .u32 p_nsb,")
+    _ = ptxt_ln("    .param .u32 p_m,")
+    _ = ptxt_ln("    .param .u64 p_woff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nsb, %r_m, %r_tsub, %r_sub;")
+    _ = ptxt_ln("    .reg .b32 %r_sb, %r_sbi, %r_hi_i, %r_hnib, %r_b32, %r_qlsh, %r_qhsh, %r_t0, %r_t1;")
+    _ = ptxt_ln("    .reg .b32 %r_ql, %r_qh, %r_q6, %r_xq, %r_dot0, %r_dot1, %r_sum, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .s32 %rs_sc0, %rs_sc1;")
+    _ = ptxt_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_qlp, %rd_qhp, %rd_scp, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_acc, %f_dw, %f_dx, %f_sc, %f_sum, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nsb, [p_nsb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_emit_4warp_prologue("L_Q6K_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nsb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 210;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    shl.b32 %r_tsub, %r_nsb, 3;")
+    _ = ptxt_ln("    mov.f32 %f_acc, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_sub, %r_lane;")
+    _ = ptxt_ln("L_Q6K_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_sub, %r_tsub;")
+    _ = ptxt_ln("    @%p_done bra L_Q6K_RED;")
+    _ = ptxt_ln("    shr.u32 %r_sb, %r_sub, 3;")
+    _ = ptxt_ln("    and.b32 %r_sbi, %r_sub, 7;")
+    // half_i = sbi >> 2; hi_nib = (sbi >> 1) & 1; blk32 = sbi & 1
+    _ = ptxt_ln("    shr.u32 %r_hi_i, %r_sbi, 2;")
+    _ = ptxt_ln("    shr.u32 %r_hnib, %r_sbi, 1;")
+    _ = ptxt_ln("    and.b32 %r_hnib, %r_hnib, 1;")
+    _ = ptxt_ln("    and.b32 %r_b32, %r_sbi, 1;")
+    _ = ptxt_ln("    shl.b32 %r_qlsh, %r_hnib, 2;")
+    _ = ptxt_ln("    shl.b32 %r_qhsh, %r_b32, 1;")
+    _ = ptxt_ln("    add.u32 %r_qhsh, %r_qhsh, %r_qlsh;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_sb, 210;")
+    _ = ptxt_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    // Exact hardware f16 scale (handles subnormals cleanly!)
+    _ = ptxt_ln("    ld.global.u16 %h_dw, [%rd_wb + 208];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    // Q8_1 scale d_x
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_sub, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    // Pointers to ql[(half_i<<6)+(blk32<<5)], qh[128+(half_i<<5)], scales[192+(sbi<<1)]
+    _ = ptxt_ln("    shl.b32 %r_t0, %r_hi_i, 6;")
+    _ = ptxt_ln("    shl.b32 %r_t1, %r_b32, 5;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxt_ln("    add.u64 %rd_qlp, %rd_wb, %rd_off;")
+    _ = ptxt_ln("    shl.b32 %r_t0, %r_hi_i, 5;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_t0, 128;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxt_ln("    add.u64 %rd_qhp, %rd_wb, %rd_off;")
+    _ = ptxt_ln("    shl.b32 %r_t0, %r_sbi, 1;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_t0, 192;")
+    _ = ptxt_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxt_ln("    add.u64 %rd_scp, %rd_wb, %rd_off;")
+    _ = ptxt_ln("    ld.global.s8 %rs_sc0, [%rd_scp];")
+    _ = ptxt_ln("    ld.global.s8 %rs_sc1, [%rd_scp + 1];")
+    _ = ptxt_ln("    mov.b32 %r_dot0, 0;")
+    _ = ptxt_ln("    mov.b32 %r_dot1, 0;")
+    let g: u32 = 0
+    loop {
+        if g >= 8 { break }
+        let goff: u32 = g << 2
+        let xoff: u32 = 4 + goff
+        let rdot: u64 = if g < 4 { "%r_dot0" } else { "%r_dot1" }
+        _ = ptxt_emit_ld_u16_pair("%r_ql", "%h0", "%h1", "%rd_qlp", goff)
+        _ = ptxt_ln("    shr.u32 %r_ql, %r_ql, %r_qlsh;")
+        _ = ptxt_ln("    and.b32 %r_ql, %r_ql, 0x0f0f0f0f;")
+        _ = ptxt_emit_ld_u16_pair("%r_qh", "%h0", "%h1", "%rd_qhp", goff)
+        _ = ptxt_ln("    shr.u32 %r_qh, %r_qh, %r_qhsh;")
+        _ = ptxt_ln("    and.b32 %r_qh, %r_qh, 0x03030303;")
+        _ = ptxt_ln("    shl.b32 %r_qh, %r_qh, 4;")
+        _ = ptxt_ln("    or.b32 %r_q6, %r_ql, %r_qh;")
+        // Branchless packed 6-bit (0..63) -> signed int8 (-32..31) with zero borrow!
+        _ = ptxt_ln("    not.b32 %r_t0, %r_q6;")
+        _ = ptxt_ln("    and.b32 %r_t0, %r_t0, 0x20202020;")
+        _ = ptxt_ln("    shl.b32 %r_t1, %r_t0, 1;")
+        _ = ptxt_ln("    or.b32 %r_t0, %r_t0, %r_t1;")
+        _ = ptxt_ln("    shl.b32 %r_t1, %r_t1, 1;")
+        _ = ptxt_ln("    or.b32 %r_t0, %r_t0, %r_t1;")
+        _ = ptxt_ln("    and.b32 %r_q6, %r_q6, 0x1f1f1f1f;")
+        _ = ptxt_ln("    or.b32 %r_q6, %r_q6, %r_t0;")
+        _ = ptxt_put("    ld.global.b32 %r_xq, [%rd_xb + "); _ = ptxt_emit_u32_dec(xoff); _ = ptxt_ln("];")
+        _ = ptxt_put("    dp4a.s32.s32 "); _ = ptxt_put(rdot); _ = ptxt_put(", %r_q6, %r_xq, "); _ = ptxt_put(rdot); _ = ptxt_ln(";")
+        g = g + 1
+    }
+    _ = ptxt_ln("    mul.lo.s32 %r_sum, %rs_sc0, %r_dot0;")
+    _ = ptxt_ln("    mad.lo.s32 %r_sum, %rs_sc1, %r_dot1, %r_sum;")
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_sum, %r_sum;")
+    _ = ptxt_ln("    mul.f32 %f_sc, %f_dw, %f_dx;")
+    _ = ptxt_ln("    fma.rn.f32 %f_acc, %f_sc, %f_sum, %f_acc;")
+    _ = ptxt_ln("    add.u32 %r_sub, %r_sub, 32;")
+    _ = ptxt_ln("    bra L_Q6K_LOOP;")
+    _ = ptxt_ln("L_Q6K_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_acc", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_Q6K_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_acc;")
+    _ = ptxt_ln("L_Q6K_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 11. Kernels 8 & 9: `ptxt_q4_0_dp4a_gemm4` & `ptxt_q8_0_dp4a_gemm4`
+//     4-Token Weight-Reusing dp4a.s32.s32 GEMM4 (loads weight block ONCE,
+//     runs 32x dp4a across all 4 Q8_1 token vectors in registers!)
+// ===========================================================================
+
+fn ptxt_emit_q4_0_dp4a_gemm4() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("4-Token Weight-Reusing Q4_0 dp4a.s32.s32 GEMM4 (32x dp4a/blk)")
+    _ = ptxt_ln(".visible .entry ptxt_q4_0_dp4a_gemm4(")
+    _ = ptxt_ln("    .param .u64 p_y4,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x4_q8,")
+    _ = ptxt_ln("    .param .u32 p_nb,")
+    _ = ptxt_ln("    .param .u32 p_m,")
+    _ = ptxt_ln("    .param .u64 p_woff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx, %h_sx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nb, %r_m, %r_b;")
+    _ = ptxt_ln("    .reg .b32 %r_ds, %r_pk, %r_ql, %r_qh, %r_x0, %r_x1, %r_d0, %r_d1, %r_d2, %r_d3, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_xstr, %rd_xb0, %rd_xb1, %rd_xb2, %rd_xb3, %rd_ystr, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_a0, %f_a1, %f_a2, %f_a3, %f_dw, %f_dx, %f_sx, %f_dot, %f_blk, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_y, [p_y4];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x4_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nb, [p_nb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_emit_4warp_prologue("L_G4Q4_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 18;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_xstr, %r_nb, 36;")
+    _ = ptxt_ln("    mov.f32 %f_a0, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_a1, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_a2, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_a3, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxt_ln("L_G4Q4_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_done bra L_G4Q4_RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 18;")
+    _ = ptxt_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb0, %rd_x, %rd_off;")
+    _ = ptxt_ln("    add.u64 %rd_xb1, %rd_xb0, %rd_xstr;")
+    _ = ptxt_ln("    add.u64 %rd_xb2, %rd_xb1, %rd_xstr;")
+    _ = ptxt_ln("    add.u64 %rd_xb3, %rd_xb2, %rd_xstr;")
+    _ = ptxt_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxt_ln("    mov.b32 %r_d0, 0;")
+    _ = ptxt_ln("    mov.b32 %r_d1, 0;")
+    _ = ptxt_ln("    mov.b32 %r_d2, 0;")
+    _ = ptxt_ln("    mov.b32 %r_d3, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 4 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xlo: u32 = 4 + (j << 2)
+        let xhi: u32 = 20 + (j << 2)
+        // Load Q4_0 weights ONCE -> reuse across all 4 tokens!
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb", woff)
+        _ = ptxt_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxt_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxt_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        let t: u32 = 0
+        loop {
+            if t >= 4 { break }
+            let xb: u64 = if t == 0 { "%rd_xb0" } else if t == 1 { "%rd_xb1" } else if t == 2 { "%rd_xb2" } else { "%rd_xb3" }
+            let rd: u64 = if t == 0 { "%r_d0" } else if t == 1 { "%r_d1" } else if t == 2 { "%r_d2" } else { "%r_d3" }
+            _ = ptxt_put("    ld.global.b32 %r_x0, ["); _ = ptxt_put(xb); _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(xlo); _ = ptxt_ln("];")
+            _ = ptxt_put("    ld.global.b32 %r_x1, ["); _ = ptxt_put(xb); _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(xhi); _ = ptxt_ln("];")
+            _ = ptxt_put("    dp4a.s32.s32 "); _ = ptxt_put(rd); _ = ptxt_put(", %r_ql, %r_x0, "); _ = ptxt_put(rd); _ = ptxt_ln(";")
+            _ = ptxt_put("    dp4a.s32.s32 "); _ = ptxt_put(rd); _ = ptxt_put(", %r_qh, %r_x1, "); _ = ptxt_put(rd); _ = ptxt_ln(";")
+            t = t + 1
+        }
+        j = j + 1
+    }
+    // Accumulate 4 tokens with exact -8 * s_x compensation
+    let tk: u32 = 0
+    loop {
+        if tk >= 4 { break }
+        let xb: u64 = if tk == 0 { "%rd_xb0" } else if tk == 1 { "%rd_xb1" } else if tk == 2 { "%rd_xb2" } else { "%rd_xb3" }
+        let rd: u64 = if tk == 0 { "%r_d0" } else if tk == 1 { "%r_d1" } else if tk == 2 { "%r_d2" } else { "%r_d3" }
+        let fa: u64 = if tk == 0 { "%f_a0" } else if tk == 1 { "%f_a1" } else if tk == 2 { "%f_a2" } else { "%f_a3" }
+        _ = ptxt_put("    ld.global.b32 %r_ds, ["); _ = ptxt_put(xb); _ = ptxt_ln("];")
+        _ = ptxt_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+        _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+        _ = ptxt_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+        _ = ptxt_put("    cvt.rn.f32.s32 %f_dot, "); _ = ptxt_put(rd); _ = ptxt_ln(";")
+        _ = ptxt_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+        _ = ptxt_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+        _ = ptxt_put("    fma.rn.f32 "); _ = ptxt_put(fa); _ = ptxt_put(", %f_dw, %f_blk, "); _ = ptxt_put(fa); _ = ptxt_ln(";")
+        tk = tk + 1
+    }
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxt_ln("    bra L_G4Q4_LOOP;")
+    _ = ptxt_ln("L_G4Q4_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_a0", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_a1", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_a2", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_a3", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_G4Q4_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_ystr, %r_m, 4;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a0;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a1;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a2;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a3;")
+    _ = ptxt_ln("L_G4Q4_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+fn ptxt_emit_q8_0_dp4a_gemm4() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("4-Token Weight-Reusing Q8_0 dp4a.s32.s32 GEMM4 (32x dp4a/blk)")
+    _ = ptxt_ln(".visible .entry ptxt_q8_0_dp4a_gemm4(")
+    _ = ptxt_ln("    .param .u64 p_y4,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x4_q8,")
+    _ = ptxt_ln("    .param .u32 p_nb,")
+    _ = ptxt_ln("    .param .u32 p_m,")
+    _ = ptxt_ln("    .param .u64 p_woff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nb, %r_m, %r_b;")
+    _ = ptxt_ln("    .reg .b32 %r_pk, %r_x0, %r_d0, %r_d1, %r_d2, %r_d3, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_xstr, %rd_xb0, %rd_xb1, %rd_xb2, %rd_xb3, %rd_ystr, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_a0, %f_a1, %f_a2, %f_a3, %f_dw, %f_dx, %f_sc, %f_dot, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_y, [p_y4];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x4_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nb, [p_nb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxt_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxt_emit_4warp_prologue("L_G4Q8_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 34;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxt_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_xstr, %r_nb, 36;")
+    _ = ptxt_ln("    mov.f32 %f_a0, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_a1, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_a2, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_a3, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxt_ln("L_G4Q8_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_done bra L_G4Q8_RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 34;")
+    _ = ptxt_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb0, %rd_x, %rd_off;")
+    _ = ptxt_ln("    add.u64 %rd_xb1, %rd_xb0, %rd_xstr;")
+    _ = ptxt_ln("    add.u64 %rd_xb2, %rd_xb1, %rd_xstr;")
+    _ = ptxt_ln("    add.u64 %rd_xb3, %rd_xb2, %rd_xstr;")
+    _ = ptxt_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxt_ln("    mov.b32 %r_d0, 0;")
+    _ = ptxt_ln("    mov.b32 %r_d1, 0;")
+    _ = ptxt_ln("    mov.b32 %r_d2, 0;")
+    _ = ptxt_ln("    mov.b32 %r_d3, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 8 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xoff: u32 = 4 + (j << 2)
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb", woff)
+        let t: u32 = 0
+        loop {
+            if t >= 4 { break }
+            let xb: u64 = if t == 0 { "%rd_xb0" } else if t == 1 { "%rd_xb1" } else if t == 2 { "%rd_xb2" } else { "%rd_xb3" }
+            let rd: u64 = if t == 0 { "%r_d0" } else if t == 1 { "%r_d1" } else if t == 2 { "%r_d2" } else { "%r_d3" }
+            _ = ptxt_put("    ld.global.b32 %r_x0, ["); _ = ptxt_put(xb); _ = ptxt_put(" + "); _ = ptxt_emit_u32_dec(xoff); _ = ptxt_ln("];")
+            _ = ptxt_put("    dp4a.s32.s32 "); _ = ptxt_put(rd); _ = ptxt_put(", %r_pk, %r_x0, "); _ = ptxt_put(rd); _ = ptxt_ln(";")
+            t = t + 1
+        }
+        j = j + 1
+    }
+    let tk: u32 = 0
+    loop {
+        if tk >= 4 { break }
+        let xb: u64 = if tk == 0 { "%rd_xb0" } else if tk == 1 { "%rd_xb1" } else if tk == 2 { "%rd_xb2" } else { "%rd_xb3" }
+        let rd: u64 = if tk == 0 { "%r_d0" } else if tk == 1 { "%r_d1" } else if tk == 2 { "%r_d2" } else { "%r_d3" }
+        let fa: u64 = if tk == 0 { "%f_a0" } else if tk == 1 { "%f_a1" } else if tk == 2 { "%f_a2" } else { "%f_a3" }
+        _ = ptxt_put("    ld.global.u16 %h_dx, ["); _ = ptxt_put(xb); _ = ptxt_ln("];")
+        _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+        _ = ptxt_put("    cvt.rn.f32.s32 %f_dot, "); _ = ptxt_put(rd); _ = ptxt_ln(";")
+        _ = ptxt_ln("    mul.f32 %f_sc, %f_dw, %f_dx;")
+        _ = ptxt_put("    fma.rn.f32 "); _ = ptxt_put(fa); _ = ptxt_put(", %f_sc, %f_dot, "); _ = ptxt_put(fa); _ = ptxt_ln(";")
+        tk = tk + 1
+    }
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxt_ln("    bra L_G4Q8_LOOP;")
+    _ = ptxt_ln("L_G4Q8_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_a0", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_a1", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_a2", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_a3", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_G4Q8_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_ystr, %r_m, 4;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a0;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a1;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a2;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_a3;")
+    _ = ptxt_ln("L_G4Q8_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 12. Kernels 10 & 11: Fused FFN Gate + Up + SwiGLU (`Q4_0` & `Q8_0` `dp4a`)
+//     Zero intermediate gate/up VRAM traffic! Reads Q8_1 activations ONCE!
+// ===========================================================================
+
+fn ptxt_emit_ffn_gus_q4_dp4a() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Fused FFN Gate + Up + SwiGLU (Q4_0 dp4a.s32.s32, 0 smem)")
+    _ = ptxt_ln(".visible .entry ptxt_ffn_gate_up_swiglu_q4_dp4a(")
+    _ = ptxt_ln("    .param .u64 p_out,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x_q8,")
+    _ = ptxt_ln("    .param .u32 p_nb,")
+    _ = ptxt_ln("    .param .u32 p_hdim,")
+    _ = ptxt_ln("    .param .u64 p_wg_off,")
+    _ = ptxt_ln("    .param .u64 p_wu_off")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h0, %h1, %h_dg, %h_du, %h_dx, %h_sx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nb, %r_m, %r_b;")
+    _ = ptxt_ln("    .reg .b32 %r_ds, %r_pk, %r_ql, %r_qh, %r_x0, %r_x1, %r_dotg, %r_dotu, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_out, %rd_w, %rd_x, %rd_wgo, %rd_wuo, %rd_rg, %rd_ru, %rd_bg, %rd_bu, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_ag, %f_au, %f_dg, %f_du, %f_dx, %f_sx, %f_dot, %f_blk, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_out, [p_out];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nb, [p_nb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_hdim];")
+    _ = ptxt_ln("    ld.param.u64 %rd_wgo, [p_wg_off];")
+    _ = ptxt_ln("    ld.param.u64 %rd_wuo, [p_wu_off];")
+    _ = ptxt_emit_4warp_prologue("L_FG4_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 18;")
+    _ = ptxt_ln("    add.u64 %rd_rg, %rd_w, %rd_wgo;")
+    _ = ptxt_ln("    add.u64 %rd_rg, %rd_rg, %rd_off;")
+    _ = ptxt_ln("    add.u64 %rd_ru, %rd_w, %rd_wuo;")
+    _ = ptxt_ln("    add.u64 %rd_ru, %rd_ru, %rd_off;")
+    _ = ptxt_ln("    mov.f32 %f_ag, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_au, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxt_ln("L_FG4_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_done bra L_FG4_RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 18;")
+    _ = ptxt_ln("    add.u64 %rd_bg, %rd_rg, %rd_off;")
+    _ = ptxt_ln("    add.u64 %rd_bu, %rd_ru, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.u16 %h_dg, [%rd_bg];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dg, %h_dg;")
+    _ = ptxt_ln("    ld.global.u16 %h_du, [%rd_bu];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_du, %h_du;")
+    _ = ptxt_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxt_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxt_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    _ = ptxt_ln("    mov.b32 %r_dotg, 0;")
+    _ = ptxt_ln("    mov.b32 %r_dotu, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 4 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xlo: u32 = 4 + (j << 2)
+        let xhi: u32 = 20 + (j << 2)
+        // Load Q8_1 activation pair ONCE -> reuse for gate & up!
+        _ = ptxt_put("    ld.global.b32 %r_x0, [%rd_xb + "); _ = ptxt_emit_u32_dec(xlo); _ = ptxt_ln("];")
+        _ = ptxt_put("    ld.global.b32 %r_x1, [%rd_xb + "); _ = ptxt_emit_u32_dec(xhi); _ = ptxt_ln("];")
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_bg", woff)
+        _ = ptxt_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxt_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxt_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        _ = ptxt_ln("    dp4a.s32.s32 %r_dotg, %r_ql, %r_x0, %r_dotg;")
+        _ = ptxt_ln("    dp4a.s32.s32 %r_dotg, %r_qh, %r_x1, %r_dotg;")
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_bu", woff)
+        _ = ptxt_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxt_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxt_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        _ = ptxt_ln("    dp4a.s32.s32 %r_dotu, %r_ql, %r_x0, %r_dotu;")
+        _ = ptxt_ln("    dp4a.s32.s32 %r_dotu, %r_qh, %r_x1, %r_dotu;")
+        j = j + 1
+    }
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_dot, %r_dotg;")
+    _ = ptxt_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+    _ = ptxt_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+    _ = ptxt_ln("    fma.rn.f32 %f_ag, %f_dg, %f_blk, %f_ag;")
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_dot, %r_dotu;")
+    _ = ptxt_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+    _ = ptxt_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+    _ = ptxt_ln("    fma.rn.f32 %f_au, %f_du, %f_blk, %f_au;")
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxt_ln("    bra L_FG4_LOOP;")
+    _ = ptxt_ln("L_FG4_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_ag", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_au", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_FG4_EXIT;")
+    _ = ptxt_emit_silu_mul("%f_ag", "%f_au", "%f_tmp")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_out, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_ag;")
+    _ = ptxt_ln("L_FG4_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+fn ptxt_emit_ffn_gus_q8_dp4a() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Fused FFN Gate + Up + SwiGLU (Q8_0 dp4a.s32.s32, 0 smem)")
+    _ = ptxt_ln(".visible .entry ptxt_ffn_gate_up_swiglu_q8_dp4a(")
+    _ = ptxt_ln("    .param .u64 p_out,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_x_q8,")
+    _ = ptxt_ln("    .param .u32 p_nb,")
+    _ = ptxt_ln("    .param .u32 p_hdim,")
+    _ = ptxt_ln("    .param .u64 p_wg_off,")
+    _ = ptxt_ln("    .param .u64 p_wu_off")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxt_ln("    .reg .b16 %h0, %h1, %h_dg, %h_du, %h_dx;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_nb, %r_m, %r_b;")
+    _ = ptxt_ln("    .reg .b32 %r_pk, %r_x0, %r_dotg, %r_dotu, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_out, %rd_w, %rd_x, %rd_wgo, %rd_wuo, %rd_rg, %rd_ru, %rd_bg, %rd_bu, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_ag, %f_au, %f_dg, %f_du, %f_dx, %f_sc, %f_dot, %f_tmp;")
+    _ = ptxt_ln("    ld.param.u64 %rd_out, [p_out];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxt_ln("    ld.param.u32 %r_nb, [p_nb];")
+    _ = ptxt_ln("    ld.param.u32 %r_m, [p_hdim];")
+    _ = ptxt_ln("    ld.param.u64 %rd_wgo, [p_wg_off];")
+    _ = ptxt_ln("    ld.param.u64 %rd_wuo, [p_wu_off];")
+    _ = ptxt_emit_4warp_prologue("L_FG8_EXIT")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxt_ln("    mul.lo.u64 %rd_off, %rd_off, 34;")
+    _ = ptxt_ln("    add.u64 %rd_rg, %rd_w, %rd_wgo;")
+    _ = ptxt_ln("    add.u64 %rd_rg, %rd_rg, %rd_off;")
+    _ = ptxt_ln("    add.u64 %rd_ru, %rd_w, %rd_wuo;")
+    _ = ptxt_ln("    add.u64 %rd_ru, %rd_ru, %rd_off;")
+    _ = ptxt_ln("    mov.f32 %f_ag, 0f00000000;")
+    _ = ptxt_ln("    mov.f32 %f_au, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxt_ln("L_FG8_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxt_ln("    @%p_done bra L_FG8_RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 34;")
+    _ = ptxt_ln("    add.u64 %rd_bg, %rd_rg, %rd_off;")
+    _ = ptxt_ln("    add.u64 %rd_bu, %rd_ru, %rd_off;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxt_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.u16 %h_dg, [%rd_bg];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dg, %h_dg;")
+    _ = ptxt_ln("    ld.global.u16 %h_du, [%rd_bu];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_du, %h_du;")
+    _ = ptxt_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxt_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxt_ln("    mov.b32 %r_dotg, 0;")
+    _ = ptxt_ln("    mov.b32 %r_dotu, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 8 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xoff: u32 = 4 + (j << 2)
+        _ = ptxt_put("    ld.global.b32 %r_x0, [%rd_xb + "); _ = ptxt_emit_u32_dec(xoff); _ = ptxt_ln("];")
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_bg", woff)
+        _ = ptxt_ln("    dp4a.s32.s32 %r_dotg, %r_pk, %r_x0, %r_dotg;")
+        _ = ptxt_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_bu", woff)
+        _ = ptxt_ln("    dp4a.s32.s32 %r_dotu, %r_pk, %r_x0, %r_dotu;")
+        j = j + 1
+    }
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_dot, %r_dotg;")
+    _ = ptxt_ln("    mul.f32 %f_sc, %f_dg, %f_dx;")
+    _ = ptxt_ln("    fma.rn.f32 %f_ag, %f_sc, %f_dot, %f_ag;")
+    _ = ptxt_ln("    cvt.rn.f32.s32 %f_dot, %r_dotu;")
+    _ = ptxt_ln("    mul.f32 %f_sc, %f_du, %f_dx;")
+    _ = ptxt_ln("    fma.rn.f32 %f_au, %f_sc, %f_dot, %f_au;")
+    _ = ptxt_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxt_ln("    bra L_FG8_LOOP;")
+    _ = ptxt_ln("L_FG8_RED:")
+    _ = ptxt_emit_warp_sum_f32("%f_ag", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_emit_warp_sum_f32("%f_au", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_FG8_EXIT;")
+    _ = ptxt_emit_silu_mul("%f_ag", "%f_au", "%f_tmp")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_out, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_ag;")
+    _ = ptxt_ln("L_FG8_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 13. Kernel 12: `ptxt_rope_kv_scatter`
+//     Fused optional QKV Bias + NeoX(0)/Interleaved(1) RoPE + PagedKV scatter!
+//     Matches `ptxm_qkv_bias_rope_kv` ABI 1-to-1! Grid=(1,n_heads,1), Block=64.
+// ===========================================================================
+
+fn ptxt_emit_rope_kv_scatter() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Fused QKV Bias + NeoX/Interleaved RoPE + PagedKV Scatter")
+    _ = ptxt_ln(".visible .entry ptxt_rope_kv_scatter(")
+    _ = ptxt_ln("    .param .u64 p_q,")
+    _ = ptxt_ln("    .param .u64 p_k,")
+    _ = ptxt_ln("    .param .u64 p_v,")
+    _ = ptxt_ln("    .param .u64 p_w,")
+    _ = ptxt_ln("    .param .u64 p_rope,")
+    _ = ptxt_ln("    .param .u64 p_kc,")
+    _ = ptxt_ln("    .param .u64 p_vc,")
+    _ = ptxt_ln("    .param .u64 p_bt,")
+    _ = ptxt_ln("    .param .u32 p_bq,")
+    _ = ptxt_ln("    .param .u32 p_bk,")
+    _ = ptxt_ln("    .param .u32 p_bv,")
+    _ = ptxt_ln("    .param .u32 p_cfg,")
+    _ = ptxt_ln("    .param .u32 p_pos,")
+    _ = ptxt_ln("    .param .u32 p_sbase,")
+    _ = ptxt_ln("    .param .u64 p_layoff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .reg .pred %p_done, %p_bq, %p_bk, %p_bv, %p_kv;")
+    _ = ptxt_ln("    .reg .b32 %r_h, %r_tid, %r_nt, %r_cfg, %r_hd, %r_nkv, %r_mode, %r_half, %r_pos, %r_sbase;")
+    _ = ptxt_ln("    .reg .b32 %r_bq, %r_bk, %r_bv, %r_lblk, %r_slot, %r_pblk, %r_d, %r_tidx, %r_d0, %r_d1, %r_i0, %r_i1, %r_t0;")
+    _ = ptxt_ln("    .reg .b64 %rd_q, %rd_k, %rd_v, %rd_w, %rd_rp, %rd_kc, %rd_vc, %rd_bt, %rd_lo, %rd_kvb, %rd_o0, %rd_o1, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_cs, %f_sn, %f_x0, %f_x1, %f_b0, %f_b1, %f_r0, %f_r1;")
+    _ = ptxt_ln("    ld.param.u64 %rd_q, [p_q];")
+    _ = ptxt_ln("    ld.param.u64 %rd_k, [p_k];")
+    _ = ptxt_ln("    ld.param.u64 %rd_v, [p_v];")
+    _ = ptxt_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxt_ln("    ld.param.u64 %rd_rp, [p_rope];")
+    _ = ptxt_ln("    ld.param.u64 %rd_kc, [p_kc];")
+    _ = ptxt_ln("    ld.param.u64 %rd_vc, [p_vc];")
+    _ = ptxt_ln("    ld.param.u64 %rd_bt, [p_bt];")
+    _ = ptxt_ln("    ld.param.u32 %r_bq, [p_bq];")
+    _ = ptxt_ln("    ld.param.u32 %r_bk, [p_bk];")
+    _ = ptxt_ln("    ld.param.u32 %r_bv, [p_bv];")
+    _ = ptxt_ln("    ld.param.u32 %r_cfg, [p_cfg];")
+    _ = ptxt_ln("    ld.param.u32 %r_pos, [p_pos];")
+    _ = ptxt_ln("    ld.param.u32 %r_sbase, [p_sbase];")
+    _ = ptxt_ln("    ld.param.u64 %rd_lo, [p_layoff];")
+    _ = ptxt_ln("    mov.u32 %r_h, %ctaid.y;")
+    _ = ptxt_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxt_ln("    mov.u32 %r_nt, %ntid.x;")
+    _ = ptxt_ln("    and.b32 %r_hd, %r_cfg, 1023;")
+    _ = ptxt_ln("    shr.u32 %r_nkv, %r_cfg, 10;")
+    _ = ptxt_ln("    and.b32 %r_nkv, %r_nkv, 1023;")
+    _ = ptxt_ln("    shr.u32 %r_mode, %r_cfg, 20;")
+    _ = ptxt_ln("    and.b32 %r_mode, %r_mode, 1;")
+    _ = ptxt_ln("    shr.u32 %r_half, %r_hd, 1;")
+    _ = ptxt_ln("    shr.u32 %r_lblk, %r_pos, 4;")
+    _ = ptxt_ln("    and.b32 %r_slot, %r_pos, 15;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_o0, %r_lblk, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_bt, %rd_o0;")
+    _ = ptxt_ln("    ld.global.u32 %r_pblk, [%rd_p];")
+    _ = ptxt_ln("    setp.ne.u32 %p_bq, %r_bq, 0xffffffff;")
+    _ = ptxt_ln("    setp.ne.u32 %p_bk, %r_bk, 0xffffffff;")
+    _ = ptxt_ln("    setp.ne.u32 %p_bv, %r_bv, 0xffffffff;")
+    _ = ptxt_ln("    setp.lt.u32 %p_kv, %r_h, %r_nkv;")
+    // Precompute kv_dst_base (in f32 elements) for this head
+    _ = ptxt_ln("    mad.lo.u32 %r_t0, %r_pblk, %r_nkv, %r_h;")
+    _ = ptxt_ln("    shl.b32 %r_t0, %r_t0, 4;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_t0, %r_slot;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_kvb, %r_t0, %r_hd;")
+    _ = ptxt_ln("    add.u64 %rd_kvb, %rd_lo, %rd_kvb;")
+    _ = ptxt_ln("    shl.b64 %rd_kvb, %rd_kvb, 2;")
+    _ = ptxt_ln("    mov.b32 %r_d, %r_tid;")
+    _ = ptxt_ln("L_RK_LOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_d, %r_half;")
+    _ = ptxt_ln("    @%p_done bra L_RK_EXIT;")
+    _ = ptxt_ln("    mad.lo.u32 %r_tidx, %r_pos, %r_half, %r_d;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_o0, %r_tidx, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_rp, %rd_o0;")
+    _ = ptxt_ln("    ld.global.f32 %f_cs, [%rd_p];")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_sbase, %r_tidx;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_o0, %r_t0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_rp, %rd_o0;")
+    _ = ptxt_ln("    ld.global.f32 %f_sn, [%rd_p];")
+    // d0 = d + mode*d; d1 = d0 + half - mode*(half-1)
+    _ = ptxt_ln("    mad.lo.u32 %r_d0, %r_mode, %r_d, %r_d;")
+    _ = ptxt_ln("    sub.u32 %r_t0, %r_half, 1;")
+    _ = ptxt_ln("    mul.lo.u32 %r_t0, %r_mode, %r_t0;")
+    _ = ptxt_ln("    add.u32 %r_d1, %r_d0, %r_half;")
+    _ = ptxt_ln("    sub.u32 %r_d1, %r_d1, %r_t0;")
+    _ = ptxt_ln("    mad.lo.u32 %r_i0, %r_h, %r_hd, %r_d0;")
+    _ = ptxt_ln("    mad.lo.u32 %r_i1, %r_h, %r_hd, %r_d1;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_o0, %r_i0, 4;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_o1, %r_i1, 4;")
+    // Q bias + RoPE
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_q, %rd_o0;")
+    _ = ptxt_ln("    ld.global.f32 %f_x0, [%rd_p];")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_q, %rd_o1;")
+    _ = ptxt_ln("    ld.global.f32 %f_x1, [%rd_p];")
+    _ = ptxt_ln("    @!%p_bq bra L_RK_QROT;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_bq, %r_i0;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_t0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_p;")
+    _ = ptxt_ln("    ld.global.f32 %f_b0, [%rd_p];")
+    _ = ptxt_ln("    add.f32 %f_x0, %f_x0, %f_b0;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_bq, %r_i1;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_t0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_p;")
+    _ = ptxt_ln("    ld.global.f32 %f_b1, [%rd_p];")
+    _ = ptxt_ln("    add.f32 %f_x1, %f_x1, %f_b1;")
+    _ = ptxt_ln("L_RK_QROT:")
+    _ = ptxt_ln("    mul.f32 %f_r0, %f_x0, %f_cs;")
+    _ = ptxt_ln("    neg.f32 %f_b0, %f_x1;")
+    _ = ptxt_ln("    fma.rn.f32 %f_r0, %f_b0, %f_sn, %f_r0;")
+    _ = ptxt_ln("    mul.f32 %f_r1, %f_x0, %f_sn;")
+    _ = ptxt_ln("    fma.rn.f32 %f_r1, %f_x1, %f_cs, %f_r1;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_q, %rd_o0;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_r0;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_q, %rd_o1;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_r1;")
+    // K & V bias + K RoPE + PagedKV scatter (if h < n_kv)
+    _ = ptxt_ln("    @!%p_kv bra L_RK_NEXT;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_k, %rd_o0;")
+    _ = ptxt_ln("    ld.global.f32 %f_x0, [%rd_p];")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_k, %rd_o1;")
+    _ = ptxt_ln("    ld.global.f32 %f_x1, [%rd_p];")
+    _ = ptxt_ln("    @!%p_bk bra L_RK_KROT;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_bk, %r_i0;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_t0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_p;")
+    _ = ptxt_ln("    ld.global.f32 %f_b0, [%rd_p];")
+    _ = ptxt_ln("    add.f32 %f_x0, %f_x0, %f_b0;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_bk, %r_i1;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_t0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_p;")
+    _ = ptxt_ln("    ld.global.f32 %f_b1, [%rd_p];")
+    _ = ptxt_ln("    add.f32 %f_x1, %f_x1, %f_b1;")
+    _ = ptxt_ln("L_RK_KROT:")
+    _ = ptxt_ln("    mul.f32 %f_r0, %f_x0, %f_cs;")
+    _ = ptxt_ln("    neg.f32 %f_b0, %f_x1;")
+    _ = ptxt_ln("    fma.rn.f32 %f_r0, %f_b0, %f_sn, %f_r0;")
+    _ = ptxt_ln("    mul.f32 %f_r1, %f_x0, %f_sn;")
+    _ = ptxt_ln("    fma.rn.f32 %f_r1, %f_x1, %f_cs, %f_r1;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_d0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_kvb, %rd_p;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_kc, %rd_p;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_r0;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_d1, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_kvb, %rd_p;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_kc, %rd_p;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_r1;")
+    // V bias + scatter
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_v, %rd_o0;")
+    _ = ptxt_ln("    ld.global.f32 %f_x0, [%rd_p];")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_v, %rd_o1;")
+    _ = ptxt_ln("    ld.global.f32 %f_x1, [%rd_p];")
+    _ = ptxt_ln("    @!%p_bv bra L_RK_VST;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_bv, %r_i0;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_t0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_p;")
+    _ = ptxt_ln("    ld.global.f32 %f_b0, [%rd_p];")
+    _ = ptxt_ln("    add.f32 %f_x0, %f_x0, %f_b0;")
+    _ = ptxt_ln("    add.u32 %r_t0, %r_bv, %r_i1;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_t0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_w, %rd_p;")
+    _ = ptxt_ln("    ld.global.f32 %f_b1, [%rd_p];")
+    _ = ptxt_ln("    add.f32 %f_x1, %f_x1, %f_b1;")
+    _ = ptxt_ln("L_RK_VST:")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_d0, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_kvb, %rd_p;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_vc, %rd_p;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_x0;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_p, %r_d1, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_kvb, %rd_p;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_vc, %rd_p;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_x1;")
+    _ = ptxt_ln("L_RK_NEXT:")
+    _ = ptxt_ln("    add.u32 %r_d, %r_d, %r_nt;")
+    _ = ptxt_ln("    bra L_RK_LOOP;")
+    _ = ptxt_ln("L_RK_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 14. Kernel 13: `ptxt_flash_paged_attn`
+//     1-Warp-per-Head (32 threads, ZERO bar.sync!) Online-Softmax GQA Flash
+//     PagedAttention supporting head_dim <= 256 AND KV-page bounding-box
+//     visibility culling (sink-first + recent-2nd + interior-last)!
+//     Grid = (n_heads, 1, 1), Block = (32, 1, 1)
+// ===========================================================================
+
+fn ptxt_emit_flash_paged_attn() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("1-Warp/Head Online-Softmax GQA Flash PagedAttention (0 bar.sync)")
+    _ = ptxt_ln(".visible .entry ptxt_flash_paged_attn(")
+    _ = ptxt_ln("    .param .u64 p_out,")
+    _ = ptxt_ln("    .param .u64 p_q,")
+    _ = ptxt_ln("    .param .u64 p_kc,")
+    _ = ptxt_ln("    .param .u64 p_vc,")
+    _ = ptxt_ln("    .param .u64 p_bt,")
+    _ = ptxt_ln("    .param .u64 p_sum,")
+    _ = ptxt_ln("    .param .u32 p_nh,")
+    _ = ptxt_ln("    .param .u32 p_nkv,")
+    _ = ptxt_ln("    .param .u32 p_hd,")
+    _ = ptxt_ln("    .param .u32 p_seq,")
+    _ = ptxt_ln("    .param .f32 p_invsd,")
+    _ = ptxt_ln("    .param .f32 p_margin,")
+    _ = ptxt_ln("    .param .u64 p_layoff,")
+    _ = ptxt_ln("    .param .u64 p_sumoff")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .shared .align 16 .b8 smem[2048];")
+    _ = ptxt_ln("    .reg .pred %p_done, %p_cull_en, %p_gt3, %p_eq0, %p_eq1, %p_eq2, %p_int, %p_skip, %p_slot, %p_lim;")
+    _ = ptxt_ln("    .reg .b32 %r_h, %r_lane, %r_nh, %r_nkv, %r_hd, %r_seq, %r_grp, %r_kvh, %r_d;")
+    _ = ptxt_ln("    .reg .b32 %r_npg, %r_it, %r_pg, %r_pblk, %r_t0, %r_lim, %r_slot, %r_t1, %r_s0, %r_s1;")
+    _ = ptxt_ln("    .reg .b64 %rd_out, %rd_q, %rd_kc, %rd_vc, %rd_bt, %rd_sum, %rd_lo, %rd_so, %rd_sm, %rd_smo, %rd_qb, %rd_sb, %rd_kvb, %rd_off, %rd_sp, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_invsd, %f_mgn, %f_mi, %f_li, %f_qv, %f_kv, %f_vv, %f_mn, %f_mx, %f_ub, %f_dot, %f_sc, %f_mnew, %f_al, %f_be, %f_oo, %f_invl, %f_t0, %f_t1;")
+    _ = ptxt_ln("    ld.param.u64 %rd_out, [p_out];")
+    _ = ptxt_ln("    ld.param.u64 %rd_q, [p_q];")
+    _ = ptxt_ln("    ld.param.u64 %rd_kc, [p_kc];")
+    _ = ptxt_ln("    ld.param.u64 %rd_vc, [p_vc];")
+    _ = ptxt_ln("    ld.param.u64 %rd_bt, [p_bt];")
+    _ = ptxt_ln("    ld.param.u64 %rd_sum, [p_sum];")
+    _ = ptxt_ln("    ld.param.u32 %r_nh, [p_nh];")
+    _ = ptxt_ln("    ld.param.u32 %r_nkv, [p_nkv];")
+    _ = ptxt_ln("    ld.param.u32 %r_hd, [p_hd];")
+    _ = ptxt_ln("    ld.param.u32 %r_seq, [p_seq];")
+    _ = ptxt_ln("    ld.param.f32 %f_invsd, [p_invsd];")
+    _ = ptxt_ln("    ld.param.f32 %f_mgn, [p_margin];")
+    _ = ptxt_ln("    ld.param.u64 %rd_lo, [p_layoff];")
+    _ = ptxt_ln("    ld.param.u64 %rd_so, [p_sumoff];")
+    _ = ptxt_ln("    mov.u32 %r_h, %ctaid.x;")
+    _ = ptxt_ln("    mov.u32 %r_lane, %tid.x;")
+    _ = ptxt_ln("    div.u32 %r_grp, %r_nh, %r_nkv;")
+    _ = ptxt_ln("    div.u32 %r_kvh, %r_h, %r_grp;")
+    _ = ptxt_ln("    mov.u64 %rd_sm, smem;")
+    _ = ptxt_ln("    add.u64 %rd_smo, %rd_sm, 1024;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_qb, %r_h, %r_hd;")
+    _ = ptxt_ln("    shl.b64 %rd_qb, %rd_qb, 2;")
+    // Load Q[h, 0..hd) into smem[0..hd) & zero O_acc in smem[256..256+hd) (1-warp: 0 bar.sync!)
+    _ = ptxt_ln("    mov.b32 %r_d, %r_lane;")
+    _ = ptxt_ln("L_FA_INIT:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_d, %r_hd;")
+    _ = ptxt_ln("    @%p_done bra L_FA_START;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_d, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_q, %rd_qb;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_qv, [%rd_p];")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxt_ln("    st.shared.f32 [%rd_sp], %f_qv;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_smo, %rd_off;")
+    _ = ptxt_ln("    mov.f32 %f_oo, 0f00000000;")
+    _ = ptxt_ln("    st.shared.f32 [%rd_sp], %f_oo;")
+    _ = ptxt_ln("    add.u32 %r_d, %r_d, 32;")
+    _ = ptxt_ln("    bra L_FA_INIT;")
+    _ = ptxt_ln("L_FA_START:")
+    _ = ptxt_ln("    add.u32 %r_npg, %r_seq, 15;")
+    _ = ptxt_ln("    shr.u32 %r_npg, %r_npg, 4;")
+    _ = ptxt_ln("    setp.gt.f32 %p_cull_en, %f_mgn, 0f00000000;")
+    _ = ptxt_ln("    setp.ne.and.u64 %p_cull_en, %rd_sum, 0, %p_cull_en;")
+    _ = ptxt_ln("    setp.gt.u32 %p_gt3, %r_npg, 3;")
+    _ = ptxt_ln("    mov.f32 %f_mi, 0fFF7FFFFF;")
+    _ = ptxt_ln("    mov.f32 %f_li, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_it, 0;")
+    _ = ptxt_ln("L_FA_PAGE:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_it, %r_npg;")
+    _ = ptxt_ln("    @%p_done bra L_FA_NORM;")
+    // Sink-first (0), recent-2nd (npg-2, npg-1), interior-last (it-2) permutation
+    _ = ptxt_ln("    mov.b32 %r_pg, %r_it;")
+    _ = ptxt_ln("    setp.ne.u32 %p_int, %r_it, %r_it;")
+    _ = ptxt_ln("    @!%p_gt3 bra L_FA_CULLCHK;")
+    _ = ptxt_ln("    setp.eq.u32 %p_eq0, %r_it, 0;")
+    _ = ptxt_ln("    setp.eq.u32 %p_eq1, %r_it, 1;")
+    _ = ptxt_ln("    setp.eq.u32 %p_eq2, %r_it, 2;")
+    _ = ptxt_ln("    sub.u32 %r_t1, %r_it, 2;")
+    _ = ptxt_ln("    mov.b32 %r_pg, %r_t1;")
+    _ = ptxt_ln("    setp.ge.u32 %p_int, %r_it, 3;")
+    _ = ptxt_ln("    @%p_eq0 mov.b32 %r_pg, 0;")
+    _ = ptxt_ln("    @%p_eq1 sub.u32 %r_pg, %r_npg, 2;")
+    _ = ptxt_ln("    @%p_eq2 sub.u32 %r_pg, %r_npg, 1;")
+    _ = ptxt_ln("L_FA_CULLCHK:")
+    _ = ptxt_ln("    @!%p_int bra L_FA_RUNPG;")
+    _ = ptxt_ln("    @!%p_cull_en bra L_FA_RUNPG;")
+    // Tight [min_k, max_k] bounding-box upper bound dot product
+    _ = ptxt_ln("    mad.lo.u32 %r_t1, %r_pg, %r_nkv, %r_kvh;")
+    _ = ptxt_ln("    shl.b32 %r_t1, %r_t1, 1;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_sb, %r_t1, %r_hd;")
+    _ = ptxt_ln("    add.u64 %rd_sb, %rd_so, %rd_sb;")
+    _ = ptxt_ln("    shl.b64 %rd_sb, %rd_sb, 2;")
+    _ = ptxt_ln("    add.u64 %rd_sb, %rd_sum, %rd_sb;")
+    _ = ptxt_ln("    mov.f32 %f_ub, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_d, %r_lane;")
+    _ = ptxt_ln("L_FA_UBLOOP:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_d, %r_hd;")
+    _ = ptxt_ln("    @%p_done bra L_FA_UBRED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_d, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxt_ln("    ld.shared.f32 %f_qv, [%rd_sp];")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_sb, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_mn, [%rd_p];")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_hd, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_mx, [%rd_p];")
+    _ = ptxt_ln("    mul.f32 %f_t0, %f_qv, %f_mn;")
+    _ = ptxt_ln("    mul.f32 %f_t1, %f_qv, %f_mx;")
+    _ = ptxt_ln("    max.f32 %f_t0, %f_t0, %f_t1;")
+    _ = ptxt_ln("    add.f32 %f_ub, %f_ub, %f_t0;")
+    _ = ptxt_ln("    add.u32 %r_d, %r_d, 32;")
+    _ = ptxt_ln("    bra L_FA_UBLOOP;")
+    _ = ptxt_ln("L_FA_UBRED:")
+    _ = ptxt_emit_warp_sum_f32("%f_ub", "%f_t0", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    mul.f32 %f_ub, %f_ub, %f_invsd;")
+    _ = ptxt_ln("    sub.f32 %f_t0, %f_mi, %f_mgn;")
+    _ = ptxt_ln("    setp.lt.f32 %p_skip, %f_ub, %f_t0;")
+    _ = ptxt_ln("    @%p_skip bra L_FA_NEXTPG;")
+    _ = ptxt_ln("L_FA_RUNPG:")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_pg, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_bt, %rd_off;")
+    _ = ptxt_ln("    ld.global.u32 %r_pblk, [%rd_p];")
+    _ = ptxt_ln("    shl.b32 %r_t0, %r_pg, 4;")
+    _ = ptxt_ln("    sub.u32 %r_lim, %r_seq, %r_t0;")
+    _ = ptxt_ln("    setp.gt.u32 %p_lim, %r_lim, 16;")
+    _ = ptxt_ln("    @%p_lim mov.b32 %r_lim, 16;")
+    _ = ptxt_ln("    mov.b32 %r_slot, 0;")
+    _ = ptxt_ln("L_FA_SLOT:")
+    _ = ptxt_ln("    setp.ge.u32 %p_slot, %r_slot, %r_lim;")
+    _ = ptxt_ln("    @%p_slot bra L_FA_NEXTPG;")
+    _ = ptxt_ln("    mad.lo.u32 %r_t1, %r_pblk, %r_nkv, %r_kvh;")
+    _ = ptxt_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxt_ln("    add.u32 %r_t1, %r_t1, %r_slot;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_kvb, %r_t1, %r_hd;")
+    _ = ptxt_ln("    add.u64 %rd_kvb, %rd_lo, %rd_kvb;")
+    _ = ptxt_ln("    shl.b64 %rd_kvb, %rd_kvb, 2;")
+    // Warp dot product Q . K[slot]
+    _ = ptxt_ln("    mov.f32 %f_dot, 0f00000000;")
+    _ = ptxt_ln("    mov.b32 %r_d, %r_lane;")
+    _ = ptxt_ln("L_FA_DOT:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_d, %r_hd;")
+    _ = ptxt_ln("    @%p_done bra L_FA_SOFTMAX;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_d, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxt_ln("    ld.shared.f32 %f_qv, [%rd_sp];")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_kc, %rd_kvb;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_kv, [%rd_p];")
+    _ = ptxt_ln("    fma.rn.f32 %f_dot, %f_qv, %f_kv, %f_dot;")
+    _ = ptxt_ln("    add.u32 %r_d, %r_d, 32;")
+    _ = ptxt_ln("    bra L_FA_DOT;")
+    _ = ptxt_ln("L_FA_SOFTMAX:")
+    _ = ptxt_emit_warp_sum_f32("%f_dot", "%f_t0", "%r_s0", "%r_s1")
+    _ = ptxt_ln("    mul.f32 %f_sc, %f_dot, %f_invsd;")
+    _ = ptxt_ln("    max.f32 %f_mnew, %f_mi, %f_sc;")
+    _ = ptxt_ln("    sub.f32 %f_t0, %f_mi, %f_mnew;")
+    _ = ptxt_ln("    mul.f32 %f_t0, %f_t0, 0f3FB8AA3B;")
+    _ = ptxt_ln("    ex2.approx.f32 %f_al, %f_t0;")
+    _ = ptxt_ln("    sub.f32 %f_t1, %f_sc, %f_mnew;")
+    _ = ptxt_ln("    mul.f32 %f_t1, %f_t1, 0f3FB8AA3B;")
+    _ = ptxt_ln("    ex2.approx.f32 %f_be, %f_t1;")
+    _ = ptxt_ln("    fma.rn.f32 %f_li, %f_li, %f_al, %f_be;")
+    _ = ptxt_ln("    mov.f32 %f_mi, %f_mnew;")
+    // Rescale O_acc and accumulate beta * V[slot]
+    _ = ptxt_ln("    mov.b32 %r_d, %r_lane;")
+    _ = ptxt_ln("L_FA_VACC:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_d, %r_hd;")
+    _ = ptxt_ln("    @%p_done bra L_FA_NEXTSLOT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_d, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_smo, %rd_off;")
+    _ = ptxt_ln("    ld.shared.f32 %f_oo, [%rd_sp];")
+    _ = ptxt_ln("    mul.f32 %f_oo, %f_oo, %f_al;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_vc, %rd_kvb;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_vv, [%rd_p];")
+    _ = ptxt_ln("    fma.rn.f32 %f_oo, %f_be, %f_vv, %f_oo;")
+    _ = ptxt_ln("    st.shared.f32 [%rd_sp], %f_oo;")
+    _ = ptxt_ln("    add.u32 %r_d, %r_d, 32;")
+    _ = ptxt_ln("    bra L_FA_VACC;")
+    _ = ptxt_ln("L_FA_NEXTSLOT:")
+    _ = ptxt_ln("    add.u32 %r_slot, %r_slot, 1;")
+    _ = ptxt_ln("    bra L_FA_SLOT;")
+    _ = ptxt_ln("L_FA_NEXTPG:")
+    _ = ptxt_ln("    add.u32 %r_it, %r_it, 1;")
+    _ = ptxt_ln("    bra L_FA_PAGE;")
+    _ = ptxt_ln("L_FA_NORM:")
+    _ = ptxt_ln("    rcp.approx.f32 %f_invl, %f_li;")
+    _ = ptxt_ln("    mov.b32 %r_d, %r_lane;")
+    _ = ptxt_ln("L_FA_OUT:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_d, %r_hd;")
+    _ = ptxt_ln("    @%p_done bra L_FA_EXIT;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_d, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_smo, %rd_off;")
+    _ = ptxt_ln("    ld.shared.f32 %f_oo, [%rd_sp];")
+    _ = ptxt_ln("    mul.f32 %f_oo, %f_oo, %f_invl;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_out, %rd_qb;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxt_ln("    st.global.f32 [%rd_p], %f_oo;")
+    _ = ptxt_ln("    add.u32 %r_d, %r_d, 32;")
+    _ = ptxt_ln("    bra L_FA_OUT;")
+    _ = ptxt_ln("L_FA_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 15. Kernel 14: `ptxt_argmax`
+//     Fast 2-stage parallel argmax (Grid=(1,1,1), Block=(256,1,1)) returning
+//     exact 4-byte u32 token ID (and optional max logit f32 if out_val != 0).
+// ===========================================================================
+
+fn ptxt_emit_argmax_pair_step(d: u32) cap(io) -> u32 =
+    _ = ptxt_ln("    mov.b32 %r_sv, %f_bv;")
+    _ = ptxt_put("    shfl.sync.bfly.b32 %r_ov, %r_sv, "); _ = ptxt_emit_u32_dec(d); _ = ptxt_ln(", 31, 0xffffffff;")
+    _ = ptxt_put("    shfl.sync.bfly.b32 %r_oi, %r_bi, "); _ = ptxt_emit_u32_dec(d); _ = ptxt_ln(", 31, 0xffffffff;")
+    _ = ptxt_ln("    mov.b32 %f_ov, %r_ov;")
+    _ = ptxt_ln("    setp.ne.u32 %p_vld, %r_oi, 0xffffffff;")
+    _ = ptxt_ln("    setp.gt.f32 %p_gt, %f_ov, %f_bv;")
+    _ = ptxt_ln("    setp.eq.f32 %p_eq, %f_ov, %f_bv;")
+    _ = ptxt_ln("    setp.lt.and.u32 %p_tie, %r_oi, %r_bi, %p_eq;")
+    _ = ptxt_ln("    setp.eq.u32 %p_emp, %r_bi, 0xffffffff;")
+    _ = ptxt_ln("    or.pred %p_tk, %p_gt, %p_tie;")
+    _ = ptxt_ln("    or.pred %p_tk, %p_tk, %p_emp;")
+    _ = ptxt_ln("    and.pred %p_tk, %p_tk, %p_vld;")
+    _ = ptxt_ln("    selp.f32 %f_bv, %f_ov, %f_bv, %p_tk;")
+    _ = ptxt_ln("    selp.b32 %r_bi, %r_oi, %r_bi, %p_tk;")
+    0
+
+fn ptxt_emit_argmax() cap(io) -> u32 =
+    _ = ptxt_emit_hdr("Fast 2-Stage Parallel Argmax -> 4B u32 Token ID")
+    _ = ptxt_ln(".visible .entry ptxt_argmax(")
+    _ = ptxt_ln("    .param .u64 p_out_idx,")
+    _ = ptxt_ln("    .param .u64 p_out_val,")
+    _ = ptxt_ln("    .param .u64 p_x,")
+    _ = ptxt_ln("    .param .u32 p_n")
+    _ = ptxt_ln(")")
+    _ = ptxt_ln("{")
+    _ = ptxt_ln("    .shared .align 16 .b8 smem[64];")
+    _ = ptxt_ln("    .reg .pred %p_done, %p_vld, %p_gt, %p_eq, %p_tie, %p_emp, %p_tk, %p_l0, %p_nw0, %p_lt8, %p_ov;")
+    _ = ptxt_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_n, %r_i, %r_bi, %r_oi, %r_sv, %r_ov;")
+    _ = ptxt_ln("    .reg .b64 %rd_oidx, %rd_oval, %rd_x, %rd_sm, %rd_sp, %rd_off, %rd_p;")
+    _ = ptxt_ln("    .reg .f32 %f_bv, %f_xv, %f_ov;")
+    _ = ptxt_ln("    ld.param.u64 %rd_oidx, [p_out_idx];")
+    _ = ptxt_ln("    ld.param.u64 %rd_oval, [p_out_val];")
+    _ = ptxt_ln("    ld.param.u64 %rd_x, [p_x];")
+    _ = ptxt_ln("    ld.param.u32 %r_n, [p_n];")
+    _ = ptxt_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxt_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxt_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxt_ln("    mov.u64 %rd_sm, smem;")
+    // Stage 1: strided scan across vocab
+    _ = ptxt_ln("    mov.f32 %f_bv, 0fFF800000;")
+    _ = ptxt_ln("    mov.b32 %r_bi, 0xffffffff;")
+    _ = ptxt_ln("    mov.b32 %r_i, %r_tid;")
+    _ = ptxt_ln("L_AM_SCAN:")
+    _ = ptxt_ln("    setp.ge.u32 %p_done, %r_i, %r_n;")
+    _ = ptxt_ln("    @%p_done bra L_AM_WRED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_i, 4;")
+    _ = ptxt_ln("    add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxt_ln("    ld.global.f32 %f_xv, [%rd_p];")
+    _ = ptxt_ln("    setp.gt.f32 %p_gt, %f_xv, %f_bv;")
+    _ = ptxt_ln("    setp.eq.u32 %p_emp, %r_bi, 0xffffffff;")
+    _ = ptxt_ln("    or.pred %p_tk, %p_gt, %p_emp;")
+    _ = ptxt_ln("    selp.f32 %f_bv, %f_xv, %f_bv, %p_tk;")
+    _ = ptxt_ln("    selp.b32 %r_bi, %r_i, %r_bi, %p_tk;")
+    _ = ptxt_ln("    add.u32 %r_i, %r_i, 256;")
+    _ = ptxt_ln("    bra L_AM_SCAN;")
+    _ = ptxt_ln("L_AM_WRED:")
+    _ = ptxt_emit_argmax_pair_step(16)
+    _ = ptxt_emit_argmax_pair_step(8)
+    _ = ptxt_emit_argmax_pair_step(4)
+    _ = ptxt_emit_argmax_pair_step(2)
+    _ = ptxt_emit_argmax_pair_step(1)
+    _ = ptxt_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxt_ln("    @!%p_l0 bra L_AM_BAR;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_warp, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxt_ln("    st.shared.f32 [%rd_sp], %f_bv;")
+    _ = ptxt_ln("    st.shared.u32 [%rd_sp + 32], %r_bi;")
+    _ = ptxt_ln("L_AM_BAR:")
+    _ = ptxt_ln("    bar.sync 0;")
+    // Stage 2: warp 0 reduces the 8 warp winners via 3-step butterfly
+    _ = ptxt_ln("    setp.ne.u32 %p_nw0, %r_warp, 0;")
+    _ = ptxt_ln("    @%p_nw0 bra L_AM_EXIT;")
+    _ = ptxt_ln("    mov.f32 %f_bv, 0fFF800000;")
+    _ = ptxt_ln("    mov.b32 %r_bi, 0xffffffff;")
+    _ = ptxt_ln("    setp.lt.u32 %p_lt8, %r_lane, 8;")
+    _ = ptxt_ln("    @!%p_lt8 bra L_AM_W0RED;")
+    _ = ptxt_ln("    mul.wide.u32 %rd_off, %r_lane, 4;")
+    _ = ptxt_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxt_ln("    ld.shared.f32 %f_bv, [%rd_sp];")
+    _ = ptxt_ln("    ld.shared.u32 %r_bi, [%rd_sp + 32];")
+    _ = ptxt_ln("L_AM_W0RED:")
+    _ = ptxt_emit_argmax_pair_step(4)
+    _ = ptxt_emit_argmax_pair_step(2)
+    _ = ptxt_emit_argmax_pair_step(1)
+    _ = ptxt_ln("    @!%p_l0 bra L_AM_EXIT;")
+    _ = ptxt_ln("    st.global.u32 [%rd_oidx], %r_bi;")
+    _ = ptxt_ln("    setp.ne.u64 %p_ov, %rd_oval, 0;")
+    _ = ptxt_ln("    @%p_ov st.global.f32 [%rd_oval], %f_bv;")
+    _ = ptxt_ln("L_AM_EXIT:")
+    _ = ptxt_ln("    ret;")
+    ptxt_ln("}")
+
+// ===========================================================================
+// 16. Public Emitter Dispatch API (`cuda_model.vlv` `--turbo` Integration!)
+// ===========================================================================
+
+fn ptxt_name(idx: u32) cap(io) -> u64 =
+    if idx == 0  { ptr_of(PTXT_NAME_00) }
+    else if idx == 1  { ptr_of(PTXT_NAME_01) }
+    else if idx == 2  { ptr_of(PTXT_NAME_02) }
+    else if idx == 3  { ptr_of(PTXT_NAME_03) }
+    else if idx == 4  { ptr_of(PTXT_NAME_04) }
+    else if idx == 5  { ptr_of(PTXT_NAME_05) }
+    else if idx == 6  { ptr_of(PTXT_NAME_06) }
+    else if idx == 7  { ptr_of(PTXT_NAME_07) }
+    else if idx == 8  { ptr_of(PTXT_NAME_08) }
+    else if idx == 9  { ptr_of(PTXT_NAME_09) }
+    else if idx == 10 { ptr_of(PTXT_NAME_10) }
+    else if idx == 11 { ptr_of(PTXT_NAME_11) }
+    else if idx == 12 { ptr_of(PTXT_NAME_12) }
+    else if idx == 13 { ptr_of(PTXT_NAME_13) }
+    else if idx == 14 { ptr_of(PTXT_NAME_14) }
+    else { 0 }
+
+// Emits complete NUL-terminated PTX 8.0 (`sm_80`) module for kernel `idx`
+// (0..14) into `dst[0..capacity)`. Returns byte length excluding NUL, or 0 on error.
+fn ptxt_emit(idx: u32, dst: u64, capacity: u64) cap(io) -> u64 =
+    if idx >= PTXT_KERNEL_COUNT { return 0 }
+    if ptxt_out_begin(dst, capacity) != 0 { return 0 }
+    let rc: u32 =
+        if idx == PTXT_K_EMBED_Q8_0 { ptxt_emit_embed_q8_0() }
+        else if idx == PTXT_K_EMBED_Q4_0 { ptxt_emit_embed_q4_0() }
+        else if idx == PTXT_K_RMSNORM_Q8_1_FUSED { ptxt_emit_rmsnorm_q8_1_fused() }
+        else if idx == PTXT_K_QUANT_Q8_1 { ptxt_emit_quant_q8_1() }
+        else if idx == PTXT_K_Q4_0_DP4A_GEMV { ptxt_emit_q4_0_dp4a_gemv() }
+        else if idx == PTXT_K_Q8_0_DP4A_GEMV { ptxt_emit_q8_0_dp4a_gemv() }
+        else if idx == PTXT_K_Q4_K_DP4A_GEMV { ptxt_emit_q4_k_dp4a_gemv() }
+        else if idx == PTXT_K_Q6_K_DP4A_GEMV { ptxt_emit_q6_k_dp4a_gemv() }
+        else if idx == PTXT_K_Q4_0_DP4A_GEMM4 { ptxt_emit_q4_0_dp4a_gemm4() }
+        else if idx == PTXT_K_Q8_0_DP4A_GEMM4 { ptxt_emit_q8_0_dp4a_gemm4() }
+        else if idx == PTXT_K_FFN_GUS_Q4_DP4A { ptxt_emit_ffn_gus_q4_dp4a() }
+        else if idx == PTXT_K_FFN_GUS_Q8_DP4A { ptxt_emit_ffn_gus_q8_dp4a() }
+        else if idx == PTXT_K_ROPE_KV_SCATTER { ptxt_emit_rope_kv_scatter() }
+        else if idx == PTXT_K_FLASH_PAGED_ATTN { ptxt_emit_flash_paged_attn() }
+        else { ptxt_emit_argmax() }
+    if rc != 0 or ptxt_emit_st[3] != 0 { return 0 }
+    ptxt_emit_st[2]
+
+fn ptxt_val_stat(slot: u32) cap(io) -> u32 =
+    if slot < 16 { ptxt_val_stats[slot] } else { 0 }
+
+// ===========================================================================
+// 17. Strict 2-Pass PTX 8.0 ISA + Type + Alignment + Branch Validator
+// ---------------------------------------------------------------------------
+// Audits EVERY emitted module against strict NVIDIA PTX 8.0 (`sm_80`) rules:
+//   - NUL-terminated & zero interior NULs
+//   - Exact `.version 8.0`, `.target sm_80`, `.address_size 64`, `.visible .entry`
+//   - Balanced `{}`, `()`, `[]` (ignoring `//` comments)
+//   - Pass 1: Collects every declared `.reg` + exact register type
+//             (1=.pred, 2=.b16, 3=.b32, 4=.b64, 5=.f32) and every `<LABEL>:`
+//   - Pass 2:
+//       * Zero undeclared registers
+//       * Every instruction line inside `{ ... }` ends with `;` (or `:` label)
+//       * Strict `cvt.f32.f16` / `cvt.rn.f16.f32` check: f16 operand MUST be `.b16`!
+//       * Rejects invalid `cvt.rn.s32.f32` / `cvt.rn.u32.f32` (must be `.rni`!)
+//       * Every `[%reg...]` memory address MUST be a declared `.b64` register!
+//       * Strict unaligned-load guard on 2B-aligned weight kernels (Q4_0/Q8_0/Q6_K):
+//         forbids `ld.global.u32`/`ld.global.b32`/`ld.global.s32` on weight ptrs
+//         (`%rd_w*`, `%rd_bg`, `%rd_bu`, `%rd_qlp`, `%rd_qhp`, `%rd_scp`)!
+//       * Every `bra <LABEL>;` targets a defined `<LABEL>:`
+//       * Exact hardware `dp4a.s32.s32` & `shfl.sync.bfly.b32` & `bar.sync` audit!
+// Returns 0 on PASS, non-zero bitmask on FAIL.
+// ===========================================================================
+
+fn ptxt_is_id(ch: u8) with Inline -> u32 =
+    if (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95 { 1 } else { 0 }
+
+fn ptxt_hash_span(ptr: u64, s: u64, e: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = s
+    loop {
+        if i >= e { break }
+        h = (h ^ u64(ptr_read_u8(ptr + i))) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn ptxt_hash_cstr(s: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        h = (h ^ u64(ch)) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn ptxt_match_at(ptr: u64, lim: u64, pos: u64, needle: u64) cap(io) -> u32 =
+    let j: u64 = 0
+    loop {
+        let nc: u8 = ptr_read_u8(needle + j)
+        if nc == 0 { return 1 }
+        if pos + j >= lim { return 0 }
+        if ptr_read_u8(ptr + pos + j) != nc { return 0 }
+        j = j + 1
+    }
+    0
+
+fn ptxt_count_needle(ptr: u64, len: u64, needle: u64) cap(io) -> u32 =
+    let nlen: u64 = 0
+    loop {
+        if ptr_read_u8(needle + nlen) == 0 { break }
+        nlen = nlen + 1
+    }
+    if nlen == 0 or nlen > len { return 0 }
+    let cnt: u32 = 0
+    let i: u64 = 0
+    let lim: u64 = len - nlen
+    loop {
+        if i > lim { break }
+        if ptxt_match_at(ptr, len, i, needle) == 1 { cnt = cnt + 1 }
+        i = i + 1
+    }
+    cnt
+
+fn ptxt_reg_add(h: u64, kind: u32) cap(io) -> u32 =
+    let n: u32 = ptxt_sym_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxt_reg_hash[i] == h { return 0 }
+        i = i + 1
+    }
+    if n < 256 {
+        ptxt_reg_hash[n] = h
+        ptxt_reg_kind[n] = kind
+        ptxt_sym_cnt[0] = n + 1
+    }
+    0
+
+fn ptxt_reg_lookup_kind(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxt_sym_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxt_reg_hash[i] == h { return ptxt_reg_kind[i] }
+        i = i + 1
+    }
+    0
+
+fn ptxt_lbl_add(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxt_sym_cnt[1]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxt_lbl_hash[i] == h { return 0 }
+        i = i + 1
+    }
+    if n < 128 {
+        ptxt_lbl_hash[n] = h
+        ptxt_sym_cnt[1] = n + 1
+    }
+    0
+
+fn ptxt_lbl_exists(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxt_sym_cnt[1]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxt_lbl_hash[i] == h { return 1 }
+        i = i + 1
+    }
+    0
+
+fn ptxt_is_special_reg(h: u64) cap(io) -> u32 =
+    if h == ptxt_hash_cstr("%tid") or
+       h == ptxt_hash_cstr("%ctaid") or
+       h == ptxt_hash_cstr("%ntid") or
+       h == ptxt_hash_cstr("%nctaid") or
+       h == ptxt_hash_cstr("%laneid") or
+       h == ptxt_hash_cstr("%warpid") { 1 } else { 0 }
+
+// Check if register name inside `[...]` is a 2B-aligned weight pointer
+fn ptxt_is_weight_ptr_reg(ptr: u64, rs: u64, re: u64) cap(io) -> u32 =
+    if ptxt_match_at(ptr, re, rs, "%rd_w") == 1 or
+       ptxt_match_at(ptr, re, rs, "%rd_bg") == 1 or
+       ptxt_match_at(ptr, re, rs, "%rd_bu") == 1 or
+       ptxt_match_at(ptr, re, rs, "%rd_qlp") == 1 or
+       ptxt_match_at(ptr, re, rs, "%rd_qhp") == 1 or
+       ptxt_match_at(ptr, re, rs, "%rd_scp") == 1 or
+       ptxt_match_at(ptr, re, rs, "%rd_rg") == 1 or
+       ptxt_match_at(ptr, re, rs, "%rd_ru") == 1 { 1 } else { 0 }
+
+// Pass 1: collect typed `.reg` declarations, labels, and delimiter balance
+fn ptxt_val_pass1(ptr: u64, len: u64) cap(io) -> u32 =
+    ptxt_sym_cnt[0] = 0
+    ptxt_sym_cnt[1] = 0
+    let bd: i32 = 0; let pd: i32 = 0; let kd: i32 = 0
+    let bp: u32 = 0; let pp: u32 = 0; let kp: u32 = 0
+    let delim_bad: u32 = 0
+    let nul_bad: u32 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= len { break }
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= len { break }
+            let ch: u8 = ptr_read_u8(ptr + le)
+            if ch == 0 { nul_bad = 1 }
+            if ch == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le { break }
+            let ch: u8 = ptr_read_u8(ptr + t)
+            if ch != 32 and ch != 9 { break }
+            t = t + 1
+        }
+        let is_cmt: u32 = if t + 1 < le and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < le {
+            let c: u64 = t
+            loop {
+                if c >= le { break }
+                let ch: u8 = ptr_read_u8(ptr + c)
+                if ch == 123 { bd = bd + 1; bp = bp + 1 }
+                else if ch == 125 { bd = bd - 1; if bd < 0 { delim_bad = 1 } }
+                else if ch == 40 { pd = pd + 1; pp = pp + 1 }
+                else if ch == 41 { pd = pd - 1; if pd < 0 { delim_bad = 1 } }
+                else if ch == 91 { kd = kd + 1; kp = kp + 1 }
+                else if ch == 93 { kd = kd - 1; if kd < 0 { delim_bad = 1 } }
+                c = c + 1
+            }
+            if ptxt_match_at(ptr, le, t, ".reg ") == 1 {
+                let kind: u32 =
+                    if ptxt_match_at(ptr, le, t + 5, ".pred ") == 1 { 1 }
+                    else if ptxt_match_at(ptr, le, t + 5, ".b16 ") == 1 or ptxt_match_at(ptr, le, t + 5, ".u16 ") == 1 { 2 }
+                    else if ptxt_match_at(ptr, le, t + 5, ".b32 ") == 1 or ptxt_match_at(ptr, le, t + 5, ".u32 ") == 1 or ptxt_match_at(ptr, le, t + 5, ".s32 ") == 1 { 3 }
+                    else if ptxt_match_at(ptr, le, t + 5, ".b64 ") == 1 or ptxt_match_at(ptr, le, t + 5, ".u64 ") == 1 { 4 }
+                    else if ptxt_match_at(ptr, le, t + 5, ".f32 ") == 1 { 5 }
+                    else { 0 }
+                let q: u64 = t + 5
+                loop {
+                    if q >= le { break }
+                    if ptr_read_u8(ptr + q) == 37 {
+                        let rs: u64 = q
+                        q = q + 1
+                        loop {
+                            if q >= le or ptxt_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                            q = q + 1
+                        }
+                        if q > rs + 1 and kind != 0 {
+                            _ = ptxt_reg_add(ptxt_hash_span(ptr, rs, q), kind)
+                        }
+                    } else {
+                        q = q + 1
+                    }
+                }
+            } else {
+                let q: u64 = t
+                loop {
+                    if q >= le or ptxt_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                    q = q + 1
+                }
+                if q > t and q < le and ptr_read_u8(ptr + q) == 58 {
+                    _ = ptxt_lbl_add(ptxt_hash_span(ptr, t, q))
+                }
+            }
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+    if bd != 0 or pd != 0 or kd != 0 { delim_bad = 1 }
+    ptxt_val_stats[2] = bp
+    ptxt_val_stats[3] = pp
+    ptxt_val_stats[4] = kp
+    ptxt_val_stats[5] = ptxt_sym_cnt[0]
+    ptxt_val_stats[8] = ptxt_sym_cnt[1]
+    let err: u32 = 0
+    if nul_bad != 0 { err = err | 1 }
+    if delim_bad != 0 or bp < 1 or pp < 1 { err = err | 16 }
+    err
+
+// Helper: locate the `k`-th `%reg` (0-based) on line `[t..te)` and return its kind
+fn ptxt_nth_reg_kind(ptr: u64, t: u64, te: u64, target_idx: u32) cap(io) -> u32 =
+    let seen: u32 = 0
+    let q: u64 = t
+    loop {
+        if q >= te { break }
+        if ptr_read_u8(ptr + q) == 37 {
+            let rs: u64 = q
+            q = q + 1
+            loop {
+                if q >= te or ptxt_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                q = q + 1
+            }
+            if q > rs + 1 {
+                if seen == target_idx {
+                    return ptxt_reg_lookup_kind(ptxt_hash_span(ptr, rs, q))
+                }
+                seen = seen + 1
+            }
+        } else {
+            q = q + 1
+        }
+    }
+    0
+
+// Pass 2: verify registers, cvt.f32.f16 types, 64-bit mem addressing,
+//         2B-aligned weight load safety, branch targets, and semicolons!
+fn ptxt_val_pass2(ptr: u64, len: u64, forbid_w_u32: u32) cap(io) -> u32 =
+    let in_body: u32 = 0
+    let used_regs: u32 = 0
+    let undecl_regs: u32 = 0
+    let bra_ok: u32 = 0
+    let bra_bad: u32 = 0
+    let bad_ta: u32 = 0
+    let bad_semi: u32 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= len { break }
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= len or ptr_read_u8(ptr + le) == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le { break }
+            let ch: u8 = ptr_read_u8(ptr + t)
+            if ch != 32 and ch != 9 { break }
+            t = t + 1
+        }
+        let te: u64 = le
+        loop {
+            if te <= t { break }
+            let ch: u8 = ptr_read_u8(ptr + te - 1)
+            if ch != 32 and ch != 9 and ch != 13 { break }
+            te = te - 1
+        }
+        let is_cmt: u32 = if t + 1 < te and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < te {
+            let first: u8 = ptr_read_u8(ptr + t)
+            let last: u8 = ptr_read_u8(ptr + te - 1)
+            if first == 123 { in_body = 1 }
+            else if first == 125 { in_body = 0 }
+            else if in_body == 1 {
+                if last != 58 and last != 59 { bad_semi = bad_semi + 1 }
+                if ptxt_match_at(ptr, te, t, ".reg ") == 0 and ptxt_match_at(ptr, te, t, ".shared ") == 0 {
+                    // Skip optional `@%p... ` or `@!%p... ` predicate prefix to inspect opcode
+                    let op: u64 = t
+                    if first == 64 {
+                        loop {
+                            if op >= te or ptr_read_u8(ptr + op) == 32 { break }
+                            op = op + 1
+                        }
+                        loop {
+                            if op >= te or ptr_read_u8(ptr + op) != 32 { break }
+                            op = op + 1
+                        }
+                    }
+
+                    // Audit every `%reg` used on this line
+                    let q: u64 = t
+                    loop {
+                        if q >= te { break }
+                        if ptr_read_u8(ptr + q) == 37 {
+                            let rs: u64 = q
+                            q = q + 1
+                            loop {
+                                if q >= te or ptxt_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                                q = q + 1
+                            }
+                            if q > rs + 1 {
+                                let rh: u64 = ptxt_hash_span(ptr, rs, q)
+                                used_regs = used_regs + 1
+                                if ptxt_reg_lookup_kind(rh) == 0 and ptxt_is_special_reg(rh) == 0 {
+                                    undecl_regs = undecl_regs + 1
+                                }
+                            }
+                        } else {
+                            q = q + 1
+                        }
+                    }
+
+                    // Strict type check on `cvt.f32.f16 %f_dst, %h_src;`
+                    if ptxt_match_at(ptr, te, op, "cvt.f32.f16 ") == 1 {
+                        let k0: u32 = ptxt_nth_reg_kind(ptr, op, te, 0)
+                        let k1: u32 = ptxt_nth_reg_kind(ptr, op, te, 1)
+                        if k0 != 5 or k1 != 2 { bad_ta = bad_ta + 1 }
+                    }
+                    // Strict type check on `cvt.rn.f16.f32 %h_dst, %f_src;`
+                    if ptxt_match_at(ptr, te, op, "cvt.rn.f16.f32 ") == 1 {
+                        let k0: u32 = ptxt_nth_reg_kind(ptr, op, te, 0)
+                        let k1: u32 = ptxt_nth_reg_kind(ptr, op, te, 1)
+                        if k0 != 2 or k1 != 5 { bad_ta = bad_ta + 1 }
+                    }
+                    // Reject illegal PTX float->int rounding `cvt.rn.s32.f32` / `cvt.rn.u32.f32`
+                    if ptxt_match_at(ptr, te, op, "cvt.rn.s32.f32") == 1 or
+                       ptxt_match_at(ptr, te, op, "cvt.rn.u32.f32") == 1 {
+                        bad_ta = bad_ta + 1
+                    }
+                    // Strict type check on `shfl.sync.bfly.b32 %r_dst, %r_src, ...;` (NEVER .f32!)
+                    if ptxt_match_at(ptr, te, op, "shfl.sync.bfly.b32 ") == 1 {
+                        let k0: u32 = ptxt_nth_reg_kind(ptr, op, te, 0)
+                        let k1: u32 = ptxt_nth_reg_kind(ptr, op, te, 1)
+                        if k0 != 3 or k1 != 3 { bad_ta = bad_ta + 1 }
+                    }
+                    // Reject illegal `mov.u32 ..., smem` under `.address_size 64`!
+                    if ptxt_match_at(ptr, te, op, "mov.u32 ") == 1 and
+                       ptxt_count_needle(ptr + op, te - op, "smem") > 0 {
+                        bad_ta = bad_ta + 1
+                    }
+
+                    // Strict 64-bit address check on `ld.global`/`st.global`/`ld.shared`/`st.shared`
+                    let is_mem: u32 =
+                        if ptxt_match_at(ptr, te, op, "ld.global.") == 1 or
+                           ptxt_match_at(ptr, te, op, "st.global.") == 1 or
+                           ptxt_match_at(ptr, te, op, "ld.shared.") == 1 or
+                           ptxt_match_at(ptr, te, op, "st.shared.") == 1 { 1 } else { 0 }
+                    if is_mem == 1 {
+                        let is_wide_gld: u32 =
+                            if ptxt_match_at(ptr, te, op, "ld.global.u32 ") == 1 or
+                               ptxt_match_at(ptr, te, op, "ld.global.b32 ") == 1 or
+                               ptxt_match_at(ptr, te, op, "ld.global.s32 ") == 1 or
+                               ptxt_match_at(ptr, te, op, "ld.global.v2.") == 1 or
+                               ptxt_match_at(ptr, te, op, "ld.global.v4.") == 1 { 1 } else { 0 }
+                        let lb: u64 = op
+                        loop {
+                            if lb >= te or ptr_read_u8(ptr + lb) == 91 { break }
+                            lb = lb + 1
+                        }
+                        if lb + 1 < te and ptr_read_u8(ptr + lb + 1) == 37 {
+                            let rs: u64 = lb + 1
+                            let re: u64 = rs + 1
+                            loop {
+                                if re >= te or ptxt_is_id(ptr_read_u8(ptr + re)) == 0 { break }
+                                re = re + 1
+                            }
+                            let ak: u32 = ptxt_reg_lookup_kind(ptxt_hash_span(ptr, rs, re))
+                            if ak != 4 { bad_ta = bad_ta + 1 }
+                            if forbid_w_u32 == 1 and is_wide_gld == 1 {
+                                if ptxt_is_weight_ptr_reg(ptr, rs, re) == 1 {
+                                    bad_ta = bad_ta + 1
+                                }
+                            }
+                        }
+                    }
+
+                    // Audit `bra <LABEL>;` targets
+                    if ptxt_match_at(ptr, te, op, "bra ") == 1 {
+                        let ls2: u64 = op + 4
+                        let le2: u64 = ls2
+                        loop {
+                            if le2 >= te or ptxt_is_id(ptr_read_u8(ptr + le2)) == 0 { break }
+                            le2 = le2 + 1
+                        }
+                        if le2 > ls2 and ptxt_lbl_exists(ptxt_hash_span(ptr, ls2, le2)) == 1 {
+                            bra_ok = bra_ok + 1
+                        } else {
+                            bra_bad = bra_bad + 1
+                        }
+                    }
+                }
+            }
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+    ptxt_val_stats[6] = used_regs
+    ptxt_val_stats[7] = undecl_regs
+    ptxt_val_stats[9] = bra_ok
+    ptxt_val_stats[10] = bra_bad
+    ptxt_val_stats[11] = bad_ta + bad_semi
+    let err: u32 = 0
+    if undecl_regs != 0 { err = err | 256 }
+    if bra_bad != 0 { err = err | 512 }
+    if bad_semi != 0 { err = err | 1024 }
+    if bad_ta != 0 { err = err | 2048 }
+    err
+
+// Full strict PTX 8.0 validation entrypoint for kernel `idx` (0..14).
+// Returns 0 on PASS, non-zero error bitmask on FAIL.
+fn ptxt_validate_ptx(ptr: u64, len: u64, idx: u32) cap(io) -> u32 =
+    let z: u32 = 0
+    loop { if z >= 16 { break }; ptxt_val_stats[z] = 0; z = z + 1 }
+    if ptr == 0 or len == 0 or idx >= PTXT_KERNEL_COUNT { ptxt_val_stats[15] = 1; return 1 }
+    if ptr_read_u8(ptr + len) != 0 { ptxt_val_stats[15] = 1; return 1 }
+    ptxt_val_stats[0] = u32(len)
+
+    // Forbid 32-bit/vectorized weight loads on all 2B-aligned block kernels (Q4_0/Q8_0/Q6_K)
+    let forbid_w_u32: u32 =
+        if idx == 0 or idx == 1 or idx == 4 or idx == 5 or idx == 7 or
+           idx == 8 or idx == 9 or idx == 10 or idx == 11 { 1 } else { 0 }
+
+    let errs: u32 = 0
+    errs = errs | ptxt_val_pass1(ptr, len)
+    errs = errs | ptxt_val_pass2(ptr, len, forbid_w_u32)
+
+    let c_ver: u32  = ptxt_count_needle(ptr, len, ".version 8.0")
+    let c_tgt: u32  = ptxt_count_needle(ptr, len, ".target sm_80")
+    let c_addr: u32 = ptxt_count_needle(ptr, len, ".address_size 64")
+    let c_ent: u32  = ptxt_count_needle(ptr, len, ".visible .entry ")
+    let c_nm: u32   = ptxt_count_needle(ptr, len, ptxt_name(idx))
+    let c_par: u32  = ptxt_count_needle(ptr, len, ".param ")
+    let c_reg: u32  = ptxt_count_needle(ptr, len, ".reg ")
+    let c_ret: u32  = ptxt_count_needle(ptr, len, "    ret;")
+    let c_dp4a: u32 = ptxt_count_needle(ptr, len, "    dp4a.s32.s32 ")
+    let c_shfl: u32 = ptxt_count_needle(ptr, len, "    shfl.sync.bfly.b32 ")
+    let c_bar: u32  = ptxt_count_needle(ptr, len, "    bar.sync ")
+
+    ptxt_val_stats[1] = c_ent
+    ptxt_val_stats[12] = c_dp4a
+    ptxt_val_stats[13] = c_shfl
+    ptxt_val_stats[14] = c_bar
+
+    if c_ver != 1 { errs = errs | 2 }
+    if c_tgt != 1 { errs = errs | 4 }
+    if c_addr != 1 { errs = errs | 8 }
+    if c_ent != 1 or c_nm < 1 or c_par < 3 or c_reg < 3 or c_ret != 1 { errs = errs | 32 }
+
+    // Per-kernel hardware ISA & zero-barrier contracts
+    if idx == PTXT_K_RMSNORM_Q8_1_FUSED {
+        if c_shfl < 15 or c_bar != 2 { errs = errs | 64 }
+    } else if idx == PTXT_K_QUANT_Q8_1 {
+        if c_shfl < 10 or c_bar != 0 { errs = errs | 64 }
+    } else if idx == PTXT_K_Q4_0_DP4A_GEMV or idx == PTXT_K_Q8_0_DP4A_GEMV or
+              idx == PTXT_K_Q4_K_DP4A_GEMV or idx == PTXT_K_Q6_K_DP4A_GEMV {
+        if c_dp4a < 8 or c_shfl < 5 or c_bar != 0 { errs = errs | 64 }
+    } else if idx == PTXT_K_Q4_0_DP4A_GEMM4 or idx == PTXT_K_Q8_0_DP4A_GEMM4 {
+        if c_dp4a < 32 or c_shfl < 20 or c_bar != 0 { errs = errs | 64 }
+    } else if idx == PTXT_K_FFN_GUS_Q4_DP4A or idx == PTXT_K_FFN_GUS_Q8_DP4A {
+        if c_dp4a < 16 or c_shfl < 10 or c_bar != 0 { errs = errs | 64 }
+    } else if idx == PTXT_K_FLASH_PAGED_ATTN {
+        if c_shfl < 10 or c_bar != 0 { errs = errs | 64 }
+    } else if idx == PTXT_K_ARGMAX {
+        if c_shfl < 16 or c_bar != 1 { errs = errs | 64 }
+    }
+
+    ptxt_val_stats[15] = errs
+    errs

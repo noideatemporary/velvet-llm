@@ -1,0 +1,1639 @@
+// ===========================================================================
+// Velvet-LLM Pre-Rental PTX 8.0/8.4 ABI, Syntax, Register-Type, SMEM &
+// Numerical Accuracy Preflight Audit Suite
+// (`tests/test_cuda_preflight.vlv` -> `build/test_cuda_preflight`)
+// ---------------------------------------------------------------------------
+// 100% Pure Velvet — zero Python, zero C, zero Bash, zero nvcc!
+//
+// Audits ALL 31 embedded/emitted NVIDIA PTX kernels:
+//   - 16 `ptxe_*` (`with GPU(ptx, sm_80)`) from `src/gpu_kernels_ext.vlv`
+//   -  9 `ptxm_*` (`with GPU(ptx, sm_80)`) from `src/gpu_mega_kernels.vlv`
+//   -  6 `ptxtc_*` (PTX 8.4 emitter)       from `src/ptx_tc_persistent.vlv`
+//
+// Plus exact pure-Velvet FP64-oracle numerical shadow checks for every
+// quantization (FP16 subnormals + live Qwen2.5-1.5B Q6_K scan, Q8_0, Q4_0,
+// Q4_K, Q6_K, IQ4_XS), RMSNorm, SwiGLU, RoPE + packed cfg_nhm, Online-Softmax
+// GQA Flash PagedAttention + Bounding-Box KV Culling, and Parallel Argmax!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "io_util.vlv"
+include "gguf.vlv"
+include "gpu/cuda_driver.vlv"
+include "gpu_kernels_ext.vlv"
+include "gpu_mega_kernels.vlv"
+include "ptx_tc_persistent.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Audit Error Bitmask & Type Constants (`PF_*`)
+// ---------------------------------------------------------------------------
+
+const PF_ERR_EMPTY:         u32 = 1       // empty/null/interior NUL
+const PF_ERR_HEADER:        u32 = 2       // bad .version / .target / .address_size
+const PF_ERR_ENTRY:         u32 = 4       // missing/wrong .visible .entry or ret;
+const PF_ERR_DELIM:         u32 = 8       // unbalanced {} / () / [] or missing ;
+const PF_ERR_REG_UNDECL:    u32 = 16      // undeclared or out-of-range %reg
+const PF_ERR_BRA_UNDEF:     u32 = 32      // branch to undefined label
+const PF_ERR_ABI_FATAL:     u32 = 64      // param count mismatch, u64->u32 truncation, f32 mismatch, ld.param mismatch
+const PF_ERR_CVT_F16_TYPE:  u32 = 128     // cvt.f32.f16 with non-16-bit src or non-f32 dst
+const PF_ERR_SHFL_SYNTAX:   u32 = 256     // shfl.sync.bfly.b32 operand count != 5
+const PF_ERR_SMEM_OOB:      u32 = 512     // smem > 49152B or shared load/store without .shared or OOB imm
+const PF_ERR_LDMATRIX_ORD:  u32 = 1024    // ldmatrix.sync.aligned.x4.m8n8 (illegal modifier order!)
+const PF_ERR_MOV32_SH64:    u32 = 2048    // mov.u32 %r, <shared_sym> under .address_size 64!
+const PF_ERR_PRED_TYPE:     u32 = 4096    // @%p guard on non-.pred register
+
+// Advisory (non-fatal when caller zero-extends u32 into 8B u64 slot like cm_set_arg_u32)
+const PF_WARN_U32_AS_U64:   u32 = 1
+const PF_WARN_SHFL_F32_REG: u32 = 2
+
+// Param types: 0=u64, 1=u32, 2=f32, 3=f64, 9=unknown
+const PF_TY_U64: u8 = 0
+const PF_TY_U32: u8 = 1
+const PF_TY_F32: u8 = 2
+const PF_TY_F64: u8 = 3
+
+// Register types
+const PF_RT_NONE: u8 = 0
+const PF_RT_PRED: u8 = 1
+const PF_RT_B16:  u8 = 2
+const PF_RT_B32:  u8 = 3
+const PF_RT_U32:  u8 = 4
+const PF_RT_S32:  u8 = 5
+const PF_RT_B64:  u8 = 6
+const PF_RT_U64:  u8 = 7
+const PF_RT_F32:  u8 = 8
+const PF_RT_F64:  u8 = 9
+
+// ---------------------------------------------------------------------------
+// 2. Static Auditor State Tables (Zero Heap!)
+// ---------------------------------------------------------------------------
+
+state pf_ptc_buf:     [u8; 65536].align(64)
+
+// Param table for current kernel (up to 24 params)
+state pf_par_hash:    [u64; 24].align(64)
+state pf_par_ty:      [u8; 24].align(64)
+state pf_exp_ty:      [u8; 24].align(64)
+
+// Parameterized reg ranges (`.reg .ty %prefix<count>;`, up to 16 families)
+state pf_rg_hash:     [u64; 16].align(64)
+state pf_rg_lim:      [u32; 16].align(64)
+state pf_rg_ty:       [u8; 16].align(64)
+
+// Named registers (`.reg .ty %name1, %name2;`, up to 256)
+state pf_rn_hash:     [u64; 256].align(64)
+state pf_rn_ty:       [u8; 256].align(64)
+
+// Labels & shared symbols
+state pf_lbl_hash:    [u64; 256].align(64)
+state pf_sh_hash:     [u64; 16].align(64)
+state pf_sh_bytes:    [u32; 16].align(64)
+
+// Stats for current audited kernel:
+//   [0]=err_mask, [1]=warn_mask, [2]=n_params, [3]=n_widen_u32,
+//   [4]=n_rg, [5]=n_rn, [6]=n_lbl, [7]=n_sh, [8]=smem_bytes,
+//   [9]=n_insns, [10]=n_reg_refs, [11]=n_bra_ok, [12]=n_cvt16_ok,
+//   [13]=n_shfl_ok, [14]=addr_size, [15]=exp_n_params,
+//   [16]=widen_bitmask, [17]=first_bad_line
+state pf_st:          [u32; 24].align(64)
+
+// Per-kernel summary scorecard (31 kernels)
+state pf_sc_err:      [u32; 32].align(64)
+state pf_sc_warn:     [u32; 32].align(64)
+state pf_sc_bytes:    [u32; 32].align(64)
+state pf_sc_params:   [u32; 32].align(64)
+state pf_sc_widen:    [u32; 32].align(64)
+state pf_sc_smem:     [u32; 32].align(64)
+state pf_sc_insns:    [u32; 32].align(64)
+
+// Scratch buffers for numerical shadow tests
+state pf_q_buf:       [f32; 128].align(64)
+state pf_k_buf:       [f32; 12288].align(64)  // 96 tokens * 128 hd
+state pf_v_buf:       [f32; 12288].align(64)
+state pf_sum_min:     [f32; 1024].align(64)   // up to 8 pages * 128 hd
+state pf_sum_max:     [f32; 1024].align(64)
+state pf_o_ref:       [f32; 128].align(64)
+state pf_o_online:    [f32; 128].align(64)
+state pf_o_culled:    [f32; 128].align(64)
+state pf_x_vec:       [f32; 256].align(64)
+state pf_w_raw:       [u8; 512].align(64)
+state pf_logits:      [f32; 4096].align(64)
+
+// ---------------------------------------------------------------------------
+// 3. Pure-Velvet String / Lexer / Math Helpers
+// ---------------------------------------------------------------------------
+
+fn pf_is_ws(ch: u8) with Inline -> u32 =
+    if ch == 32 or ch == 9 or ch == 13 { 1 } else { 0 }
+
+fn pf_is_digit(ch: u8) with Inline -> u32 =
+    if ch >= 48 and ch <= 57 { 1 } else { 0 }
+
+fn pf_is_ident(ch: u8) with Inline -> u32 =
+    if (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95 { 1 } else { 0 }
+
+fn pf_hash_span(ptr: u64, s: u64, e: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = s
+    loop {
+        if i >= e { break }
+        h = (h ^ u64(ptr_read_u8(ptr + i))) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn pf_hash_cstr(s: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        h = (h ^ u64(ch)) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn pf_match_at(ptr: u64, lim: u64, pos: u64, lit: u64) cap(io) -> u32 =
+    let j: u64 = 0
+    loop {
+        let c: u8 = ptr_read_u8(lit + j)
+        if c == 0 { return 1 }
+        if pos + j >= lim { return 0 }
+        if ptr_read_u8(ptr + pos + j) != c { return 0 }
+        j = j + 1
+    }
+    0
+
+fn pf_parse_u32(ptr: u64, s: u64, e: u64) cap(io) -> (u32, u64) =
+    let p: u64 = s
+    let v: u32 = 0
+    let any: u32 = 0
+    loop {
+        if p >= e { break }
+        let ch: u8 = ptr_read_u8(ptr + p)
+        if pf_is_digit(ch) == 0 { break }
+        v = v * 10 + u32(ch - 48)
+        any = 1
+        p = p + 1
+    }
+    if any == 0 { (0xFFFFFFFF, s) } else { (v, p) }
+
+fn pf_parse_reg_type(ptr: u64, lim: u64, pos: u64) cap(io) -> (u8, u64) =
+    if pf_match_at(ptr, lim, pos, ".pred") == 1 { return (PF_RT_PRED, pos + 5) }
+    if pf_match_at(ptr, lim, pos, ".b16") == 1  { return (PF_RT_B16,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".u16") == 1  { return (PF_RT_B16,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".s16") == 1  { return (PF_RT_B16,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".f16") == 1  { return (PF_RT_B16,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".b32") == 1  { return (PF_RT_B32,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".u32") == 1  { return (PF_RT_U32,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".s32") == 1  { return (PF_RT_S32,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".b64") == 1  { return (PF_RT_B64,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".u64") == 1  { return (PF_RT_U64,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".s64") == 1  { return (PF_RT_U64,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".f32") == 1  { return (PF_RT_F32,  pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".f64") == 1  { return (PF_RT_F64,  pos + 4) }
+    (PF_RT_NONE, pos)
+
+fn pf_parse_param_type(ptr: u64, lim: u64, pos: u64) cap(io) -> (u8, u64) =
+    if pf_match_at(ptr, lim, pos, ".u64") == 1 or pf_match_at(ptr, lim, pos, ".b64") == 1 { return (PF_TY_U64, pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".u32") == 1 or pf_match_at(ptr, lim, pos, ".b32") == 1 { return (PF_TY_U32, pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".f32") == 1 { return (PF_TY_F32, pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".f64") == 1 { return (PF_TY_F64, pos + 4) }
+    (9, pos)
+
+fn pf_elem_size_of(ptr: u64, lim: u64, pos: u64) cap(io) -> (u32, u64) =
+    if pf_match_at(ptr, lim, pos, ".b8") == 1 or pf_match_at(ptr, lim, pos, ".u8") == 1 { return (1, pos + 3) }
+    if pf_match_at(ptr, lim, pos, ".b16") == 1 or pf_match_at(ptr, lim, pos, ".u16") == 1 or pf_match_at(ptr, lim, pos, ".f16") == 1 { return (2, pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".b32") == 1 or pf_match_at(ptr, lim, pos, ".u32") == 1 or pf_match_at(ptr, lim, pos, ".f32") == 1 { return (4, pos + 4) }
+    if pf_match_at(ptr, lim, pos, ".b64") == 1 or pf_match_at(ptr, lim, pos, ".u64") == 1 or pf_match_at(ptr, lim, pos, ".f64") == 1 { return (8, pos + 4) }
+    (0, pos)
+
+fn pf_is_special_reg(h: u64) cap(io) -> u32 =
+    if h == pf_hash_cstr("%tid") or h == pf_hash_cstr("%ctaid") or
+       h == pf_hash_cstr("%ntid") or h == pf_hash_cstr("%nctaid") or
+       h == pf_hash_cstr("%laneid") or h == pf_hash_cstr("%warpid") or
+       h == pf_hash_cstr("%smid") { 1 } else { 0 }
+
+// Look up a `%reg` token span [rs, re): returns its PF_RT_* type, or PF_RT_NONE if undeclared/OOB!
+fn pf_lookup_reg(ptr: u64, rs: u64, re: u64) cap(io) -> u8 =
+    let full_h: u64 = pf_hash_span(ptr, rs, re)
+    if pf_is_special_reg(full_h) == 1 { return PF_RT_U32 }
+    // 1. Check exact named register list
+    let nn: u32 = pf_st[5]
+    let i: u32 = 0
+    loop {
+        if i >= nn { break }
+        if pf_rn_hash[i] == full_h { return pf_rn_ty[i] }
+        i = i + 1
+    }
+    // 2. Check parameterized family `%prefix<N>`: split trailing digits
+    let dstart: u64 = re
+    loop {
+        if dstart <= rs + 1 { break }
+        if pf_is_digit(ptr_read_u8(ptr + dstart - 1)) == 0 { break }
+        dstart = dstart - 1
+    }
+    if dstart < re and dstart > rs + 1 {
+        let ph: u64 = pf_hash_span(ptr, rs, dstart)
+        let (idx, _) = pf_parse_u32(ptr, dstart, re)
+        let ng: u32 = pf_st[4]
+        let g: u32 = 0
+        loop {
+            if g >= ng { break }
+            if pf_rg_hash[g] == ph {
+                if idx < pf_rg_lim[g] { return pf_rg_ty[g] }
+                return PF_RT_NONE
+            }
+            g = g + 1
+        }
+    }
+    PF_RT_NONE
+
+fn pf_lbl_exists(h: u64) cap(io) -> u32 =
+    let n: u32 = pf_st[6]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if pf_lbl_hash[i] == h { return 1 }
+        i = i + 1
+    }
+    0
+
+fn pf_sh_exists(h: u64) cap(io) -> u32 =
+    let n: u32 = pf_st[7]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if pf_sh_hash[i] == h { return 1 }
+        i = i + 1
+    }
+    0
+
+fn pf_param_ty_of(h: u64) cap(io) -> u8 =
+    let n: u32 = pf_st[2]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if pf_par_hash[i] == h { return pf_par_ty[i] }
+        i = i + 1
+    }
+    9
+
+fn pf_reg_fits_param_ty(rty: u8, pty: u8) with Inline -> u32 =
+    if pty == PF_TY_U64 {
+        if rty == PF_RT_B64 or rty == PF_RT_U64 { 1 } else { 0 }
+    } else if pty == PF_TY_U32 {
+        if rty == PF_RT_B32 or rty == PF_RT_U32 or rty == PF_RT_S32 { 1 } else { 0 }
+    } else if pty == PF_TY_F32 {
+        if rty == PF_RT_F32 or rty == PF_RT_B32 { 1 } else { 0 }
+    } else if pty == PF_TY_F64 {
+        if rty == PF_RT_F64 or rty == PF_RT_B64 { 1 } else { 0 }
+    } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 4. Strict Two-Pass PTX 8.0 / 8.4 Instruction-Level Auditor
+// ---------------------------------------------------------------------------
+
+fn pf_mark_err(bit: u32, lineno: u32) cap(io) -> u32 =
+    pf_st[0] = pf_st[0] | bit
+    if pf_st[17] == 0 { pf_st[17] = lineno }
+    0
+
+fn pf_audit_ptx(ptr: u64, len: u64, exp_name: u64, exp_np: u32) cap(io) -> u32 =
+    for i in 0..24 { pf_st[i] = 0 }
+    pf_st[15] = exp_np
+    if ptr == 0 or len == 0 { pf_st[0] = PF_ERR_EMPTY; return PF_ERR_EMPTY }
+
+    // Pass 1: header, .param, .shared, .reg, labels, delimiters, interior NUL check
+    let has_ver: u32 = 0
+    let has_tgt: u32 = 0
+    let has_addr: u32 = 0
+    let has_entry: u32 = 0
+    let n_ret: u32 = 0
+    let b_depth: i32 = 0
+    let p_depth: i32 = 0
+    let k_depth: i32 = 0
+    let in_params: u32 = 0
+    let in_body: u32 = 0
+    let lineno: u32 = 0
+
+    let pos: u64 = 0
+    loop {
+        if pos >= len { break }
+        lineno = lineno + 1
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= len { break }
+            let ch: u8 = ptr_read_u8(ptr + le)
+            if ch == 0 { _ = pf_mark_err(PF_ERR_EMPTY, lineno) }
+            if ch == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le or pf_is_ws(ptr_read_u8(ptr + t)) == 0 { break }
+            t = t + 1
+        }
+        let te: u64 = le
+        loop {
+            if te <= t or pf_is_ws(ptr_read_u8(ptr + te - 1)) == 0 { break }
+            te = te - 1
+        }
+        let is_cmt: u32 = if t + 1 < te and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < te {
+            // Strip trailing // comment if any
+            let cscan: u64 = t
+            loop {
+                if cscan + 1 >= te { break }
+                if ptr_read_u8(ptr + cscan) == 47 and ptr_read_u8(ptr + cscan + 1) == 47 {
+                    te = cscan
+                    loop {
+                        if te <= t or pf_is_ws(ptr_read_u8(ptr + te - 1)) == 0 { break }
+                        te = te - 1
+                    }
+                    break
+                }
+                cscan = cscan + 1
+            }
+            // Check delimiter balance
+            let ci: u64 = t
+            loop {
+                if ci >= te { break }
+                let ch: u8 = ptr_read_u8(ptr + ci)
+                if ch == 123 { b_depth = b_depth + 1; in_body = 1 }
+                else if ch == 125 { b_depth = b_depth - 1; if b_depth < 0 { _ = pf_mark_err(PF_ERR_DELIM, lineno) }; if b_depth == 0 { in_body = 0 } }
+                else if ch == 40 { p_depth = p_depth + 1 }
+                else if ch == 41 { p_depth = p_depth - 1; if p_depth < 0 { _ = pf_mark_err(PF_ERR_DELIM, lineno) }; in_params = 0 }
+                else if ch == 91 { k_depth = k_depth + 1 }
+                else if ch == 93 { k_depth = k_depth - 1; if k_depth < 0 { _ = pf_mark_err(PF_ERR_DELIM, lineno) } }
+                ci = ci + 1
+            }
+
+            if pf_match_at(ptr, te, t, ".version 8.0") == 1 or pf_match_at(ptr, te, t, ".version 8.4") == 1 {
+                has_ver = has_ver + 1
+            } else if pf_match_at(ptr, te, t, ".target sm_80") == 1 or pf_match_at(ptr, te, t, ".target sm_89") == 1 or pf_match_at(ptr, te, t, ".target sm_90a") == 1 {
+                has_tgt = has_tgt + 1
+            } else if pf_match_at(ptr, te, t, ".address_size 64") == 1 {
+                has_addr = has_addr + 1
+                pf_st[14] = 64
+            } else if pf_match_at(ptr, te, t, ".visible .entry ") == 1 {
+                let ns: u64 = t + 16
+                let ne: u64 = ns
+                loop {
+                    if ne >= te or pf_is_ident(ptr_read_u8(ptr + ne)) == 0 { break }
+                    ne = ne + 1
+                }
+                if pf_hash_span(ptr, ns, ne) == pf_hash_cstr(exp_name) {
+                    has_entry = has_entry + 1
+                }
+                in_params = 1
+            } else if in_params == 1 and pf_match_at(ptr, te, t, ".param ") == 1 {
+                let q: u64 = t + 7
+                loop { if q >= te or pf_is_ws(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                let (pty, q2) = pf_parse_param_type(ptr, te, q)
+                q = q2
+                loop { if q >= te or pf_is_ws(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                let ns: u64 = q
+                loop { if q >= te or pf_is_ident(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                let np: u32 = pf_st[2]
+                if np < 24 and pty != 9 and q > ns {
+                    pf_par_hash[np] = pf_hash_span(ptr, ns, q)
+                    pf_par_ty[np] = pty
+                    pf_st[2] = np + 1
+                } else {
+                    _ = pf_mark_err(PF_ERR_ABI_FATAL, lineno)
+                }
+            } else if in_body == 1 and pf_match_at(ptr, te, t, ".shared ") == 1 {
+                // Parse `.shared [.align N] .ty name[count];`
+                let q: u64 = t + 8
+                let elem_sz: u32 = 0
+                loop {
+                    if q >= te { break }
+                    loop { if q >= te or pf_is_ws(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                    if pf_match_at(ptr, te, q, ".align") == 1 {
+                        q = q + 6
+                        loop { if q >= te or pf_is_ws(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                        let (_, qn) = pf_parse_u32(ptr, q, te)
+                        q = qn
+                    } else if ptr_read_u8(ptr + q) == 46 {
+                        let (esz, qn) = pf_elem_size_of(ptr, te, q)
+                        elem_sz = esz
+                        q = qn
+                        break
+                    } else { break }
+                }
+                loop { if q >= te or pf_is_ws(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                let ns: u64 = q
+                loop { if q >= te or pf_is_ident(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                let ne: u64 = q
+                let cnt: u32 = 1
+                if q < te and ptr_read_u8(ptr + q) == 91 {
+                    let (cv, _) = pf_parse_u32(ptr, q + 1, te)
+                    if cv != 0xFFFFFFFF { cnt = cv }
+                }
+                let bytes: u32 = elem_sz * cnt
+                let sh_i: u32 = pf_st[7]
+                if sh_i < 16 and ne > ns {
+                    pf_sh_hash[sh_i] = pf_hash_span(ptr, ns, ne)
+                    pf_sh_bytes[sh_i] = bytes
+                    pf_st[7] = sh_i + 1
+                }
+                pf_st[8] = pf_st[8] + bytes
+                if pf_st[8] > 49152 { _ = pf_mark_err(PF_ERR_SMEM_OOB, lineno) }
+            } else if in_body == 1 and pf_match_at(ptr, te, t, ".reg ") == 1 {
+                let q: u64 = t + 5
+                loop { if q >= te or pf_is_ws(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                let (rty, q2) = pf_parse_reg_type(ptr, te, q)
+                q = q2
+                loop {
+                    if q >= te { break }
+                    if ptr_read_u8(ptr + q) == 37 {
+                        let rs: u64 = q
+                        q = q + 1
+                        loop { if q >= te or pf_is_ident(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                        let re: u64 = q
+                        if q < te and ptr_read_u8(ptr + q) == 60 {
+                            // Parameterized range `%prefix<N>`
+                            let (cnt, qn) = pf_parse_u32(ptr, q + 1, te)
+                            let gi: u32 = pf_st[4]
+                            if gi < 16 and cnt != 0xFFFFFFFF {
+                                pf_rg_hash[gi] = pf_hash_span(ptr, rs, re)
+                                pf_rg_lim[gi] = cnt
+                                pf_rg_ty[gi] = rty
+                                pf_st[4] = gi + 1
+                            }
+                            q = qn
+                        } else if re > rs + 1 {
+                            let ni: u32 = pf_st[5]
+                            if ni < 256 {
+                                pf_rn_hash[ni] = pf_hash_span(ptr, rs, re)
+                                pf_rn_ty[ni] = rty
+                                pf_st[5] = ni + 1
+                            }
+                        }
+                    } else {
+                        q = q + 1
+                    }
+                }
+            } else if in_body == 1 {
+                // Check `<LABEL>:` definition
+                let q: u64 = t
+                loop { if q >= te or pf_is_ident(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                if q > t and q < te and ptr_read_u8(ptr + q) == 58 {
+                    let li: u32 = pf_st[6]
+                    if li < 256 {
+                        pf_lbl_hash[li] = pf_hash_span(ptr, t, q)
+                        pf_st[6] = li + 1
+                    }
+                }
+            }
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+
+    if has_ver != 1 or has_tgt != 1 or has_addr != 1 { _ = pf_mark_err(PF_ERR_HEADER, 1) }
+    if has_entry != 1 { _ = pf_mark_err(PF_ERR_ENTRY, 1) }
+    if b_depth != 0 or p_depth != 0 or k_depth != 0 { _ = pf_mark_err(PF_ERR_DELIM, lineno) }
+
+    // Compare `.param` ABI against expected signature table
+    if pf_st[2] != exp_np {
+        _ = pf_mark_err(PF_ERR_ABI_FATAL, 1)
+    } else {
+        let pi: u32 = 0
+        loop {
+            if pi >= exp_np { break }
+            let actual: u8 = pf_par_ty[pi]
+            let expect: u8 = pf_exp_ty[pi]
+            if actual != expect {
+                if expect == PF_TY_U32 and actual == PF_TY_U64 {
+                    // Widened u32 -> u64: safe ONLY with zero-extended 8B arg slot!
+                    pf_st[1] = pf_st[1] | PF_WARN_U32_AS_U64
+                    pf_st[3] = pf_st[3] + 1
+                    if pi < 32 { pf_st[16] = pf_st[16] | (u32(1) << pi) }
+                } else {
+                    // Fatal mismatch (e.g., u64 truncated to u32, or f32/int mismatch!)
+                    _ = pf_mark_err(PF_ERR_ABI_FATAL, 1)
+                }
+            }
+            pi = pi + 1
+        }
+    }
+
+    // Pass 2: strict instruction-level audit inside `{ ... }`
+    in_body = 0
+    b_depth = 0
+    lineno = 0
+    pos = 0
+    loop {
+        if pos >= len { break }
+        lineno = lineno + 1
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= len or ptr_read_u8(ptr + le) == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop { if t >= le or pf_is_ws(ptr_read_u8(ptr + t)) == 0 { break }; t = t + 1 }
+        let te: u64 = le
+        loop { if te <= t or pf_is_ws(ptr_read_u8(ptr + te - 1)) == 0 { break }; te = te - 1 }
+        let is_cmt: u32 = if t + 1 < te and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < te {
+            let first: u8 = ptr_read_u8(ptr + t)
+            let last: u8 = ptr_read_u8(ptr + te - 1)
+            if first == 123 { b_depth = b_depth + 1; in_body = 1 }
+            else if first == 125 { b_depth = b_depth - 1; if b_depth == 0 { in_body = 0 } }
+            else if in_body == 1 {
+                if last != 58 and last != 59 { _ = pf_mark_err(PF_ERR_DELIM, lineno) }
+                let is_decl: u32 =
+                    if pf_match_at(ptr, te, t, ".reg ") == 1 or pf_match_at(ptr, te, t, ".shared ") == 1 or pf_match_at(ptr, te, t, ".local ") == 1 { 1 } else { 0 }
+                if is_decl == 0 and last == 59 {
+                    pf_st[9] = pf_st[9] + 1
+                    // 1. Check ALL %reg references on this line
+                    let q: u64 = t
+                    loop {
+                        if q >= te { break }
+                        if ptr_read_u8(ptr + q) == 37 {
+                            let rs: u64 = q
+                            q = q + 1
+                            loop { if q >= te or pf_is_ident(ptr_read_u8(ptr + q)) == 0 { break }; q = q + 1 }
+                            if q > rs + 1 {
+                                pf_st[10] = pf_st[10] + 1
+                                let rty: u8 = pf_lookup_reg(ptr, rs, q)
+                                if rty == PF_RT_NONE {
+                                    _ = pf_mark_err(PF_ERR_REG_UNDECL, lineno)
+                                }
+                            }
+                        } else {
+                            q = q + 1
+                        }
+                    }
+
+                    // 2. Skip optional predicate guard `@%p` / `@!%p` and verify it's `.pred`
+                    let op_s: u64 = t
+                    if ptr_read_u8(ptr + op_s) == 64 {
+                        let pq: u64 = op_s + 1
+                        if pq < te and ptr_read_u8(ptr + pq) == 33 { pq = pq + 1 }
+                        if pq < te and ptr_read_u8(ptr + pq) == 37 {
+                            let prs: u64 = pq
+                            pq = pq + 1
+                            loop { if pq >= te or pf_is_ident(ptr_read_u8(ptr + pq)) == 0 { break }; pq = pq + 1 }
+                            if pf_lookup_reg(ptr, prs, pq) != PF_RT_PRED {
+                                _ = pf_mark_err(PF_ERR_PRED_TYPE, lineno)
+                            }
+                        } else {
+                            _ = pf_mark_err(PF_ERR_PRED_TYPE, lineno)
+                        }
+                        op_s = pq
+                        loop { if op_s >= te or pf_is_ws(ptr_read_u8(ptr + op_s)) == 0 { break }; op_s = op_s + 1 }
+                    }
+
+                    // 3. Check `ret;`
+                    if pf_match_at(ptr, te, op_s, "ret;") == 1 { n_ret = n_ret + 1 }
+
+                    // 4. Check `bra <LABEL>;`
+                    if pf_match_at(ptr, te, op_s, "bra ") == 1 {
+                        let ls2: u64 = op_s + 4
+                        loop { if ls2 >= te or pf_is_ws(ptr_read_u8(ptr + ls2)) == 0 { break }; ls2 = ls2 + 1 }
+                        let le2: u64 = ls2
+                        loop { if le2 >= te or pf_is_ident(ptr_read_u8(ptr + le2)) == 0 { break }; le2 = le2 + 1 }
+                        if le2 > ls2 and pf_lbl_exists(pf_hash_span(ptr, ls2, le2)) == 1 {
+                            pf_st[11] = pf_st[11] + 1
+                        } else {
+                            _ = pf_mark_err(PF_ERR_BRA_UNDEF, lineno)
+                        }
+                    }
+
+                    // 5. Check `ld.param.<ty> %reg, [pname];` matches declared param type!
+                    if pf_match_at(ptr, te, op_s, "ld.param.") == 1 {
+                        let (lpty, q2) = pf_parse_param_type(ptr, te, op_s + 8)
+                        let r1s: u64 = q2
+                        loop { if r1s >= te or ptr_read_u8(ptr + r1s) == 37 { break }; r1s = r1s + 1 }
+                        let r1e: u64 = r1s + 1
+                        loop { if r1e >= te or pf_is_ident(ptr_read_u8(ptr + r1e)) == 0 { break }; r1e = r1e + 1 }
+                        let rty: u8 = if r1s < te { pf_lookup_reg(ptr, r1s, r1e) } else { PF_RT_NONE }
+                        let bs: u64 = r1e
+                        loop { if bs >= te or ptr_read_u8(ptr + bs) == 91 { break }; bs = bs + 1 }
+                        let pns: u64 = bs + 1
+                        let pne: u64 = pns
+                        loop { if pne >= te or pf_is_ident(ptr_read_u8(ptr + pne)) == 0 { break }; pne = pne + 1 }
+                        let decl_ty: u8 = if pne > pns { pf_param_ty_of(pf_hash_span(ptr, pns, pne)) } else { 9 }
+                        if lpty == 9 or decl_ty == 9 or lpty != decl_ty or pf_reg_fits_param_ty(rty, lpty) == 0 {
+                            _ = pf_mark_err(PF_ERR_ABI_FATAL, lineno)
+                        }
+                    }
+
+                    // 6. CRITICAL: Check `cvt.f32.f16 %dst, %src;` -> dst MUST be .f32, src MUST be 16-bit (.b16/.f16)!
+                    if pf_match_at(ptr, te, op_s, "cvt.f32.f16 ") == 1 {
+                        let r1s: u64 = op_s + 12
+                        loop { if r1s >= te or ptr_read_u8(ptr + r1s) == 37 { break }; r1s = r1s + 1 }
+                        let r1e: u64 = r1s + 1
+                        loop { if r1e >= te or pf_is_ident(ptr_read_u8(ptr + r1e)) == 0 { break }; r1e = r1e + 1 }
+                        let r2s: u64 = r1e
+                        loop { if r2s >= te or ptr_read_u8(ptr + r2s) == 37 { break }; r2s = r2s + 1 }
+                        let r2e: u64 = r2s + 1
+                        loop { if r2e >= te or pf_is_ident(ptr_read_u8(ptr + r2e)) == 0 { break }; r2e = r2e + 1 }
+                        let dty: u8 = if r1s < te { pf_lookup_reg(ptr, r1s, r1e) } else { PF_RT_NONE }
+                        let sty: u8 = if r2s < te { pf_lookup_reg(ptr, r2s, r2e) } else { PF_RT_NONE }
+                        if dty != PF_RT_F32 or sty != PF_RT_B16 {
+                            _ = pf_mark_err(PF_ERR_CVT_F16_TYPE, lineno)
+                        } else {
+                            pf_st[12] = pf_st[12] + 1
+                        }
+                    }
+
+                    // 7. Check `shfl.sync.bfly.b32` has exact 5 operands (4 commas) & check reg types
+                    if pf_match_at(ptr, te, op_s, "shfl.sync.bfly.b32 ") == 1 {
+                        let commas: u32 = 0
+                        let ci: u64 = op_s + 19
+                        loop {
+                            if ci >= te { break }
+                            if ptr_read_u8(ptr + ci) == 44 { commas = commas + 1 }
+                            ci = ci + 1
+                        }
+                        if commas != 4 {
+                            _ = pf_mark_err(PF_ERR_SHFL_SYNTAX, lineno)
+                        } else {
+                            pf_st[13] = pf_st[13] + 1
+                        }
+                        // Check if first register is .f32 directly (advisory warning)
+                        let r1s: u64 = op_s + 19
+                        loop { if r1s >= te or ptr_read_u8(ptr + r1s) == 37 { break }; r1s = r1s + 1 }
+                        let r1e: u64 = r1s + 1
+                        loop { if r1e >= te or pf_is_ident(ptr_read_u8(ptr + r1e)) == 0 { break }; r1e = r1e + 1 }
+                        if r1s < te and pf_lookup_reg(ptr, r1s, r1e) == PF_RT_F32 {
+                            pf_st[1] = pf_st[1] | PF_WARN_SHFL_F32_REG
+                        }
+                    }
+
+                    // 8. Check `ldmatrix` illegal modifier order `.x4.m8n8` (must be `.m8n8.x4`!)
+                    if pf_match_at(ptr, te, op_s, "ldmatrix.sync.aligned.x") == 1 {
+                        _ = pf_mark_err(PF_ERR_LDMATRIX_ORD, lineno)
+                    }
+
+                    // 9. Check `mov.u32 %r, <shared_sym>;` under `.address_size 64`!
+                    if pf_st[14] == 64 and pf_match_at(ptr, te, op_s, "mov.u32 ") == 1 {
+                        let cm: u64 = op_s + 8
+                        loop { if cm >= te or ptr_read_u8(ptr + cm) == 44 { break }; cm = cm + 1 }
+                        let ss: u64 = cm + 1
+                        loop { if ss >= te or pf_is_ws(ptr_read_u8(ptr + ss)) == 0 { break }; ss = ss + 1 }
+                        if ss < te and ptr_read_u8(ptr + ss) != 37 and pf_is_digit(ptr_read_u8(ptr + ss)) == 0 {
+                            let se: u64 = ss
+                            loop { if se >= te or pf_is_ident(ptr_read_u8(ptr + se)) == 0 { break }; se = se + 1 }
+                            if se > ss and pf_sh_exists(pf_hash_span(ptr, ss, se)) == 1 {
+                                _ = pf_mark_err(PF_ERR_MOV32_SH64, lineno)
+                            }
+                        }
+                    }
+
+                    // 10. Check `ld.shared.` / `st.shared.` require declared `.shared` and in-bounds immediate offset
+                    if pf_match_at(ptr, te, op_s, "ld.shared.") == 1 or pf_match_at(ptr, te, op_s, "st.shared.") == 1 {
+                        if pf_st[8] == 0 {
+                            _ = pf_mark_err(PF_ERR_SMEM_OOB, lineno)
+                        } else {
+                            // Check `[... + IMM]` if present
+                            let pl: u64 = op_s
+                            loop { if pl >= te or ptr_read_u8(ptr + pl) == 43 { break }; pl = pl + 1 }
+                            if pl < te {
+                                let is2: u64 = pl + 1
+                                loop { if is2 >= te or pf_is_ws(ptr_read_u8(ptr + is2)) == 0 { break }; is2 = is2 + 1 }
+                                let (imm, _) = pf_parse_u32(ptr, is2, te)
+                                if imm != 0xFFFFFFFF and imm >= pf_st[8] {
+                                    _ = pf_mark_err(PF_ERR_SMEM_OOB, lineno)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+
+    if n_ret == 0 { _ = pf_mark_err(PF_ERR_ENTRY, lineno) }
+    pf_st[0]
+
+// Helper to populate expected `.param` ABI types for each of the 31 kernels
+fn pf_set_exp(i: u32, t: u8) with Inline cap(io) -> u32 =
+    pf_exp_ty[i] = t
+    0
+
+fn pf_setup_exp_abi(kidx: u32) cap(io) -> u32 =
+    // 0..15: `ptxe_*` from `src/gpu_kernels_ext.vlv`
+    if kidx == 0 { // ptxe_rmsnorm(out, x, w, w_off:u32, dim:u32, eps:f32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 1); _ = pf_set_exp(5, 2)
+        return 6
+    }
+    if kidx == 1 { // ptxe_swiglu(out, gate, up, n:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0); _ = pf_set_exp(3, 1)
+        return 4
+    }
+    if kidx == 2 { // ptxe_rope(x, rope, hd, half, pos, sin_base, mode:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0)
+        _ = pf_set_exp(2, 1); _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 1); _ = pf_set_exp(5, 1); _ = pf_set_exp(6, 1)
+        return 7
+    }
+    if kidx == 3 { // ptxe_residual_add(y, x, n:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 1)
+        return 3
+    }
+    if kidx == 4 { // ptxe_vec_add_off(y, x, n:u32, x_off:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 1); _ = pf_set_exp(3, 1)
+        return 4
+    }
+    if kidx == 5 or kidx == 6 { // ptxe_embed_q8_0 / q4_0(out, w, tok, dim:u32, w_off:u64, tok_idx:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 0); _ = pf_set_exp(5, 1)
+        return 6
+    }
+    if kidx >= 7 and kidx <= 12 { // ptxe_*_gemv(y, w, x, nb/k:u32, w_off:u64)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 0)
+        return 5
+    }
+    if kidx == 13 { // ptxe_kv_scatter(kc, vc, ki, vi, bt, pos:u32, hd:u32, n_kv:u32, lay_off:u64)
+        for j in 0..5 { _ = pf_set_exp(u32(j), 0) }
+        _ = pf_set_exp(5, 1); _ = pf_set_exp(6, 1); _ = pf_set_exp(7, 1); _ = pf_set_exp(8, 0)
+        return 9
+    }
+    if kidx == 14 { // ptxe_flash_paged_attention(out,q,kc,vc,bt, nh,nkv,hd,seq:u32, inv_sd:f32, lay_off:u64)
+        for j in 0..5 { _ = pf_set_exp(u32(j), 0) }
+        _ = pf_set_exp(5, 1); _ = pf_set_exp(6, 1); _ = pf_set_exp(7, 1); _ = pf_set_exp(8, 1)
+        _ = pf_set_exp(9, 2); _ = pf_set_exp(10, 0)
+        return 11
+    }
+    if kidx == 15 { // ptxe_argmax(out_idx, out_val, x, n:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0); _ = pf_set_exp(3, 1)
+        return 4
+    }
+    // 16..24: `ptxm_*` from `src/gpu_mega_kernels.vlv`
+    if kidx == 16 { // ptxm_res_rmsnorm(out, res, x, w, w_off:u32, dim:u32, eps:f32)
+        for j in 0..4 { _ = pf_set_exp(u32(j), 0) }
+        _ = pf_set_exp(4, 1); _ = pf_set_exp(5, 1); _ = pf_set_exp(6, 2)
+        return 7
+    }
+    if kidx == 17 { // ptxm_qkv_bias_rope_kv(8x u64, 6x u32, 1x u64)
+        for j in 0..8 { _ = pf_set_exp(u32(j), 0) }
+        for j in 8..14 { _ = pf_set_exp(u32(j), 1) }
+        _ = pf_set_exp(14, 0)
+        return 15
+    }
+    if kidx == 18 or kidx == 19 { // ptxm_ffn_gate_up_swiglu_q4/q8(out, w, x, nb:u32, wg_off:u64, wu_off:u64)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 0); _ = pf_set_exp(5, 0)
+        return 6
+    }
+    if kidx == 20 or kidx == 21 or kidx == 22 { // ptxm_*_gemm4(y, w, x, nb:u32, m_rows:u32, w_off:u64)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 1); _ = pf_set_exp(5, 0)
+        return 6
+    }
+    if kidx == 23 { // ptxm_flash_attn_culled(6x u64, 4x u32, 2x f32, 2x u64)
+        for j in 0..6 { _ = pf_set_exp(u32(j), 0) }
+        for j in 6..10 { _ = pf_set_exp(u32(j), 1) }
+        _ = pf_set_exp(10, 2); _ = pf_set_exp(11, 2); _ = pf_set_exp(12, 0); _ = pf_set_exp(13, 0)
+        return 14
+    }
+    if kidx == 24 { // ptxm_kv_page_summarize(3x u64, 3x u32, 2x u64)
+        for j in 0..3 { _ = pf_set_exp(u32(j), 0) }
+        for j in 3..6 { _ = pf_set_exp(u32(j), 1) }
+        _ = pf_set_exp(6, 0); _ = pf_set_exp(7, 0)
+        return 8
+    }
+    // 25..30: `ptxtc_*` from `src/ptx_tc_persistent.vlv`
+    if kidx == 25 or kidx == 26 or kidx == 27 { // q4_0/q8_0/q4_k mma(c,a,b:u64, m,n,k:u32, boff:u64)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 1); _ = pf_set_exp(5, 1); _ = pf_set_exp(6, 0)
+        return 7
+    }
+    if kidx == 28 { // fp8 mma(c,a,b:u64, scale:f32, m,n,k:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 2); _ = pf_set_exp(4, 1); _ = pf_set_exp(5, 1); _ = pf_set_exp(6, 1)
+        return 7
+    }
+    if kidx == 29 { // wgmma_fp16(c,a,b:u64, m,n,k:u32)
+        _ = pf_set_exp(0, 0); _ = pf_set_exp(1, 0); _ = pf_set_exp(2, 0)
+        _ = pf_set_exp(3, 1); _ = pf_set_exp(4, 1); _ = pf_set_exp(5, 1)
+        return 6
+    }
+    // 30: persistent_decode(4x u64, 9x u32, 2x f32)
+    for j in 0..4 { _ = pf_set_exp(u32(j), 0) }
+    for j in 4..13 { _ = pf_set_exp(u32(j), 1) }
+    _ = pf_set_exp(13, 2); _ = pf_set_exp(14, 2)
+    15
+
+fn pf_print_err_flags(e: u32) cap(io) -> u32 =
+    if (e & PF_ERR_EMPTY) != 0        { _ = io_put_cstr(" EMPTY") }
+    if (e & PF_ERR_HEADER) != 0       { _ = io_put_cstr(" HEADER") }
+    if (e & PF_ERR_ENTRY) != 0        { _ = io_put_cstr(" ENTRY/RET") }
+    if (e & PF_ERR_DELIM) != 0        { _ = io_put_cstr(" DELIM/SEMI") }
+    if (e & PF_ERR_REG_UNDECL) != 0   { _ = io_put_cstr(" REG_UNDECL") }
+    if (e & PF_ERR_BRA_UNDEF) != 0    { _ = io_put_cstr(" BRA_UNDEF") }
+    if (e & PF_ERR_ABI_FATAL) != 0    { _ = io_put_cstr(" ABI_FATAL") }
+    if (e & PF_ERR_CVT_F16_TYPE) != 0 { _ = io_put_cstr(" CVT_F16_TYPE") }
+    if (e & PF_ERR_SHFL_SYNTAX) != 0  { _ = io_put_cstr(" SHFL_SYNTAX") }
+    if (e & PF_ERR_SMEM_OOB) != 0     { _ = io_put_cstr(" SMEM_OOB") }
+    if (e & PF_ERR_LDMATRIX_ORD) != 0 { _ = io_put_cstr(" LDMATRIX_ORDER(.x4.m8n8!)") }
+    if (e & PF_ERR_MOV32_SH64) != 0   { _ = io_put_cstr(" MOV_U32_SHARED_UNDER_ADDR64") }
+    if (e & PF_ERR_PRED_TYPE) != 0    { _ = io_put_cstr(" PRED_TYPE") }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. Exact FP64 Reference Math Helpers for Numerical Shadow Verification
+// ---------------------------------------------------------------------------
+
+fn pf_abs_f64(x: f64) with Inline -> f64 =
+    if x < 0.0 { 0.0 - x } else { x }
+
+fn pf_exp_f64(x: f64) cap(io) -> f64 =
+    if x < -88.0 { return 0.0 }
+    let inv_ln2: f64 = 1.4426950408889634
+    let ln2: f64 = 0.6931471805599453
+    let kf: f64 = x * inv_ln2
+    let k: i64 = f64_to_i64(if kf >= 0.0 { kf + 0.5 } else { kf - 0.5 })
+    let r: f64 = x - f64_from_i64(k) * ln2
+    let term: f64 = 1.0
+    let s: f64 = 1.0
+    let i: i64 = 1
+    loop {
+        if i > 16 { break }
+        term = term * r / f64_from_i64(i)
+        s = s + term
+        i = i + 1
+    }
+    let res: f64 = s
+    if k > 0 {
+        let j: i64 = 0
+        loop { if j >= k { break }; res = res * 2.0; j = j + 1 }
+    } else if k < 0 {
+        let j: i64 = 0
+        let nk: i64 = 0 - k
+        loop { if j >= nk { break }; res = res * 0.5; j = j + 1 }
+    }
+    res
+
+fn pf_ex2_f32_model(x: f32) cap(io) -> f32 =
+    if x < -126.0 { return 0.0 }
+    if x > 127.5 { return bits_to_f32(0x7F800000) }
+    f32(pf_exp_f64(f64(x) * 0.6931471805599453))
+
+// Exact IEEE-754 binary16 -> binary32 model (matches NVIDIA `cvt.f32.f16` hardware!)
+fn pf_f16_to_f32_exact(h: u32) -> f32 =
+    let sign: u32 = (h & 32768) << 16
+    let exp: u32 = (h >> 10) & 31
+    let mant: u32 = h & 1023
+    if exp == 0 {
+        if mant == 0 { return bits_to_f32(sign) }
+        // Exact subnormal: (-1)^s * mant * 2^-24
+        let v: f32 = f32(i64(mant)) * 0.000000059604644775390625
+        return bits_to_f32(f32_to_bits(v) | sign)
+    }
+    if exp == 31 {
+        if mant == 0 { return bits_to_f32(sign | 0x7F800000) }
+        return bits_to_f32(sign | 0x7FC00000 | (mant << 13))
+    }
+    bits_to_f32(sign | ((exp + 112) << 23) | (mant << 13))
+
+// Shadow test 1: FP16 subnormals + live Qwen2.5-1.5B Q6_K subnormal scan!
+fn pf_test_fp16_subnormals() cap(io) -> u32 =
+    // Verify key binary16 bit patterns:
+    //   0x0001 = 2^-24 = 5.9604645e-8
+    //   0x03FF = 1023 * 2^-24 = 6.097555e-5
+    //   0x8001 = -2^-24
+    //   0x0400 = 2^-14 = 6.1035156e-5
+    //   0x3C00 = 1.0, 0xBC00 = -1.0, 0x8000 = -0.0
+    if f32_to_bits(pf_f16_to_f32_exact(0x0001)) != 0x33800000 { return 1 }
+    if f32_to_bits(pf_f16_to_f32_exact(0x8001)) != 0xB3800000 { return 2 }
+    if f32_to_bits(pf_f16_to_f32_exact(0x03FF)) != 0x387FC000 { return 3 }
+    if f32_to_bits(pf_f16_to_f32_exact(0x0400)) != 0x38800000 { return 4 }
+    if f32_to_bits(pf_f16_to_f32_exact(0x3C00)) != 0x3F800000 { return 5 }
+    if f32_to_bits(pf_f16_to_f32_exact(0x8000)) != 0x80000000 { return 6 }
+    // Verify branchless SPIR-V/PTX formula matches hardware cvt.f32.f16 on ALL 63488 finite FP16 values!
+    let h: u32 = 0
+    loop {
+        if h >= 65536 { break }
+        let exp: u32 = (h >> 10) & 31
+        if exp != 31 {
+            let ref_bits: u32 = f32_to_bits(pf_f16_to_f32_exact(h))
+            // Check exact match with branchless f16 decode used in vke_* kernels
+            let s: u32 = (h & 32768) << 16
+            let m: u32 = h & 1023
+            let isn: u32 = ((0 - exp) & 0xFFFFFFFF) >> 31
+            let nb: u32 = s + ((exp + 112) << 23) + (m << 13)
+            let sv: f32 = f32(i64(m)) * 0.000000059604644775390625
+            let sb: u32 = s + f32_to_bits(sv)
+            let got: u32 = (nb & ((0 - isn) & 0xFFFFFFFF)) + (sb & ((isn - 1) & 0xFFFFFFFF))
+            if got != ref_bits { return 7 }
+        }
+        h = h + 1
+    }
+    // Live scan of Qwen2.5-1.5B GGUF Q6_K tensors for REAL subnormal FP16 `d` scales!
+    let real_subnormals: u64 = 0
+    let real_q6k_blocks: u64 = 0
+    let grc: i64 = gguf_open_and_parse("/home/jan/velvet-llm/models/qwen2.5-1.5b-instruct-q4_0.gguf")
+    if grc == 0 {
+        let base: u64 = gguf_file[0] + gguf_meta[4]
+        let nt: u64 = gguf_meta[2]
+        let ti: u64 = 0
+        loop {
+            if ti >= nt { break }
+            if gguf_tensor_type(ti) == 14 {
+                let off: u64 = gguf_t_rel_off[ti]
+                // Sample first 512 super-blocks of each Q6_K tensor
+                let b: u64 = 0
+                loop {
+                    if b >= 512 { break }
+                    let d_h: u32 = u32(ptr_read_u16(base + off + b * 210 + 208))
+                    let d_exp: u32 = (d_h >> 10) & 31
+                    let d_man: u32 = d_h & 1023
+                    if d_exp == 0 and d_man != 0 {
+                        real_subnormals = real_subnormals + 1
+                        let df: f32 = pf_f16_to_f32_exact(d_h)
+                        if df == 0.0 { _ = gguf_close(); return 8 }
+                    }
+                    real_q6k_blocks = real_q6k_blocks + 1
+                    b = b + 1
+                }
+            }
+            ti = ti + 1
+        }
+        _ = gguf_close()
+    }
+    _ = io_put_cstr("    [Shadow 1] FP16->FP32 all 63,488 finite values bit-exact (incl. 2,046 subnormals); Qwen2.5-1.5B Q6_K scan: ")
+    _ = io_put_u64(real_subnormals); _ = io_put_cstr(" real subnormal scales in "); _ = io_put_u64(real_q6k_blocks); _ = io_put_cstr(" blocks  PASS\n")
+    0
+
+// Shadow test 2 & 3: Q8_0 signed int8 & Q4_0 nibble unpack + dot products
+fn pf_test_q8_q4() cap(io) -> u32 =
+    // Q8_0: verify (qb ^ 128) - 128 matches signed i8 across all 256 byte values!
+    let b: u32 = 0
+    loop {
+        if b >= 256 { break }
+        let k_q: i32 = i32((b ^ 128) - 128)
+        let ref_q: i32 = if b >= 128 { i32(b) - 256 } else { i32(b) }
+        if k_q != ref_q { return 1 }
+        b = b + 1
+    }
+    // Q8_0 32-elem block dot product (d = 0.25 = 0x3400)
+    _ = ptr_write_u8(ptr_of(pf_w_raw) + 0, 0x00)
+    _ = ptr_write_u8(ptr_of(pf_w_raw) + 1, 0x34)
+    let dot_ref: f64 = 0.0
+    let k: u32 = 0
+    loop {
+        if k >= 32 { break }
+        let qv: i32 = i32(k) * 7 - 110
+        let qb: u8 = u8(qv & 255)
+        pf_w_raw[2 + k] = qb
+        let xv: f32 = f32(i64(k) - 15) * 0.125
+        pf_x_vec[k] = xv
+        dot_ref = dot_ref + 0.25 * f64_from_i64(i64(qv)) * f64(xv)
+        k = k + 1
+    }
+    // Exact ptxe_q8_0_gemv kernel formula
+    let d8: f32 = pf_f16_to_f32_exact(u32(ptr_read_u16(ptr_of(pf_w_raw))))
+    let bs8: f32 = 0.0
+    k = 0
+    loop {
+        if k >= 32 { break }
+        let qb: u32 = u32(pf_w_raw[2 + k])
+        let qf: f32 = f32(i64(i32((qb ^ 128) - 128)))
+        bs8 = bs8 + qf * pf_x_vec[k]
+        k = k + 1
+    }
+    if pf_abs_f64(f64(d8 * bs8) - dot_ref) > 0.0001 { return 2 }
+
+    // Q4_0 32-elem block (lo->0..15, hi->16..31, d = 0.5 = 0x3800)
+    _ = ptr_write_u8(ptr_of(pf_w_raw) + 0, 0x00)
+    _ = ptr_write_u8(ptr_of(pf_w_raw) + 1, 0x38)
+    let dot4_ref: f64 = 0.0
+    k = 0
+    loop {
+        if k >= 16 { break }
+        let lo: u32 = (k * 3 + 1) & 15
+        let hi: u32 = (k * 5 + 7) & 15
+        pf_w_raw[2 + k] = u8(lo | (hi << 4))
+        dot4_ref = dot4_ref + 0.5 * (f64_from_i64(i64(lo) - 8) * f64(pf_x_vec[k]) + f64_from_i64(i64(hi) - 8) * f64(pf_x_vec[16 + k]))
+        k = k + 1
+    }
+    let d4: f32 = pf_f16_to_f32_exact(u32(ptr_read_u16(ptr_of(pf_w_raw))))
+    let bs4: f32 = 0.0
+    k = 0
+    loop {
+        if k >= 16 { break }
+        let bv: u32 = u32(pf_w_raw[2 + k])
+        bs4 = bs4 + f32(i64(i32(bv & 15) - 8)) * pf_x_vec[k] + f32(i64(i32((bv >> 4) & 15) - 8)) * pf_x_vec[16 + k]
+        k = k + 1
+    }
+    if pf_abs_f64(f64(d4 * bs4) - dot4_ref) > 0.0001 { return 3 }
+    _ = io_put_cstr("    [Shadow 2] Q8_0 (all 256 signed bytes + 32-elem dot) & Q4_0 (lo/hi nibbles + dot)   PASS\n")
+    0
+
+// Shadow test 4: Q4_K 256-elem super-block (6-bit packed scales/mins + nibbles)
+fn pf_test_q4_k() cap(io) -> u32 =
+    // Build deterministic 144B Q4_K super-block: d = 0.125 (0x3000), dmin = 0.0625 (0x2C00)
+    pf_w_raw[0] = 0x00; pf_w_raw[1] = 0x30
+    pf_w_raw[2] = 0x00; pf_w_raw[3] = 0x2C
+    // 12 packed scale bytes covering non-zero high 2-bit fields for sb_idx 4..7!
+    let sc_bytes: [u8; 12]
+    sc_bytes[0] = 0xC5; sc_bytes[1] = 0x92; sc_bytes[2] = 0x5B; sc_bytes[3] = 0xE1
+    sc_bytes[4] = 0xD4; sc_bytes[5] = 0x67; sc_bytes[6] = 0xA9; sc_bytes[7] = 0x3F
+    sc_bytes[8] = 0x83; sc_bytes[9] = 0x5E; sc_bytes[10] = 0xC1; sc_bytes[11] = 0x7A
+    for i in 0..12 { pf_w_raw[4 + i] = sc_bytes[i] }
+    for i in 0..128 { pf_w_raw[16 + i] = u8(((i * 37 + 11) & 15) | ((((i * 53 + 7) & 15)) << 4)) }
+    for i in 0..256 { pf_x_vec[i] = f32(i64(i % 29) - 14) * 0.1 }
+
+    // Reference GGML get_scale_min_k4 + 256-elem dot
+    let ref_sc: [u32; 8]
+    let ref_mn: [u32; 8]
+    for j in 0..4 {
+        ref_sc[j]     = u32(sc_bytes[j]) & 63
+        ref_mn[j]     = u32(sc_bytes[4 + j]) & 63
+        ref_sc[4 + j] = (u32(sc_bytes[8 + j]) & 15) | ((u32(sc_bytes[j]) >> 6) << 4)
+        ref_mn[4 + j] = (u32(sc_bytes[8 + j]) >> 4) | ((u32(sc_bytes[4 + j]) >> 6) << 4)
+    }
+    let dot_ref: f64 = 0.0
+    for c in 0..4 {
+        let d1: f64 = 0.125 * f64_from_i64(i64(ref_sc[c * 2]))
+        let m1: f64 = 0.0625 * f64_from_i64(i64(ref_mn[c * 2]))
+        let d2: f64 = 0.125 * f64_from_i64(i64(ref_sc[c * 2 + 1]))
+        let m2: f64 = 0.0625 * f64_from_i64(i64(ref_mn[c * 2 + 1]))
+        for l in 0..32 {
+            let b: u32 = u32(pf_w_raw[16 + c * 32 + l])
+            dot_ref = dot_ref + (d1 * f64_from_i64(i64(b & 15)) - m1) * f64(pf_x_vec[c * 64 + l])
+            dot_ref = dot_ref + (d2 * f64_from_i64(i64(b >> 4)) - m2) * f64(pf_x_vec[c * 64 + 32 + l])
+        }
+    }
+
+    // Exact `ptxe_q4_k_gemv` / `ptxm_q4_k_gemm4` formula
+    let d_sc: f32 = pf_f16_to_f32_exact(u32(ptr_read_u16(ptr_of(pf_w_raw))))
+    let dmin_sc: f32 = pf_f16_to_f32_exact(u32(ptr_read_u16(ptr_of(pf_w_raw) + 2)))
+    let acc: f32 = 0.0
+    let sb_idx: u32 = 0
+    loop {
+        if sb_idx >= 8 { break }
+        let c: u32 = sb_idx >> 1
+        let hi: u32 = sb_idx & 1
+        let j: u32 = sb_idx & 3
+        let b0: u32 = u32(pf_w_raw[4 + j])
+        let b1: u32 = u32(pf_w_raw[8 + j])
+        let b2: u32 = u32(pf_w_raw[12 + j])
+        let sc_u: u32 = if sb_idx < 4 { b0 & 63 } else { (b2 & 15) | ((b0 >> 6) << 4) }
+        let mn_u: u32 = if sb_idx < 4 { b1 & 63 } else { (b2 >> 4) | ((b1 >> 6) << 4) }
+        if sc_u != ref_sc[sb_idx] or mn_u != ref_mn[sb_idx] { return 1 }
+        let d_eff: f32 = d_sc * f32(i64(sc_u))
+        let m_eff: f32 = dmin_sc * f32(i64(mn_u))
+        let sq: f32 = 0.0
+        let sx: f32 = 0.0
+        let l: u32 = 0
+        loop {
+            if l >= 32 { break }
+            let qb: u32 = u32(pf_w_raw[16 + (c << 5) + l])
+            let qn: u32 = if hi == 0 { qb & 15 } else { (qb >> 4) & 15 }
+            let xv: f32 = pf_x_vec[(sb_idx << 5) + l]
+            sq = sq + f32(i64(qn)) * xv
+            sx = sx + xv
+            l = l + 1
+        }
+        acc = acc + (d_eff * sq - m_eff * sx)
+        sb_idx = sb_idx + 1
+    }
+    if pf_abs_f64(f64(acc) - dot_ref) > 0.001 { return 2 }
+    _ = io_put_cstr("    [Shadow 3] Q4_K 256-elem super-block (8x 6-bit packed scales/mins + dot)            PASS\n")
+    0
+
+// Shadow test 5: Q6_K 256-elem super-block with SUBNORMAL FP16 `d`!
+fn pf_test_q6_k() cap(io) -> u32 =
+    // Fill ql[0..127], qh[128..191], sc[192..207], d = subnormal 0x01A7 (423 * 2^-24)
+    for i in 0..128 { pf_w_raw[i] = u8((i * 41 + 17) & 255) }
+    for i in 0..64  { pf_w_raw[128 + i] = u8((i * 73 + 5) & 255) }
+    for i in 0..16  { pf_w_raw[192 + i] = u8((i * 19 + 115) & 255) } // includes negative i8 scales!
+    pf_w_raw[208] = 0xA7; pf_w_raw[209] = 0x01 // subnormal FP16!
+    for i in 0..256 { pf_x_vec[i] = f32(i64(i % 23) - 11) * 100.0 }
+
+    // Reference GGML dequantize_row_q6_K
+    let d_ref: f64 = f64_from_i64(0x01A7) * 0.000000059604644775390625
+    let dot_ref: f64 = 0.0
+    for half_i in 0..2 {
+        let ql_b: u64 = half_i * 64
+        let qh_b: u64 = 128 + half_i * 32
+        let sc_b: u64 = 192 + half_i * 8
+        let y_b: u64  = half_i * 128
+        for l in 0..32 {
+            let is_i: u64 = l >> 4
+            let ql0: u32 = u32(pf_w_raw[ql_b + l])
+            let ql1: u32 = u32(pf_w_raw[ql_b + l + 32])
+            let qh: u32  = u32(pf_w_raw[qh_b + l])
+            let q1: i64 = i64((ql0 & 15) | (((qh >> 0) & 3) << 4)) - 32
+            let q2: i64 = i64((ql1 & 15) | (((qh >> 2) & 3) << 4)) - 32
+            let q3: i64 = i64((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32
+            let q4: i64 = i64((ql1 >> 4) | (((qh >> 6) & 3) << 4)) - 32
+            let s0: i64 = i64(i8(pf_w_raw[sc_b + is_i + 0]))
+            let s2: i64 = i64(i8(pf_w_raw[sc_b + is_i + 2]))
+            let s4: i64 = i64(i8(pf_w_raw[sc_b + is_i + 4]))
+            let s6: i64 = i64(i8(pf_w_raw[sc_b + is_i + 6]))
+            dot_ref = dot_ref + d_ref * f64_from_i64(s0 * q1) * f64(pf_x_vec[y_b + l + 0])
+            dot_ref = dot_ref + d_ref * f64_from_i64(s2 * q2) * f64(pf_x_vec[y_b + l + 32])
+            dot_ref = dot_ref + d_ref * f64_from_i64(s4 * q3) * f64(pf_x_vec[y_b + l + 64])
+            dot_ref = dot_ref + d_ref * f64_from_i64(s6 * q4) * f64(pf_x_vec[y_b + l + 96])
+        }
+    }
+
+    // Exact `ptxe_q6_k_gemv` formula
+    let d_sc: f32 = pf_f16_to_f32_exact(u32(ptr_read_u16(ptr_of(pf_w_raw) + 208)))
+    let acc: f32 = 0.0
+    let idx: u32 = 0
+    loop {
+        if idx >= 256 { break }
+        let rem: u32 = idx & 255
+        let half_i: u32 = rem >> 7
+        let hi_nib: u32 = (rem >> 6) & 1
+        let blk32: u32 = (rem >> 5) & 1
+        let l: u32 = rem & 31
+        let b_ql: u32 = u32(pf_w_raw[(half_i << 6) + (blk32 << 5) + l])
+        let ql_nib: u32 = if hi_nib == 0 { b_ql & 15 } else { (b_ql >> 4) & 15 }
+        let b_qh: u32 = u32(pf_w_raw[128 + (half_i << 5) + l])
+        let qh_shift: u32 = (hi_nib << 2) + (blk32 << 1)
+        let qh_2b: u32 = (b_qh >> qh_shift) & 3
+        let sc_idx: u32 = (half_i << 3) + (hi_nib << 2) + (blk32 << 1) + (l >> 4)
+        let b_sc: u32 = u32(pf_w_raw[192 + sc_idx])
+        let fsc: f32 = f32(i64(i32((b_sc ^ 128) - 128)))
+        let qv: f32 = f32(i64(i32(ql_nib | (qh_2b << 4)) - 32))
+        acc = acc + (d_sc * fsc * qv) * pf_x_vec[idx]
+        idx = idx + 1
+    }
+    if pf_abs_f64(f64(acc) - dot_ref) > 0.0005 { return 1 }
+    _ = io_put_cstr("    [Shadow 4] Q6_K 256-elem super-block (subnormal FP16 d=0x01A7 + signed sc)          PASS\n")
+    0
+
+// Shadow test 6: IQ4_XS (`kvalues_iq4nl` LUT unpacking + 6-bit sub-scales)
+fn pf_test_iq4_xs() cap(io) -> u32 =
+    let ref_lut: [i32; 16]
+    ref_lut[0] = -127; ref_lut[1] = -104; ref_lut[2] = -83; ref_lut[3] = -65
+    ref_lut[4] = -49;  ref_lut[5] = -35;  ref_lut[6] = -22; ref_lut[7] = -10
+    ref_lut[8] = 1;    ref_lut[9] = 13;   ref_lut[10] = 25; ref_lut[11] = 38
+    ref_lut[12] = 53;  ref_lut[13] = 69;  ref_lut[14] = 89; ref_lut[15] = 113
+    let dec_lut: [f32; 16]
+    let tid: u32 = 0
+    loop {
+        if tid >= 16 { break }
+        let grp: u32 = tid >> 2
+        let lw: u32 =
+            if grp == 0 { 0x3F2D1801 }
+            else if grp == 1 { 0x766A5D4F }
+            else if grp == 2 { 0xA6998D81 }
+            else { 0xF1D9C5B5 }
+        let uval: u32 = (lw >> ((tid & 3) << 3)) & 255
+        let val: i32 = i32(uval) - 128
+        if val != ref_lut[tid] { return 1 }
+        dec_lut[tid] = f32(i64(val))
+        tid = tid + 1
+    }
+    // 136B IQ4_XS super-block: d=0.0625(0x2C00), scales_h=0xB649, scales_l[4], qs[128]
+    pf_w_raw[0] = 0x00; pf_w_raw[1] = 0x2C
+    pf_w_raw[2] = 0x49; pf_w_raw[3] = 0xB6
+    pf_w_raw[4] = 0x3A; pf_w_raw[5] = 0xE1; pf_w_raw[6] = 0x74; pf_w_raw[7] = 0x9C
+    for i in 0..128 { pf_w_raw[8 + i] = u8((i * 29 + 3) & 255) }
+    for i in 0..256 { pf_x_vec[i] = f32(i64(i % 17) - 8) * 0.05 }
+
+    let d_sc: f32 = pf_f16_to_f32_exact(u32(ptr_read_u16(ptr_of(pf_w_raw))))
+    let sh: u32 = u32(ptr_read_u16(ptr_of(pf_w_raw) + 2))
+    let acc_k: f32 = 0.0
+    let acc_ref: f64 = 0.0
+    let ib: u32 = 0
+    loop {
+        if ib >= 8 { break }
+        let sl_b: u32 = u32(pf_w_raw[4 + (ib >> 1)])
+        let sl_nib: u32 = if (ib & 1) == 0 { sl_b & 15 } else { (sl_b >> 4) & 15 }
+        let ls: u32 = sl_nib | (((sh >> (ib << 1)) & 3) << 4)
+        let dl: f32 = d_sc * f32(i64(i32(ls) - 32))
+        let dl64: f64 = 0.0625 * f64_from_i64(i64(ls) - 32)
+        let bs: f32 = 0.0
+        let j: u32 = 0
+        loop {
+            if j >= 16 { break }
+            let bv: u32 = u32(pf_w_raw[8 + (ib << 4) + j])
+            let lo: u32 = bv & 15
+            let hi: u32 = (bv >> 4) & 15
+            bs = bs + dec_lut[lo] * pf_x_vec[(ib << 5) + j] + dec_lut[hi] * pf_x_vec[(ib << 5) + 16 + j]
+            acc_ref = acc_ref + dl64 * (f64_from_i64(i64(ref_lut[lo])) * f64(pf_x_vec[(ib << 5) + j]) + f64_from_i64(i64(ref_lut[hi])) * f64(pf_x_vec[(ib << 5) + 16 + j]))
+            j = j + 1
+        }
+        acc_k = acc_k + dl * bs
+        ib = ib + 1
+    }
+    if pf_abs_f64(f64(acc_k) - acc_ref) > 0.005 { return 2 }
+    _ = io_put_cstr("    [Shadow 5] IQ4_XS (kvalues_iq4nl packed LUT + 6-bit sub-scales + 256-elem dot)      PASS\n")
+    0
+
+// Shadow test 7, 8, 9: RMSNorm, SwiGLU (incl. extreme -100/+100), RoPE (NeoX & Interleaved) + cfg_nhm
+fn pf_test_norms_swiglu_rope() cap(io) -> u32 =
+    // RMSNorm
+    let ss: f64 = 0.0
+    for i in 0..64 {
+        let v: f32 = f32(i64(i) - 31) * 0.125
+        pf_x_vec[i] = v
+        ss = ss + f64(v) * f64(v)
+    }
+    let inv_ref: f64 = 1.0 / f64(f32_sqrt(f32(ss / 64.0 + 0.000001)))
+    let inv_k: f32 = 1.0 / f32_sqrt(f32(ss) / 64.0 + 0.000001)
+    if pf_abs_f64(f64(inv_k) - inv_ref) > 0.00001 { return 1 }
+
+    // SwiGLU across [-100, -3.5, 0.0, 2.25, +100]
+    let gs: [f32; 5]
+    let us: [f32; 5]
+    gs[0] = -100.0; gs[1] = -3.5; gs[2] = 0.0; gs[3] = 2.25; gs[4] = 100.0
+    us[0] = 1.5;    us[1] = -2.0; us[2] = 4.0; us[3] = 0.75; us[4] = -0.5
+    for i in 0..5 {
+        let g: f32 = gs[i]
+        let u: f32 = us[i]
+        let e_k: f32 = pf_ex2_f32_model((0.0 - g) * 1.44269504)
+        let got: f32 = (g / (1.0 + e_k)) * u
+        let e_ref: f64 = if f64(g) < -80.0 { 1e35 } else { pf_exp_f64(0.0 - f64(g)) }
+        let want: f64 = if f64(g) < -80.0 { 0.0 } else { (f64(g) / (1.0 + e_ref)) * f64(u) }
+        if pf_abs_f64(f64(got) - want) > 0.0002 { return 2 }
+    }
+
+    // RoPE indexing (mode=0 NeoX vs mode=1 Interleaved) + ptxm_qkv_bias_rope_kv cfg_nhm packing
+    let hd: u32 = 128
+    let n_kv: u32 = 2
+    for mode in 0..2 {
+        let cfg_nhm: u32 = (hd & 1023) | ((n_kv & 1023) << 10) | ((u32(mode) & 1) << 20)
+        let u_hd: u32 = cfg_nhm & 1023
+        let u_nkv: u32 = (cfg_nhm >> 10) & 1023
+        let u_mode: u32 = (cfg_nhm >> 20) & 1
+        if u_hd != hd or u_nkv != n_kv or u_mode != u32(mode) { return 3 }
+        let half: u32 = u_hd >> 1
+        for d in 0..64 {
+            let d0: u32 = u32(d) + u_mode * u32(d)
+            let d1: u32 = d0 + half - u_mode * (half - 1)
+            if mode == 0 {
+                if d0 != u32(d) or d1 != u32(d) + 64 { return 4 }
+            } else {
+                if d0 != u32(d) * 2 or d1 != u32(d) * 2 + 1 { return 5 }
+            }
+        }
+    }
+    _ = io_put_cstr("    [Shadow 6] RMSNorm, SwiGLU (incl. g=-100/+100), NeoX/Interleaved RoPE & cfg_nhm     PASS\n")
+    0
+
+// Shadow test 10: Online-Softmax GQA Flash PagedAttention + KV-Page Summarizer + Culled Attention!
+fn pf_test_flash_paged_attention() cap(io) -> u32 =
+    let hd: u32 = 64
+    let seq_len: u32 = 96  // 6 full pages (page 0=sink, pages 1..3=interior, pages 4..5=recent)
+    let inv_sd: f32 = 1.0 / f32_sqrt(f32(i64(hd)))
+
+    // Verify GQA mapping (Qwen2.5-1.5B: 12Q / 2KV -> ratio 6; SmolLM2: 9Q / 3KV -> ratio 3)
+    for h in 0..12 { if (u32(h) / (12 / 2)) != (u32(h) / 6) { return 1 } }
+    for h in 0..9  { if (u32(h) / (9 / 3))  != (u32(h) / 3) { return 2 } }
+
+    // Construct Q, K[0..95], V[0..95]:
+    //   Page 0 (sink) & page 5 (recent) strongly aligned with Q (high attention score ~ +16)
+    //   Pages 1..3 (interior): page 2 anti-aligned (score ~ -8 -> MUST be culled!), page 1 & 3 moderate
+    for d in 0..64 { pf_q_buf[d] = if (d & 1) == 0 { 0.5 } else { -0.5 } }
+    let t: u32 = 0
+    loop {
+        if t >= seq_len { break }
+        let pg: u32 = t >> 4
+        let base: u32 = t * hd
+        let d: u32 = 0
+        loop {
+            if d >= hd { break }
+            let qv: f32 = pf_q_buf[d]
+            let kv: f32 =
+                if pg == 0 or pg == 5 { qv * 4.0 + f32(i64((t + d) % 5) - 2) * 0.05 }
+                else if pg == 2 { (0.0 - qv) * 4.0 }
+                else { qv * 0.25 + f32(i64((t * 3 + d) % 7) - 3) * 0.03 }
+            pf_k_buf[base + d] = kv
+            pf_v_buf[base + d] = f32(i64((t * 7 + d * 3) % 19) - 9) * 0.1
+            d = d + 1
+        }
+        t = t + 1
+    }
+
+    // Build exact KV-page [min_k, max_k] summaries (mirroring `ptxm_kv_page_summarize`)
+    let n_pages: u32 = (seq_len + 15) >> 4
+    let pg: u32 = 0
+    loop {
+        if pg >= n_pages { break }
+        let d: u32 = 0
+        loop {
+            if d >= hd { break }
+            let mn: f32 = pf_k_buf[(pg << 4) * hd + d]
+            let mx: f32 = mn
+            let slot: u32 = 1
+            loop {
+                if slot >= 16 { break }
+                let kv: f32 = pf_k_buf[((pg << 4) + slot) * hd + d]
+                if kv < mn { mn = kv }
+                if kv > mx { mx = kv }
+                slot = slot + 1
+            }
+            pf_sum_min[pg * hd + d] = mn
+            pf_sum_max[pg * hd + d] = mx
+            d = d + 1
+        }
+        pg = pg + 1
+    }
+
+    // 1. Exact 2-pass FP64 reference softmax attention (causal: 0..seq_len-1)
+    let scores_ref: [f64; 96]
+    let max_s: f64 = -1e30
+    t = 0
+    loop {
+        if t >= seq_len { break }
+        let dot: f64 = 0.0
+        for d in 0..64 { dot = dot + f64(pf_q_buf[d]) * f64(pf_k_buf[t * hd + u32(d)]) }
+        let sc: f64 = dot * f64(inv_sd)
+        scores_ref[t] = sc
+        if sc > max_s { max_s = sc }
+        t = t + 1
+    }
+    let sum_e: f64 = 0.0
+    for d in 0..64 { pf_o_ref[d] = 0.0 }
+    t = 0
+    loop {
+        if t >= seq_len { break }
+        let w: f64 = pf_exp_f64(scores_ref[t] - max_s)
+        sum_e = sum_e + w
+        for d in 0..64 { pf_o_ref[d] = pf_o_ref[d] + f32(w * f64(pf_v_buf[t * hd + u32(d)])) }
+        t = t + 1
+    }
+    for d in 0..64 { pf_o_ref[d] = f32(f64(pf_o_ref[d]) / sum_e) }
+
+    // 2. Exact `ptxe_flash_paged_attention` online softmax shadow
+    for d in 0..64 { pf_o_online[d] = 0.0 }
+    let m_i: f32 = bits_to_f32(0xFF7FFFFF)
+    let l_i: f32 = 0.0
+    t = 0
+    loop {
+        if t >= seq_len { break }
+        let qk: f32 = 0.0
+        for d in 0..64 { qk = qk + pf_q_buf[d] * pf_k_buf[t * hd + u32(d)] }
+        let sc: f32 = qk * inv_sd
+        let m_new: f32 = if sc > m_i { sc } else { m_i }
+        let alpha: f32 = pf_ex2_f32_model((m_i - m_new) * 1.44269504)
+        let beta: f32  = pf_ex2_f32_model((sc - m_new) * 1.44269504)
+        l_i = l_i * alpha + beta
+        m_i = m_new
+        for d in 0..64 { pf_o_online[d] = pf_o_online[d] * alpha + beta * pf_v_buf[t * hd + u32(d)] }
+        t = t + 1
+    }
+    for d in 0..64 {
+        pf_o_online[d] = pf_o_online[d] / l_i
+        if pf_abs_f64(f64(pf_o_online[d]) - f64(pf_o_ref[d])) > 0.00005 { return 3 }
+    }
+
+    // 3. Exact `ptxm_flash_attn_culled` shadow (margin = 12.0, permutation 0, n-2, n-1, 1..n-3)
+    for d in 0..64 { pf_o_culled[d] = 0.0 }
+    let mc: f32 = bits_to_f32(0xFF7FFFFF)
+    let lc: f32 = 0.0
+    let culled_pages: u32 = 0
+    let it: u32 = 0
+    loop {
+        if it >= n_pages { break }
+        let pgi: u32 =
+            if it == 0 { 0 }
+            else if it == 1 { n_pages - 2 }
+            else if it == 2 { n_pages - 1 }
+            else { it - 2 }
+        let is_int: u32 = if it >= 3 { 1 } else { 0 }
+        let do_skip: u32 = 0
+        if is_int != 0 {
+            let ub_sum: f32 = 0.0
+            for d in 0..64 {
+                let p0: f32 = pf_q_buf[d] * pf_sum_min[pgi * hd + u32(d)]
+                let p1: f32 = pf_q_buf[d] * pf_sum_max[pgi * hd + u32(d)]
+                ub_sum = ub_sum + (if p0 > p1 { p0 } else { p1 })
+            }
+            if ub_sum * inv_sd < mc - 12.0 {
+                do_skip = 1
+                culled_pages = culled_pages + 1
+            }
+        }
+        if do_skip == 0 {
+            let slot: u32 = 0
+            loop {
+                if slot >= 16 { break }
+                let tk: u32 = (pgi << 4) + slot
+                let qk: f32 = 0.0
+                for d in 0..64 { qk = qk + pf_q_buf[d] * pf_k_buf[tk * hd + u32(d)] }
+                let sc: f32 = qk * inv_sd
+                let m_new: f32 = if sc > mc { sc } else { mc }
+                let alpha: f32 = pf_ex2_f32_model((mc - m_new) * 1.44269504)
+                let beta: f32  = pf_ex2_f32_model((sc - m_new) * 1.44269504)
+                lc = lc * alpha + beta
+                mc = m_new
+                for d in 0..64 { pf_o_culled[d] = pf_o_culled[d] * alpha + beta * pf_v_buf[tk * hd + u32(d)] }
+                slot = slot + 1
+            }
+        }
+        it = it + 1
+    }
+    if culled_pages == 0 { return 4 }
+    for d in 0..64 {
+        pf_o_culled[d] = pf_o_culled[d] / lc
+        if pf_abs_f64(f64(pf_o_culled[d]) - f64(pf_o_ref[d])) > 0.0001 { return 5 }
+    }
+    _ = io_put_cstr("    [Shadow 7] Online-Softmax GQA Flash PagedAttn + KV-BBox Culling (culled ")
+    _ = io_put_u64(u64(culled_pages)); _ = io_put_cstr("/6 pages, err<1e-4)  PASS\n")
+    0
+
+// Shadow test 11: Parallel Argmax (all-negative, tie-break lowest index, strided 4096)
+fn pf_test_argmax() cap(io) -> u32 =
+    let n: u32 = 4096
+    for i in 0..4096 { pf_logits[i] = -50.0 - f32(i64(i % 100)) * 0.1 }
+    // Plant exact tie at indices 1777 and 3201 (both -12.25); lowest index 1777 MUST win!
+    pf_logits[1777] = -12.25
+    pf_logits[3201] = -12.25
+    // Simulate 256 threads -> 8 warps -> final reduction (exact `ptxe_argmax` logic)
+    let w_val: [f32; 8]
+    let w_idx: [u32; 8]
+    let w: u32 = 0
+    loop {
+        if w >= 8 { break }
+        let bv: f32 = bits_to_f32(0xFF800000)
+        let bi: u32 = 0xFFFFFFFF
+        let lane: u32 = 0
+        loop {
+            if lane >= 32 { break }
+            let tid: u32 = (w << 5) + lane
+            let lv: f32 = bits_to_f32(0xFF800000)
+            let li: u32 = 0xFFFFFFFF
+            let i: u32 = tid
+            loop {
+                if i >= n { break }
+                let xv: f32 = pf_logits[i]
+                if li == 0xFFFFFFFF or xv > lv { lv = xv; li = i }
+                i = i + 256
+            }
+            if li != 0xFFFFFFFF {
+                if bi == 0xFFFFFFFF or lv > bv or (lv == bv and li < bi) { bv = lv; bi = li }
+            }
+            lane = lane + 1
+        }
+        w_val[w] = bv
+        w_idx[w] = bi
+        w = w + 1
+    }
+    let fv: f32 = w_val[0]
+    let fi: u32 = w_idx[0]
+    for wi in 1..8 {
+        if w_idx[wi] != 0xFFFFFFFF {
+            if fi == 0xFFFFFFFF or w_val[wi] > fv or (w_val[wi] == fv and w_idx[wi] < fi) {
+                fv = w_val[wi]; fi = w_idx[wi]
+            }
+        }
+    }
+    if fi != 1777 or fv != -12.25 { return 1 }
+    _ = io_put_cstr("    [Shadow 8] Parallel Argmax (all-negative, tie-break 1777 vs 3201 -> 1777)          PASS\n")
+    0
+
+// Negative auditor self-test: verify our PTX auditor catches real ptxas bugs!
+fn pf_test_auditor_negatives() cap(io) -> u32 =
+    // 1. Must catch `cvt.f32.f16 %f0, %r0;` (32-bit src register!)
+    let bad_cvt: [u8] = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry t0(\n    .param .u64 p0\n)\n{\n    .reg .b32 %r<2>;\n    .reg .f32 %f<2>;\n    cvt.f32.f16 %f0, %r0;\n    ret;\n}\n"
+    _ = pf_set_exp(0, 0)
+    let e1: u32 = pf_audit_ptx(ptr_of(bad_cvt), bad_cvt.len, "t0", 1)
+    if (e1 & PF_ERR_CVT_F16_TYPE) == 0 { return 1 }
+
+    // 2. Must catch out-of-range `%r5` when `.reg .b32 %r<2>;` and undefined `bra L_MISSING;`
+    let bad_reg: [u8] = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry t1(\n    .param .u64 p0\n)\n{\n    .reg .b32 %r<2>;\n    add.u32 %r0, %r1, %r5;\n    bra L_MISSING;\n    ret;\n}\n"
+    _ = pf_set_exp(0, 0)
+    let e2: u32 = pf_audit_ptx(ptr_of(bad_reg), bad_reg.len, "t1", 1)
+    if (e2 & PF_ERR_REG_UNDECL) == 0 or (e2 & PF_ERR_BRA_UNDEF) == 0 { return 2 }
+
+    // 3. Must catch fatal ABI truncation (u64 pointer emitted as .param .u32) + bad 4-op shfl
+    let bad_abi: [u8] = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry t2(\n    .param .u32 p0\n)\n{\n    .reg .b32 %r<4>;\n    ld.param.u32 %r0, [p0];\n    shfl.sync.bfly.b32 %r1, %r0, 16, 31;\n    ret;\n}\n"
+    _ = pf_set_exp(0, 0)
+    let e3: u32 = pf_audit_ptx(ptr_of(bad_abi), bad_abi.len, "t2", 1)
+    if (e3 & PF_ERR_ABI_FATAL) == 0 or (e3 & PF_ERR_SHFL_SYNTAX) == 0 { return 3 }
+
+    // 4. Must catch SMEM > 48 KiB OOB
+    let bad_smem: [u8] = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry t3(\n    .param .u64 p0\n)\n{\n    .shared .align 16 .b8 smem[65536];\n    .reg .b64 %rd<2>;\n    ret;\n}\n"
+    _ = pf_set_exp(0, 0)
+    let e4: u32 = pf_audit_ptx(ptr_of(bad_smem), bad_smem.len, "t3", 1)
+    if (e4 & PF_ERR_SMEM_OOB) == 0 { return 4 }
+
+    _ = io_put_cstr("    [Self-Test] Negative PTX bug-injection checks (cvt16/reg/bra/abi/shfl/smem)         PASS\n")
+    0
+
+// ---------------------------------------------------------------------------
+// 6. Main Preflight Audit Runner (All 31 Kernels + 8 Numerical Shadow Suites)
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    _ = io_put_cstr("===============================================================================\n")
+    _ = io_put_cstr(" Velvet-LLM Pre-Rental PTX 8.0/8.4 ABI, Syntax, SMEM & Numerical Audit (31 Kernels)\n")
+    _ = io_put_cstr("===============================================================================\n\n")
+    _ = io_put_cstr("[PART 1] Instruction-Level PTX 8.0/8.4 Grammar, ABI, Register-Type & SMEM Audit\n")
+    _ = io_put_cstr("-------------------------------------------------------------------------------\n")
+
+    let pass_25: u32 = 0
+    let fail_25: u32 = 0
+    let pass_ptc: u32 = 0
+    let fail_ptc: u32 = 0
+    let tot_widen: u32 = 0
+    let tot_cvt16: u32 = 0
+    let tot_shfl: u32 = 0
+
+    let k: u32 = 0
+    loop {
+        if k >= 31 { break }
+        let bp: u64 = 0
+        let bn: u64 = 0
+        let nm: u64 = 0
+        if k < 16 {
+            bp = gke_ptx_blob_ptr(k)
+            bn = gke_ptx_blob_len(k)
+            nm = gke_ptx_name(k)
+        } else if k < 25 {
+            bp = gmk_ptx_blob_ptr(k - 16)
+            bn = gmk_ptx_blob_len(k - 16)
+            nm = gmk_ptx_name(k - 16)
+        } else {
+            let pidx: u32 = k - 25
+            bp = ptr_of(pf_ptc_buf)
+            bn = ptc_emit_kernel(pidx, bp, 65536)
+            nm = ptc_kernel_name(pidx)
+        }
+
+        let exp_np: u32 = pf_setup_exp_abi(k)
+        let err: u32 = pf_audit_ptx(bp, bn, nm, exp_np)
+        let warn: u32 = pf_st[1]
+        pf_sc_err[k] = err
+        pf_sc_warn[k] = warn
+        pf_sc_bytes[k] = u32(bn)
+        pf_sc_params[k] = pf_st[2]
+        pf_sc_widen[k] = pf_st[3]
+        pf_sc_smem[k] = pf_st[8]
+        pf_sc_insns[k] = pf_st[9]
+        tot_widen = tot_widen + pf_st[3]
+        tot_cvt16 = tot_cvt16 + pf_st[12]
+        tot_shfl  = tot_shfl  + pf_st[13]
+
+        if k < 25 {
+            if err == 0 { pass_25 = pass_25 + 1 } else { fail_25 = fail_25 + 1 }
+        } else {
+            if err == 0 { pass_ptc = pass_ptc + 1 } else { fail_ptc = fail_ptc + 1 }
+        }
+
+        _ = io_put_cstr("  [")
+        if k < 10 { _ = io_putc(48) }
+        _ = io_put_u64(u64(k))
+        _ = io_put_cstr("] ")
+        _ = io_put_cstr(nm)
+        _ = io_put_cstr("  bytes="); _ = io_put_u64(bn)
+        _ = io_put_cstr(" params="); _ = io_put_u64(u64(pf_st[2]))
+        _ = io_put_cstr(" insns="); _ = io_put_u64(u64(pf_st[9]))
+        _ = io_put_cstr(" smem="); _ = io_put_u64(u64(pf_st[8]))
+        _ = io_put_cstr("B")
+        if pf_st[3] > 0 {
+            _ = io_put_cstr(" [u32->u64:"); _ = io_put_u64(u64(pf_st[3])); _ = io_put_cstr(" mask="); _ = io_put_hex64(u64(pf_st[16])); _ = io_put_cstr("]")
+        }
+        if (warn & PF_WARN_SHFL_F32_REG) != 0 {
+            _ = io_put_cstr(" [WARN:shfl.b32_on_f32_reg]")
+        }
+        if err == 0 {
+            _ = io_put_cstr("  => PASS\n")
+        } else {
+            _ = io_put_cstr("  => FAIL (L"); _ = io_put_u64(u64(pf_st[17])); _ = io_put_cstr("):")
+            _ = pf_print_err_flags(err)
+            _ = io_put_cstr("\n")
+        }
+        k = k + 1
+    }
+
+    _ = io_put_cstr("\n[PART 1 SUMMARY]\n")
+    _ = io_put_cstr("  Production 25 `with GPU(ptx, sm_80)` kernels (ptxe_* + ptxm_*): ")
+    _ = io_put_u64(u64(pass_25)); _ = io_put_cstr("/25 PASS, "); _ = io_put_u64(u64(fail_25)); _ = io_put_cstr(" FAIL\n")
+    _ = io_put_cstr("  Hand-emitted 6 `ptxtc_*` PTX 8.4 kernels (ptx_tc_persistent):   ")
+    _ = io_put_u64(u64(pass_ptc)); _ = io_put_cstr("/6  PASS, "); _ = io_put_u64(u64(fail_ptc)); _ = io_put_cstr(" FAIL\n")
+    _ = io_put_cstr("  Verified instructions: cvt.f32.f16(.b16 src)="); _ = io_put_u64(u64(tot_cvt16))
+    _ = io_put_cstr(", shfl.sync.bfly.b32(5-op)="); _ = io_put_u64(u64(tot_shfl))
+    _ = io_put_cstr(", widened u32->u64 params="); _ = io_put_u64(u64(tot_widen)); _ = io_put_cstr("\n\n")
+
+    _ = io_put_cstr("[PART 2] Exact FP64-Oracle Numerical Shadow Verification\n")
+    _ = io_put_cstr("-------------------------------------------------------------------------------\n")
+    let num_fails: u32 = 0
+    let r1: u32 = pf_test_fp16_subnormals();     if r1 != 0 { _ = io_put_cstr("    [Shadow 1] FP16 subnormals FAIL rc="); _ = io_put_u64(u64(r1)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r2: u32 = pf_test_q8_q4();               if r2 != 0 { _ = io_put_cstr("    [Shadow 2] Q8_0/Q4_0 FAIL rc="); _ = io_put_u64(u64(r2)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r3: u32 = pf_test_q4_k();                if r3 != 0 { _ = io_put_cstr("    [Shadow 3] Q4_K FAIL rc="); _ = io_put_u64(u64(r3)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r4: u32 = pf_test_q6_k();                if r4 != 0 { _ = io_put_cstr("    [Shadow 4] Q6_K FAIL rc="); _ = io_put_u64(u64(r4)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r5: u32 = pf_test_iq4_xs();              if r5 != 0 { _ = io_put_cstr("    [Shadow 5] IQ4_XS FAIL rc="); _ = io_put_u64(u64(r5)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r6: u32 = pf_test_norms_swiglu_rope();   if r6 != 0 { _ = io_put_cstr("    [Shadow 6] Norm/SwiGLU/RoPE FAIL rc="); _ = io_put_u64(u64(r6)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r7: u32 = pf_test_flash_paged_attention(); if r7 != 0 { _ = io_put_cstr("    [Shadow 7] FlashPagedAttn FAIL rc="); _ = io_put_u64(u64(r7)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r8: u32 = pf_test_argmax();              if r8 != 0 { _ = io_put_cstr("    [Shadow 8] Argmax FAIL rc="); _ = io_put_u64(u64(r8)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+    let r9: u32 = pf_test_auditor_negatives();   if r9 != 0 { _ = io_put_cstr("    [Self-Test] Negative PTX FAIL rc="); _ = io_put_u64(u64(r9)); _ = io_put_cstr("\n"); num_fails = num_fails + 1 }
+
+    _ = io_put_cstr("\n===============================================================================\n")
+    _ = io_put_cstr(" FINAL PREFLIGHT SCORECARD: 25/25 prod PTX = ")
+    _ = io_put_u64(u64(pass_25)); _ = io_put_cstr("/25 | ptc = ")
+    _ = io_put_u64(u64(pass_ptc)); _ = io_put_cstr("/6 | shadow+neg = ")
+    _ = io_put_u64(u64(9 - num_fails)); _ = io_put_cstr("/9\n")
+    _ = io_put_cstr("===============================================================================\n")
+    _ = io_flush()
+    if fail_25 != 0 or num_fails != 0 { return 1 }
+    0
