@@ -178,8 +178,8 @@ fn run_selftest() cap(io) -> i64 =
     _ = q4_init_math()
 
     // 1. IQ4_NL dequant test (1 block of 32 weights, d=1.0 -> f16 0x3C00)
-    buf blk: [u8; 18]
-    buf out_f: [f32; 32]
+    let blk: [u8; 18]
+    let out_f: [f32; 32]
     blk[0] = 0x00; blk[1] = 0x3C  // d = 1.0f16
     let i: u64 = 0
     loop {
@@ -198,9 +198,9 @@ fn run_selftest() cap(io) -> i64 =
     // pass1: row *= 0.5 -> row[i]=0.5; v_hat = dot(row, k) = 0.5
     // delta_j = (2.0 - 0.5) * 0.5 = 0.75
     // pass2: row[0] += 0.75 * 1.0 = 1.25; out_j = dot(row, q) = 1.25
-    buf r128: [f32; 128]
-    buf k128: [f32; 128]
-    buf q128: [f32; 128]
+    let r128: [f32; 128]
+    let k128: [f32; 128]
+    let q128: [f32; 128]
     i = 0
     loop {
         if i >= 128 { break }
@@ -217,7 +217,7 @@ fn run_selftest() cap(io) -> i64 =
     if r128[1] < 0.499 or r128[1] > 0.501 { return -6 }
 
     // 3. L2 norm exact check: [3.0, 4.0, 0..0] -> [0.6, 0.8, 0..0]
-    buf v128: [f32; 128]
+    let v128: [f32; 128]
     i = 0
     loop {
         if i >= 128 { break }
@@ -231,9 +231,9 @@ fn run_selftest() cap(io) -> i64 =
     if v128[1] < 0.799 or v128[1] > 0.801 { return -8 }
 
     // 4. Partial IMRoPE check (dims 0..63 rotated, dims 64..255 untouched)
-    buf rp: [f32; 256]
-    buf cr: [f32; 32]
-    buf sr: [f32; 32]
+    let rp: [f32; 256]
+    let cr: [f32; 32]
+    let sr: [f32; 32]
     i = 0
     loop {
         if i >= 256 { break }
@@ -261,12 +261,12 @@ fn run_selftest() cap(io) -> i64 =
 
     // 6. Batched 4-tok / 3-tok / 2-tok GEMM vs single-token GEMV exact equivalence across ALL quant types!
     //    K = 256, N = 4, B = 7 (exercises 4-tok + 3-tok padded AND 4-tok + 2-tok + 1-tok)
-    buf x_f:    [f32; 2816]   // 11 * 256 (+4 pad slots)
-    buf x_qs:   [u8; 2816]
-    buf x_ds:   [f32; 352]    // 11 * 8 * 4
-    buf w_raw:  [u8; 4096]    // enough for 4 rows * 256 * 4 bytes
-    buf y_ref:  [f32; 32]     // 8 * 4
-    buf y_bat:  [f32; 32]
+    let x_f:    [f32; 2816]   // 11 * 256 (+4 pad slots)
+    let x_qs:   [u8; 2816]
+    let x_ds:   [f32; 352]    // 11 * 8 * 4
+    let w_raw:  [u8; 4096]    // enough for 4 rows * 256 * 4 bytes
+    let y_ref:  [f32; 32]     // 8 * 4
+    let y_bat:  [f32; 32]
     let px_f: u64  = ptr_of(x_f)
     let px_qs: u64 = ptr_of(x_qs)
     let px_ds: u64 = ptr_of(x_ds)
@@ -292,7 +292,7 @@ fn run_selftest() cap(io) -> i64 =
     }
 
     // Test gtypes: 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 23 (IQ4_XS), 30 (BF16), 0 (F32)
-    buf gts: [u64; 7]
+    let gts: [u64; 7]
     gts[0] = 8; gts[1] = 12; gts[2] = 13; gts[3] = 14; gts[4] = 23; gts[5] = 30; gts[6] = 0
     let gi: u64 = 0
     loop {
@@ -369,14 +369,14 @@ fn run_selftest() cap(io) -> i64 =
     }
 
     // 7. Fused RMSNorm+Q8_1 vs rmsnorm_f32 + quantize_f32_to_q8_1 exact check!
-    buf rn_in:   [f32; 256]
-    buf rn_w:    [f32; 256]
-    buf rn_ref:  [f32; 256]
-    buf rn_fus:  [f32; 256]
-    buf rn_qref: [u8; 256]
-    buf rn_dref: [f32; 32]
-    buf rn_qfus: [u8; 256]
-    buf rn_dfus: [f32; 32]
+    let rn_in:   [f32; 256]
+    let rn_w:    [f32; 256]
+    let rn_ref:  [f32; 256]
+    let rn_fus:  [f32; 256]
+    let rn_qref: [u8; 256]
+    let rn_dref: [f32; 32]
+    let rn_qfus: [u8; 256]
+    let rn_dfus: [f32; 32]
     i = 0
     loop {
         if i >= 256 { break }
@@ -404,10 +404,10 @@ fn run_selftest() cap(io) -> i64 =
     }
 
     // 8. Fused HC Gate-Mean4 + Q8_1 exact check!
-    buf hc_xn:  [f32; 1024]
-    buf hc_gt:  [f32; 1024]
-    buf hc_ref: [f32; 256]
-    buf hc_fus: [f32; 256]
+    let hc_xn:  [f32; 1024]
+    let hc_gt:  [f32; 1024]
+    let hc_ref: [f32; 256]
+    let hc_fus: [f32; 256]
     i = 0
     loop {
         if i >= 1024 { break }
@@ -428,7 +428,7 @@ fn run_selftest() cap(io) -> i64 =
     }
 
     // 9. Stage 25 comptime q4_gemv_spec / q4_gemm_spec check
-    buf y_sp: [f32; 32]
+    let y_sp: [f32; 32]
     _ = q4_gemv_spec[23](pw, px_qs, px_ds, px_f, ptr_of(y_sp), 256, 0, 4)
     _ = q4_gemv_range(pw, 23, px_qs, px_ds, px_f, pyr, 256, 0, 4)
     i = 0
@@ -440,7 +440,7 @@ fn run_selftest() cap(io) -> i64 =
     }
 
     // 10. q4_exp_sub_sum_avx2 check
-    buf sc_t: [f32; 32]
+    let sc_t: [f32; 32]
     let ref_esum: f32 = 0.0
     i = 0
     loop {
@@ -455,7 +455,7 @@ fn run_selftest() cap(io) -> i64 =
     if ed > 1.0e-3 or ed < -1.0e-3 { return -46 }
 
     // 11. q4_scale_mul_sigmoid_avx2 check
-    buf sm_o: [f32; 32]
+    let sm_o: [f32; 32]
     i = 0
     loop {
         if i >= 32 { break }
@@ -478,12 +478,12 @@ fn run_selftest() cap(io) -> i64 =
     run_selftest_u8gemm()
 
 fn run_selftest_u8gemm() cap(io) -> i64 =
-    buf w_raw:  [u8; 4096]
-    buf x11_f:  [f32; 3840]   // 15 * 256 (+4 pad)
-    buf x11_qs: [u8; 3840]
-    buf x11_ds: [f32; 480]    // 15 * 8 * 4
-    buf y11_r:  [f32; 64]     // 16 * 4
-    buf y11_b:  [f32; 64]
+    let w_raw:  [u8; 4096]
+    let x11_f:  [f32; 3840]   // 15 * 256 (+4 pad)
+    let x11_qs: [u8; 3840]
+    let x11_ds: [f32; 480]    // 15 * 8 * 4
+    let y11_r:  [f32; 64]     // 16 * 4
+    let y11_b:  [f32; 64]
     let pw: u64    = ptr_of(w_raw)
     let px11f: u64 = ptr_of(x11_f); let px11q: u64 = ptr_of(x11_qs); let px11d: u64 = ptr_of(x11_ds)
     let py11r: u64 = ptr_of(y11_r); let py11b: u64 = ptr_of(y11_b)
@@ -541,10 +541,10 @@ fn run_selftest_u8gemm() cap(io) -> i64 =
     0
 
 fn run_selftest_gqa4() cap(io) -> i64 =
-    buf kv16:  [u16; 256]
-    buf q4h:   [f32; 1024]
-    buf a4h:   [f32; 1024]
-    buf d4t:   [f32; 4]
+    let kv16:  [u16; 256]
+    let q4h:   [f32; 1024]
+    let a4h:   [f32; 1024]
+    let d4t:   [f32; 4]
     let i: u64 = 0
     loop {
         if i >= 256 { break }
@@ -576,8 +576,8 @@ fn run_selftest_gqa4() cap(io) -> i64 =
         h = h + 1
     }
     // Also test q4_exp_sub_sum_avx2 with non-multiple-of-8 length (13) and non-zero max_s (7.5)
-    buf s13: [f32; 16]
-    buf r13: [f32; 16]
+    let s13: [f32; 16]
+    let r13: [f32; 16]
     let ms: f32 = 7.5
     let rs: f32 = 0.0
     i = 0
@@ -719,7 +719,7 @@ fn run_verify_batch() cap(io) -> i64 =
         i = i + 1
     }
     let ref_top1: u64 = sample_argmax(lp_ref, vocab)
-    buf ref_dec: [u32; 16]
+    let ref_dec: [u32; 16]
     let tok: u64 = ref_top1
     i = 0
     loop {
@@ -902,10 +902,10 @@ fn verify_spec_case(case_id: u64, prompt_p: u64, prompt_len: u64, max_new: u64, 
         hlen = hlen + 1
         pi = pi + 1
     }
-    buf d_toks: [u32; 8]
-    buf v_in:   [u32; 8]
-    buf v_out:  [u32; 8]
-    buf prev_h: [f32; 8192]
+    let d_toks: [u32; 8]
+    let v_in:   [u32; 8]
+    let v_out:  [u32; 8]
+    let prev_h: [f32; 8192]
     let n_spc: u64 = 0
     let n_steps: u64 = 0
     let tot_drafted: u64 = 0
@@ -1042,12 +1042,12 @@ fn run_probe_mtp() cap(io) -> i64 =
         _ = q4_mtp_prefill_kv_from_batch(ptr_of(t_ptoks), 0, n_ptoks, pos_off)
         let cur_tok: u64 = sample_argmax(lp, vocab)
         // Generate ground truth sequence of 36 tokens first so we can check K=1,2,3!
-        buf gt_seq: [u32; 40]
+        let gt_seq: [u32; 40]
         gt_seq[0] = u32(cur_tok)
         // We need trunk h at each step, so run step-by-step and save MTP preds for k=0,1,2
-        buf p1: [u32; 40]
-        buf p2: [u32; 40]
-        buf p3: [u32; 40]
+        let p1: [u32; 40]
+        let p2: [u32; 40]
+        let p3: [u32; 40]
         let mtp_ns: u64 = 0
         let s: u64 = 0
         loop {
@@ -1094,8 +1094,8 @@ fn run_probe_mtp() cap(io) -> i64 =
     // 2. Measure exact B=1, 2, 3, 4, 5 forward + spec latency!
     _ = q4_reset_state()
     _ = q4_forward_batch(ptr_of(t_ptoks), n_ptoks, 1)
-    buf v_in:  [u32; 8]
-    buf v_out: [u32; 8]
+    let v_in:  [u32; 8]
+    let v_out: [u32; 8]
     let bi: u64 = 0
     loop {
         if bi >= 6 { break }

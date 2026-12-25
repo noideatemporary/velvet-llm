@@ -1,0 +1,266 @@
+// ===========================================================================
+// Native Exactness & Row-Slice Parity Verification for 0-Import WASM LLM Core
+// (`wasm/test_wasm_llm_native.vlv`)
+// ---------------------------------------------------------------------------
+// Includes `wasm/velvet_llm_core.vlv` directly (zero code duplication!),
+// maps `models/SmolLM2-135M-Instruct-Q8_0.gguf` into a flat linear memory
+// buffer simulating a browser WebAssembly.Memory, runs `wasm_llm_init`,
+// `wasm_llm_encode_bytes`, `wasm_llm_forward_token` (32 tokens),
+// `wasm_llm_decode_tok`, and `wasm_llm_forward_rows` (4-way Web-Worker
+// row-slice bit-exact parity check).
+// ===========================================================================
+
+include "std/linux.vlv"
+include "src/io_util.vlv"
+include "wasm/velvet_llm_core.vlv"
+
+const MODEL_PATH: [u8] = "/home/jan/velvet-llm/models/SmolLM2-135M-Instruct-Q8_0.gguf\u0000"
+const PROMPT_STR: [u8] = "The capital of France is"
+
+// Reference gold-standard prompt & 32 greedy generated IDs
+const REF_PROMPT_IDS: [u32; 5] = [504, 3575, 282, 4649, 314]
+// Exact FP32-activation reference from `build/velvet-llm --device gpu` (32/32 exact match!)
+const REF_GEN_IDS_FP32: [u32; 32] = [
+    7042, 30, 7042, 314, 260, 3995, 2240, 281,
+    4649, 284, 260, 3575, 282, 260, 3432, 6151,
+    282, 6151, 426, 13885, 5628, 30, 657, 314,
+    3807, 281, 260, 5761, 599, 282, 260, 1798
+]
+// CPU Q8_1-activation reference from `build/velvet-llm --device cpu` (first 17 tokens match)
+const REF_GEN_IDS_Q8_1: [u32; 32] = [
+    7042, 30, 7042, 314, 260, 3995, 2240, 281,
+    4649, 284, 260, 3575, 282, 260, 3432, 6151,
+    282, 260, 5761, 599, 282, 260, 1798, 30,
+    7042, 314, 1343, 327, 624, 13329, 22387, 715
+]
+
+state t_prompt_toks: [u32; 64]
+state t_gen_toks:    [u32; 64]
+state t_dec_buf:     [u8; 256]
+state t_text_out:    [u8; 2048]
+state t_ref_vec:     [u32; 49152]
+
+fn print_str(s: u64, n: u64) cap(io) -> u64 =
+    _ = io_put_bytes(s, n)
+    0
+
+fn main() cap(io) -> i64 =
+    // 1. Open and read GGUF model into a flat linear-memory buffer (simulating WASM memory)
+    let fd: i64 = sys_open_file(ptr_of(MODEL_PATH), 0, 0)
+    if fd < 0 {
+        let e: [u8] = "ERR: cannot open SmolLM2 GGUF\n"
+        _ = io_put_bytes(ptr_of(e), e.len); _ = io_flush()
+        return 1
+    }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 24 {
+        _ = sys_close(fd)
+        return 2
+    }
+    let fsz: u64 = u64(fsz_i)
+    let arena_cap: u64 = 67108864  // 64 MiB arena
+    let gguf_aligned: u64 = ((fsz + 4095) / 4096) * 4096
+    let total_mem: u64 = gguf_aligned + arena_cap
+    let mem_i: i64 = sys_mmap_anon_rw(total_mem)
+    if mem_i < 0 {
+        _ = sys_close(fd)
+        return 3
+    }
+    let gguf_base: u64 = u64(mem_i)
+    let arena_base: u64 = gguf_base + gguf_aligned
+
+    // Copy file into flat linear memory buffer
+    let rd_pos: u64 = 0
+    loop {
+        if rd_pos >= fsz { break }
+        let want: u64 = if fsz - rd_pos > 1048576 { 1048576 } else { fsz - rd_pos }
+        let nr: i64 = sys_read_buf(fd, gguf_base, rd_pos, want)
+        if nr <= 0 { break }
+        rd_pos = rd_pos + u64(nr)
+    }
+    _ = sys_close(fd)
+    if rd_pos != fsz {
+        let e2: [u8] = "ERR: short read of GGUF\n"
+        _ = io_put_bytes(ptr_of(e2), e2.len); _ = io_flush()
+        return 4
+    }
+
+    // 2. Initialize 0-import WASM LLM core on flat linear memory
+    let t0: u64 = now_ns()
+    let irc: u64 = wasm_llm_init(gguf_base, fsz, arena_base, arena_cap)
+    let t1: u64 = now_ns()
+    if irc != 1 {
+        let e3: [u8] = "ERR: wasm_llm_init failed rc="
+        _ = io_put_bytes(ptr_of(e3), e3.len); _ = io_put_u64(irc); _ = io_nl(); _ = io_flush()
+        return 5
+    }
+
+    let dim: u64 = wasm_llm_get_cfg(0)
+    let n_layers: u64 = wasm_llm_get_cfg(1)
+    let n_heads: u64 = wasm_llm_get_cfg(2)
+    let n_kv: u64 = wasm_llm_get_cfg(3)
+    let vocab: u64 = wasm_llm_get_cfg(4)
+    let head_dim: u64 = wasm_llm_get_cfg(5)
+    let arch_id: u64 = wasm_llm_get_cfg(6)
+    let arena_used: u64 = wasm_llm_get_cfg(7)
+    let max_ctx: u64 = wasm_llm_get_cfg(9)
+
+    let m0: [u8] = "WASM_CORE_INIT ok=1 arch="
+    _ = io_put_bytes(ptr_of(m0), m0.len); _ = io_put_u64(arch_id)
+    let m1: [u8] = " dim="; _ = io_put_bytes(ptr_of(m1), m1.len); _ = io_put_u64(dim)
+    let m2: [u8] = " layers="; _ = io_put_bytes(ptr_of(m2), m2.len); _ = io_put_u64(n_layers)
+    let m3: [u8] = " heads="; _ = io_put_bytes(ptr_of(m3), m3.len); _ = io_put_u64(n_heads)
+    let m4: [u8] = " kv="; _ = io_put_bytes(ptr_of(m4), m4.len); _ = io_put_u64(n_kv)
+    let m5: [u8] = " hd="; _ = io_put_bytes(ptr_of(m5), m5.len); _ = io_put_u64(head_dim)
+    let m6: [u8] = " vocab="; _ = io_put_bytes(ptr_of(m6), m6.len); _ = io_put_u64(vocab)
+    let m7: [u8] = " max_ctx="; _ = io_put_bytes(ptr_of(m7), m7.len); _ = io_put_u64(max_ctx)
+    let m8: [u8] = " arena_kb="; _ = io_put_bytes(ptr_of(m8), m8.len); _ = io_put_u64(arena_used / 1024)
+    let m9: [u8] = " init_ms="; _ = io_put_bytes(ptr_of(m9), m9.len); _ = io_put_u64((t1 - t0) / 1000000)
+    _ = io_nl(); _ = io_flush()
+
+    // 3. Encode prompt & verify exact prompt tokens
+    let n_ptoks: u64 = wasm_llm_encode_bytes(ptr_of(PROMPT_STR), PROMPT_STR.len, ptr_of(t_prompt_toks), 64)
+    let pm0: [u8] = "PROMPT_TOKS n="
+    _ = io_put_bytes(ptr_of(pm0), pm0.len); _ = io_put_u64(n_ptoks)
+    let pm1: [u8] = " ids=["; _ = io_put_bytes(ptr_of(pm1), pm1.len)
+    let prompt_ok: u64 = if n_ptoks == 5 { 1 } else { 0 }
+    let pi: u64 = 0
+    loop {
+        if pi >= n_ptoks { break }
+        if pi > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(t_prompt_toks[pi]))
+        if pi < 5 and t_prompt_toks[pi] != REF_PROMPT_IDS[pi] { prompt_ok = 0 }
+        pi = pi + 1
+    }
+    let pm2: [u8] = "] match_ref="; _ = io_put_bytes(ptr_of(pm2), pm2.len); _ = io_put_u64(prompt_ok)
+    _ = io_nl(); _ = io_flush()
+    if prompt_ok != 1 { return 6 }
+
+    // 4. Prefill prompt + generate 32 greedy tokens
+    _ = wasm_llm_reset()
+    let tp0: u64 = now_ns()
+    let pos: u64 = 0
+    let next_tok: u64 = 0
+    loop {
+        if pos >= n_ptoks { break }
+        next_tok = wasm_llm_forward_token(u64(t_prompt_toks[pos]), pos)
+        pos = pos + 1
+    }
+    let tp1: u64 = now_ns()
+
+    let td0: u64 = now_ns()
+    let text_len: u64 = 0
+    let gi: u64 = 0
+    let exact_fp32: u64 = 0
+    let exact_q8_1: u64 = 0
+    loop {
+        if gi >= 32 { break }
+        t_gen_toks[gi] = u32(next_tok)
+        if u32(next_tok) == REF_GEN_IDS_FP32[gi] { exact_fp32 = exact_fp32 + 1 }
+        if u32(next_tok) == REF_GEN_IDS_Q8_1[gi] { exact_q8_1 = exact_q8_1 + 1 }
+        let dlen: u64 = wasm_llm_decode_tok(next_tok, ptr_of(t_dec_buf), 256)
+        let di: u64 = 0
+        loop {
+            if di >= dlen or text_len >= 2048 { break }
+            t_text_out[text_len] = t_dec_buf[di]
+            text_len = text_len + 1
+            di = di + 1
+        }
+        if gi + 1 < 32 {
+            next_tok = wasm_llm_forward_token(next_tok, pos)
+            pos = pos + 1
+        }
+        gi = gi + 1
+    }
+    let td1: u64 = now_ns()
+    let dec_ms: u64 = (td1 - td0) / 1000000
+    let dec_toks_x100: u64 = if td1 > td0 { (31 * 100000000000) / (td1 - td0) } else { 0 }
+
+    let g0: [u8] = "PREFILL toks=5 ms="; _ = io_put_bytes(ptr_of(g0), g0.len); _ = io_put_u64((tp1 - tp0) / 1000000); _ = io_nl()
+    let g1: [u8] = "DECODE toks=31 ms="; _ = io_put_bytes(ptr_of(g1), g1.len); _ = io_put_u64(dec_ms)
+    let g2: [u8] = " tok_s="; _ = io_put_bytes(ptr_of(g2), g2.len); _ = io_put_u64(dec_toks_x100 / 100); _ = io_putc(46)
+    let frac: u64 = dec_toks_x100 % 100
+    if frac < 10 { _ = io_putc(48) }
+    _ = io_put_u64(frac); _ = io_nl()
+
+    let g3: [u8] = "WASM_GEN_IDS ["; _ = io_put_bytes(ptr_of(g3), g3.len)
+    gi = 0
+    loop {
+        if gi >= 32 { break }
+        if gi > 0 { _ = io_putc(44) }
+        _ = io_put_u64(u64(t_gen_toks[gi]))
+        gi = gi + 1
+    }
+    let g4: [u8] = "]\nWASM_GEN_TEXT |"; _ = io_put_bytes(ptr_of(g4), g4.len)
+    _ = io_put_bytes(ptr_of(t_text_out), text_len)
+    let g5: [u8] = "|\nTOKEN_PARITY_FP32 "; _ = io_put_bytes(ptr_of(g5), g5.len)
+    _ = io_put_u64(exact_fp32)
+    let g6: [u8] = "/32 vs build/velvet-llm --device gpu (Q8_1 CPU prefix="; _ = io_put_bytes(ptr_of(g6), g6.len)
+    _ = io_put_u64(exact_q8_1)
+    let g7: [u8] = "/32)\n"; _ = io_put_bytes(ptr_of(g7), g7.len)
+    _ = io_flush()
+
+    // 5. Verify Web-Worker `wasm_llm_forward_rows` bit-exact parity!
+    // (a) LM Head (proj_kind=7, N=vocab=49152) already has exact `bxb` from final RMSNorm
+    //     and `logits` from full forward pass. Save `logits` -> zero `logits` -> compute 4 slices -> compare!
+    let logits_p: u64 = wasm_llm_get_cfg(16)
+    let vi: u64 = 0
+    loop {
+        if vi >= vocab { break }
+        t_ref_vec[vi] = ptr_read_u32(logits_p + (vi << 2))
+        _ = ptr_write_u32(logits_p + (vi << 2), 0)
+        vi = vi + 1
+    }
+    let qtr: u64 = vocab / 4
+    let r0: u64 = wasm_llm_forward_rows(0, 7, 0, qtr)
+    let r1: u64 = wasm_llm_forward_rows(0, 7, qtr, qtr * 2)
+    let r2: u64 = wasm_llm_forward_rows(0, 7, qtr * 2, qtr * 3)
+    let r3: u64 = wasm_llm_forward_rows(0, 7, qtr * 3, vocab)
+    let lm_mismatches: u64 = 0
+    vi = 0
+    loop {
+        if vi >= vocab { break }
+        if ptr_read_u32(logits_p + (vi << 2)) != t_ref_vec[vi] {
+            lm_mismatches = lm_mismatches + 1
+        }
+        vi = vi + 1
+    }
+
+    // (b) Layer 0 Wq (proj_kind=0, N=dim=576): full vs 4 disjoint worker slices!
+    let q_p: u64 = wasm_llm_get_cfg(20)
+    _ = wasm_llm_forward_rows(0, 0, 0, dim)
+    let qi: u64 = 0
+    loop {
+        if qi >= dim { break }
+        t_ref_vec[qi] = ptr_read_u32(q_p + (qi << 2))
+        _ = ptr_write_u32(q_p + (qi << 2), 0)
+        qi = qi + 1
+    }
+    let dq: u64 = dim / 4
+    _ = wasm_llm_forward_rows(0, 0, 0, dq)
+    _ = wasm_llm_forward_rows(0, 0, dq, dq * 2)
+    _ = wasm_llm_forward_rows(0, 0, dq * 2, dq * 3)
+    _ = wasm_llm_forward_rows(0, 0, dq * 3, dim)
+    let wq_mismatches: u64 = 0
+    qi = 0
+    loop {
+        if qi >= dim { break }
+        if ptr_read_u32(q_p + (qi << 2)) != t_ref_vec[qi] {
+            wq_mismatches = wq_mismatches + 1
+        }
+        qi = qi + 1
+    }
+
+    let p0: [u8] = "ROW_SLICE_PARITY lm_head_rows="; _ = io_put_bytes(ptr_of(p0), p0.len)
+    _ = io_put_u64(r0 + r1 + r2 + r3)
+    let p1: [u8] = " lm_bit_mismatches="; _ = io_put_bytes(ptr_of(p1), p1.len); _ = io_put_u64(lm_mismatches)
+    let p2: [u8] = " wq_bit_mismatches="; _ = io_put_bytes(ptr_of(p2), p2.len); _ = io_put_u64(wq_mismatches)
+    _ = io_nl(); _ = io_flush()
+
+    _ = sys_munmap(gguf_base, total_mem)
+    if exact_fp32 != 32 or lm_mismatches != 0 or wq_mismatches != 0 {
+        return 7
+    }
+    let ok: [u8] = "ALL_WASM_NATIVE_TESTS_PASSED\n"
+    _ = io_put_bytes(ptr_of(ok), ok.len); _ = io_flush()
+    0

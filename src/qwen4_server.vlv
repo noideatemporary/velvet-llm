@@ -391,9 +391,9 @@ fn qs_serve_one_conn(hs: u64, max_ctx: u64, thinking: u64, has_db: u64, speculat
     let hit_len: u64 = 0
     let req_acc: u64 = 0
     let req_dr: u64 = 0
-    buf d_toks: [u32; 8]
-    buf v_in:   [u32; 8]
-    buf v_out:  [u32; 8]
+    let d_toks: [u32; 8]
+    let v_in:   [u32; 8]
+    let v_out:  [u32; 8]
     let t_dc0: u64 = now_ns()
 
     loop {
@@ -656,7 +656,7 @@ fn main() cap(io) -> i64 =
 
     let has_db: u64 = 0
     if db_len > 0 {
-        if kvdb_open(ptr_of(qs_db_dir), db_len) == 0 { has_db = 1 }
+        if kvdb_open(ptr_of(qs_db_dir), db_len, 0) == 0 { has_db = 1 }
     }
 
     _ = http_set_model_name(ptr_of(QS_MODEL_ID), QS_MODEL_ID.len)

@@ -42,7 +42,7 @@
 // 0. Residual add: y[i] += x[i]
 //    SSBOs: b0=y(f32), b1=x(f32); PC: pc[0]=n
 //    Dispatch: ((n + 63) / 64, 1, 1)
-pub fn vk_residual_add(y_p: u64, x_p: u64, n: u32) with GPU(spirv) -> u32 =
+fn vk_residual_add(y_p: u64, x_p: u64, n: u32) with GPU(spirv) -> u32 =
     let idx: u32 = gpu_global_id_x()
     if idx < n {
         let a: f32 = gpu_load_f32(y_p, u64(idx))
@@ -54,7 +54,7 @@ pub fn vk_residual_add(y_p: u64, x_p: u64, n: u32) with GPU(spirv) -> u32 =
 // 1. Offset vector add: y[i] += x[x_off + i] (residual add OR QKV bias add!)
 //    SSBOs: b0=y(f32), b1=x(f32); PC: pc[0]=n, pc[1]=x_off
 //    Dispatch: ((n + 63) / 64, 1, 1)
-pub fn vk_vec_add_off(y_p: u64, x_p: u64, n: u32, x_off: u32) with GPU(spirv) -> u32 =
+fn vk_vec_add_off(y_p: u64, x_p: u64, n: u32, x_off: u32) with GPU(spirv) -> u32 =
     let idx: u32 = gpu_global_id_x()
     if idx < n {
         let a: f32 = gpu_load_f32(y_p, u64(idx))
@@ -66,7 +66,7 @@ pub fn vk_vec_add_off(y_p: u64, x_p: u64, n: u32, x_off: u32) with GPU(spirv) ->
 // 2. SwiGLU: out[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]
 //    SSBOs: b0=out(f32), b1=gate(f32), b2=up(f32); PC: pc[0]=n
 //    Dispatch: ((n + 63) / 64, 1, 1)
-pub fn vk_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) with GPU(spirv) -> u32 =
+fn vk_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) with GPU(spirv) -> u32 =
     let idx: u32 = gpu_global_id_x()
     if idx < n {
         let g: f32 = gpu_load_f32(gate_p, u64(idx))
@@ -81,7 +81,7 @@ pub fn vk_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) with GPU(spirv) -> 
 //    SSBOs: b0=x(f32), b1=rope_tbl(f32: [0..sin_base)=cos, [sin_base..)=sin)
 //    PC: pc[0]=hd_mode ((hd << 1) + mode), pc[1]=pos, pc[2]=sin_base
 //    Dispatch: ((half + 63) / 64, n_heads, 1)
-pub fn vk_rope(x_p: u64, rope_p: u64, hd_mode: u32, pos: u32, sin_base: u32) with GPU(spirv) -> u32 =
+fn vk_rope(x_p: u64, rope_p: u64, hd_mode: u32, pos: u32, sin_base: u32) with GPU(spirv) -> u32 =
     let hd: u32 = hd_mode >> 1
     let mode: u32 = hd_mode & 1
     let half: u32 = hd >> 1
@@ -104,7 +104,7 @@ pub fn vk_rope(x_p: u64, rope_p: u64, hd_mode: u32, pos: u32, sin_base: u32) wit
 // 4. RMSNorm Pass 1: 64-thread butterfly sum of squares per 64-elem chunk
 //    SSBOs: b0=part(f32), b1=x(f32); PC: pc[0]=dim
 //    Dispatch: (n_chunks, rows, 1) where n_chunks = (dim + 63) / 64
-pub fn vk_rmsnorm_sq(part_p: u64, x_p: u64, dim: u32) with GPU(spirv) -> u32 =
+fn vk_rmsnorm_sq(part_p: u64, x_p: u64, dim: u32) with GPU(spirv) -> u32 =
     let tid: u32 = gpu_tid_x()
     let wg: u32 = gpu_ctaid_x()
     let row: u32 = gpu_ctaid_y()
@@ -134,7 +134,7 @@ pub fn vk_rmsnorm_sq(part_p: u64, x_p: u64, dim: u32) with GPU(spirv) -> u32 =
 // 5. RMSNorm Pass 2: reduce partial sums per row -> store inv_rms into inv_p[row]
 //    SSBOs: b0=inv(f32), b1=part(f32); PC: pc[0]=dim, pc[1]=eps(f32)
 //    Dispatch: (1, rows, 1)
-pub fn vk_rmsnorm_inv(inv_p: u64, part_p: u64, dim: u32, eps: f32) with GPU(spirv) -> u32 =
+fn vk_rmsnorm_inv(inv_p: u64, part_p: u64, dim: u32, eps: f32) with GPU(spirv) -> u32 =
     let tid: u32 = gpu_tid_x()
     let row: u32 = gpu_ctaid_y()
     let n_chunks: u32 = (dim + 63) >> 6
@@ -165,7 +165,7 @@ pub fn vk_rmsnorm_inv(inv_p: u64, part_p: u64, dim: u32, eps: f32) with GPU(spir
 //    SSBOs: b0=y(f32), b1=x(f32), b2=w(f32), b3=inv(f32)
 //    PC: pc[0]=dim, pc[1]=w_off(f32 elems)
 //    Dispatch: (n_chunks, rows, 1)
-pub fn vk_rmsnorm(y_p: u64, x_p: u64, w_p: u64, inv_p: u64, dim: u32, w_off: u32) with GPU(spirv) -> u32 =
+fn vk_rmsnorm(y_p: u64, x_p: u64, w_p: u64, inv_p: u64, dim: u32, w_off: u32) with GPU(spirv) -> u32 =
     let col: u32 = gpu_global_id_x()
     if col < dim {
         let row: u32 = gpu_ctaid_y()
@@ -180,7 +180,7 @@ pub fn vk_rmsnorm(y_p: u64, x_p: u64, w_p: u64, inv_p: u64, dim: u32, w_off: u32
 //    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32)
 //    PC: pc[0]=nb(K/32), pc[1]=w_byte_off, pc[2]=tile_stride
 //    Dispatch: (M, n_tiles, 1) where n_tiles = (nb + 7) / 8
-pub fn vk_q8_0_gemv(part_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+fn vk_q8_0_gemv(part_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
     let tid: u32 = gpu_tid_x()
     let row: u32 = gpu_ctaid_x()
     let tile: u32 = gpu_ctaid_y()
@@ -249,7 +249,7 @@ pub fn vk_q8_0_gemv(part_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, t
 //    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32)
 //    PC: pc[0]=nb(K/32), pc[1]=w_byte_off, pc[2]=tile_stride
 //    Dispatch: (M, n_tiles, 1) where n_tiles = (nb + 15) / 16
-pub fn vk_q4_0_gemv(part_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+fn vk_q4_0_gemv(part_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
     let tid: u32 = gpu_tid_x()
     let row: u32 = gpu_ctaid_x()
     let tile: u32 = gpu_ctaid_y()
@@ -316,7 +316,7 @@ pub fn vk_q4_0_gemv(part_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, t
 //    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32)
 //    PC: pc[0]=n_sb(K/256), pc[1]=w_byte_off, pc[2]=tile_stride
 //    Dispatch: (M, n_sb * 4, 1) — reduces n_sb * 4 tiles via vk_splitk_reduce
-pub fn vk_q6_k_gemv(part_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+fn vk_q6_k_gemv(part_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
     let tid: u32 = gpu_tid_x()
     let row: u32 = gpu_ctaid_x()
     let tile: u32 = gpu_ctaid_y()
@@ -395,7 +395,7 @@ pub fn vk_q6_k_gemv(part_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u32,
 // 10. Split-K Final Reduction: sums part[row * tile_stride + 0..n_tiles) -> out[row]
 //     SSBOs: b0=out(f32), b1=part(f32); PC: pc[0]=n_tiles, pc[1]=tile_stride
 //     Dispatch: (M, 1, 1)
-pub fn vk_splitk_reduce(out_p: u64, part_p: u64, n_tiles: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+fn vk_splitk_reduce(out_p: u64, part_p: u64, n_tiles: u32, tile_stride: u32) with GPU(spirv) -> u32 =
     let tid: u32 = gpu_tid_x()
     let row: u32 = gpu_ctaid_x()
     let inb: u32 = (tid - n_tiles) >> 31
@@ -423,7 +423,7 @@ pub fn vk_splitk_reduce(out_p: u64, part_p: u64, n_tiles: u32, tile_stride: u32)
 //     SSBOs: b0=out(f32), b1=w(u32 as f32), b2=tok_ids(u32 as f32)
 //     PC: pc[0]=dim, pc[1]=w_byte_off, pc[2]=tok_idx
 //     Dispatch: ((dim + 63) / 64, 1, 1)
-pub fn vk_embed_q8_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u32, tok_idx: u32) with GPU(spirv) -> u32 =
+fn vk_embed_q8_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u32, tok_idx: u32) with GPU(spirv) -> u32 =
     let gid: u32 = gpu_global_id_x()
     if gid < dim {
         let tok: u32 = f32_to_bits(gpu_load_f32(tok_p, u64(tok_idx)))
@@ -457,7 +457,7 @@ pub fn vk_embed_q8_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u32
 //     SSBOs: b0=out(f32), b1=w(u32 as f32), b2=tok_ids(u32 as f32)
 //     PC: pc[0]=dim, pc[1]=w_byte_off, pc[2]=tok_idx
 //     Dispatch: ((dim + 63) / 64, 1, 1)
-pub fn vk_embed_q4_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u32, tok_idx: u32) with GPU(spirv) -> u32 =
+fn vk_embed_q4_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u32, tok_idx: u32) with GPU(spirv) -> u32 =
     let gid: u32 = gpu_global_id_x()
     if gid < dim {
         let tok: u32 = f32_to_bits(gpu_load_f32(tok_p, u64(tok_idx)))
@@ -493,7 +493,7 @@ pub fn vk_embed_q4_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u32
 //     SSBOs: b0=cache(f32), b1=in(f32), b2=block_table(u32 as f32)
 //     PC: pc[0]=pos_hd ((pos << 12) + hd), pc[1]=lay_off
 //     Dispatch: ((hd + 63) / 64, n_kv_heads, 1) (dispatched for K & V concurrently!)
-pub fn vk_kv_scatter(cache_p: u64, in_p: u64, blktbl_p: u64, pos_hd: u32, lay_off: u32) with GPU(spirv) -> u32 =
+fn vk_kv_scatter(cache_p: u64, in_p: u64, blktbl_p: u64, pos_hd: u32, lay_off: u32) with GPU(spirv) -> u32 =
     let hd: u32 = pos_hd & 4095
     let pos: u32 = pos_hd >> 12
     let d: u32 = gpu_global_id_x()
@@ -515,7 +515,7 @@ pub fn vk_kv_scatter(cache_p: u64, in_p: u64, blktbl_p: u64, pos_hd: u32, lay_of
 // ===========================================================================
 
 // 0. PTX 8.4 (`sm_90a`) RMSNorm: warp-shuffle + SLM + rsqrt.approx.f32
-pub fn ptx_rmsnorm(out_p: u64, x_p: u64, w_p: u64, dim: u32, eps: f32) with GPU(ptx, sm_90a) -> u32 =
+fn ptx_rmsnorm(out_p: u64, x_p: u64, w_p: u64, dim: u32, eps: f32) with GPU(ptx, sm_90a) -> u32 =
     let row: u32 = gpu_ctaid_x()
     let tid: u32 = gpu_tid_x()
     let ntid: u32 = gpu_ntid_x()
@@ -560,7 +560,7 @@ pub fn ptx_rmsnorm(out_p: u64, x_p: u64, w_p: u64, dim: u32, eps: f32) with GPU(
     0
 
 // 1. PTX 8.4 (`sm_90a`) SwiGLU: out[i] = silu(gate[i]) * up[i]
-pub fn ptx_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) with GPU(ptx, sm_90a) -> u32 =
+fn ptx_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) with GPU(ptx, sm_90a) -> u32 =
     let idx: u32 = gpu_global_id_x()
     if idx < n {
         let g: f32 = gpu_load_f32(gate_p, u64(idx))
@@ -572,7 +572,7 @@ pub fn ptx_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) with GPU(ptx, sm_9
     0
 
 // 2. PTX 8.4 (`sm_90a`) RoPE (NeoX mode=0 & Interleaved mode=1)
-pub fn ptx_rope(x_p: u64, rope_p: u64, hd: u32, half: u32, pos: u32, sin_base: u32, mode: u32) with GPU(ptx, sm_90a) -> u32 =
+fn ptx_rope(x_p: u64, rope_p: u64, hd: u32, half: u32, pos: u32, sin_base: u32, mode: u32) with GPU(ptx, sm_90a) -> u32 =
     let d: u32 = gpu_global_id_x()
     if d < half {
         let h: u32 = gpu_ctaid_y()
@@ -590,7 +590,7 @@ pub fn ptx_rope(x_p: u64, rope_p: u64, hd: u32, half: u32, pos: u32, sin_base: u
     0
 
 // 3. PTX 8.4 (`sm_90a`) Residual Add: y[i] += x[i]
-pub fn ptx_residual_add(y_p: u64, x_p: u64, n: u32) with GPU(ptx, sm_90a) -> u32 =
+fn ptx_residual_add(y_p: u64, x_p: u64, n: u32) with GPU(ptx, sm_90a) -> u32 =
     let idx: u32 = gpu_global_id_x()
     if idx < n {
         let a: f32 = gpu_load_f32(y_p, u64(idx))
@@ -600,7 +600,7 @@ pub fn ptx_residual_add(y_p: u64, x_p: u64, n: u32) with GPU(ptx, sm_90a) -> u32
     0
 
 // 4. PTX 8.4 (`sm_90a`) GGUF Q8_0 (34B/block) GEMV (1 CTA / output row, warp-shfl + SLM)
-pub fn ptx_q8_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32) with GPU(ptx, sm_90a) -> u32 =
+fn ptx_q8_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32) with GPU(ptx, sm_90a) -> u32 =
     let row: u32 = gpu_ctaid_x()
     let tid: u32 = gpu_tid_x()
     let ntid: u32 = gpu_ntid_x()
@@ -650,7 +650,7 @@ pub fn ptx_q8_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32) wit
     0
 
 // 5. PTX 8.4 (`sm_90a`) GGUF Q4_0 (18B/block) GEMV (1 CTA / output row, warp-shfl + SLM)
-pub fn ptx_q4_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32) with GPU(ptx, sm_90a) -> u32 =
+fn ptx_q4_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32) with GPU(ptx, sm_90a) -> u32 =
     let row: u32 = gpu_ctaid_x()
     let tid: u32 = gpu_tid_x()
     let ntid: u32 = gpu_ntid_x()
@@ -709,9 +709,9 @@ pub fn ptx_q4_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32) wit
 // Aligned SPIR-V staging buffer (16384 u32 = 64 KB) for vkCreateShaderModule
 state gku_spv_aligned: [u32; 16384].align(64)
 
-pub fn vk_kernel_count() -> u32 = 14
+fn vk_kernel_count() -> u32 = 14
 
-pub fn vk_blob_ptr(kind: u32) cap(io) -> u64 =
+fn vk_blob_ptr(kind: u32) cap(io) -> u64 =
     if kind == 0  { @gpu_blob(vk_residual_add) }
     else if kind == 1  { @gpu_blob(vk_vec_add_off) }
     else if kind == 2  { @gpu_blob(vk_swiglu) }
@@ -728,7 +728,7 @@ pub fn vk_blob_ptr(kind: u32) cap(io) -> u64 =
     else if kind == 13 { @gpu_blob(vk_kv_scatter) }
     else { 0 }
 
-pub fn vk_blob_len(kind: u32) cap(io) -> u64 =
+fn vk_blob_len(kind: u32) cap(io) -> u64 =
     if kind == 0  { @gpu_blob_len(vk_residual_add) }
     else if kind == 1  { @gpu_blob_len(vk_vec_add_off) }
     else if kind == 2  { @gpu_blob_len(vk_swiglu) }
@@ -746,7 +746,7 @@ pub fn vk_blob_len(kind: u32) cap(io) -> u64 =
     else { 0 }
 
 // Copy `.rodata` SPIR-V blob into 4B-aligned `gku_spv_aligned` & verify Khronos magic/ver
-pub fn vk_stage_aligned(kind: u32) cap(io) -> (u64, u64) =
+fn vk_stage_aligned(kind: u32) cap(io) -> (u64, u64) =
     let p: u64 = vk_blob_ptr(kind)
     let n: u64 = vk_blob_len(kind)
     if p == 0 or n < 20 or (n & 3) != 0 { return (0, 0) }
@@ -767,9 +767,9 @@ pub fn vk_stage_aligned(kind: u32) cap(io) -> (u64, u64) =
     }
     (ptr_of(gku_spv_aligned), n)
 
-pub fn ptx_kernel_count() -> u32 = 6
+fn ptx_kernel_count() -> u32 = 6
 
-pub fn ptx_blob_ptr(idx: u32) cap(io) -> u64 =
+fn ptx_blob_ptr(idx: u32) cap(io) -> u64 =
     if idx == 0 { @gpu_blob(ptx_rmsnorm) }
     else if idx == 1 { @gpu_blob(ptx_swiglu) }
     else if idx == 2 { @gpu_blob(ptx_rope) }
@@ -778,7 +778,7 @@ pub fn ptx_blob_ptr(idx: u32) cap(io) -> u64 =
     else if idx == 5 { @gpu_blob(ptx_q4_0_gemv) }
     else { 0 }
 
-pub fn ptx_blob_len(idx: u32) cap(io) -> u64 =
+fn ptx_blob_len(idx: u32) cap(io) -> u64 =
     if idx == 0 { @gpu_blob_len(ptx_rmsnorm) }
     else if idx == 1 { @gpu_blob_len(ptx_swiglu) }
     else if idx == 2 { @gpu_blob_len(ptx_rope) }
@@ -787,7 +787,7 @@ pub fn ptx_blob_len(idx: u32) cap(io) -> u64 =
     else if idx == 5 { @gpu_blob_len(ptx_q4_0_gemv) }
     else { 0 }
 
-pub fn ptx_kernel_name(idx: u32) cap(io) -> u64 =
+fn ptx_kernel_name(idx: u32) cap(io) -> u64 =
     if idx == 0 { "ptx_rmsnorm" }
     else if idx == 1 { "ptx_swiglu" }
     else if idx == 2 { "ptx_rope" }
@@ -796,6 +796,6 @@ pub fn ptx_kernel_name(idx: u32) cap(io) -> u64 =
     else if idx == 5 { "ptx_q4_0_gemv" }
     else { "" }
 
-pub fn ptx_total_bytes() cap(io) -> u64 =
+fn ptx_total_bytes() cap(io) -> u64 =
     ptx_blob_len(0) + ptx_blob_len(1) + ptx_blob_len(2)
     + ptx_blob_len(3) + ptx_blob_len(4) + ptx_blob_len(5)

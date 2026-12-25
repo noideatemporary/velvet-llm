@@ -1,0 +1,1030 @@
+// ===========================================================================
+// Velvet-LLM Complete End-to-End NVIDIA CUDA/PTX Inference Driver
+// (`src/cuda_model.vlv`) — Zero CUDA Toolkit, Zero nvcc, Zero C!
+// ---------------------------------------------------------------------------
+// Portable across Ampere (sm_80: A100/RTX 30xx), Ada (sm_89: RTX 40xx/L40S),
+// Hopper (sm_90a: H100/H200), and Blackwell (B200/RTX 5090)!
+//
+// Uses:
+//   - `gpu/cuda_driver.vlv` for dynamic `libcuda.so.1` FFI (`cuInit`,
+//     `cuDeviceGet`, `cuDeviceGetName`, `cuDeviceTotalMem_v2`, `cuCtxCreate_v2`,
+//     `cuMemAlloc_v2`, `cuMemcpyHtoD_v2`, `cuMemcpyDtoH_v2`, `cuLaunchKernel`).
+//   - Extended CUDA Driver API symbols resolved from `libcuda.so.1`:
+//     `cuDeviceGetAttribute`, `cuStreamCreate`, `cuStreamSynchronize`,
+//     `cuStreamDestroy_v2`, `cuMemcpyHtoDAsync_v2`, `cuMemcpyDtoHAsync_v2`,
+//     `cuModuleLoadData`, `cuModuleUnload`, `cuStreamBeginCapture_v2`,
+//     `cuStreamEndCapture`, `cuGraphInstantiateWithFlags`, `cuGraphLaunch`,
+//     `cuGraphExecDestroy`, `cuGraphDestroy`.
+//   - All 16 single-source `with GPU(ptx, sm_80)` `@gpu_blob(...)` kernels from
+//     `src/gpu_kernels_ext.vlv` (`ptxe_*`) covering 100% of a Transformer
+//     forward pass (Q8_0, Q4_0, Q4_K, Q6_K, F16, IQ4_XS + QKV bias + RoPE +
+//     PagedKV scatter + Online-Softmax GQA Flash PagedAttention + GPU Argmax!).
+//
+// Graceful Host Fallback:
+//   - On non-NVIDIA hosts (e.g. Intel UHD 770 / CPU-only), `cm_probe()`
+//     returns `0` cleanly without crashing.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "io_util.vlv"
+include "gguf.vlv"
+include "gpu/cuda_driver.vlv"
+include "gpu_kernels_ext.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Proved Pure CUDA & GGML Layout Helpers
+// ---------------------------------------------------------------------------
+
+fn cm_cu_ok(r: u64) -> u32
+    ensures result <= 1
+=
+    if i32(r & 0xFFFFFFFF) == 0 { 1 } else { 0 }
+
+// Supported GGML weight types on CUDA/PTX:
+//   1=F16, 2=Q4_0, 8=Q8_0, 12=Q4_K, 14=Q6_K, 23=IQ4_XS
+fn cm_wtype_ok(t: u64) -> u32
+    ensures result <= 1
+=
+    if t == 1 or t == 2 or t == 8 or t == 12 or t == 14 or t == 23 { 1 } else { 0 }
+
+law cm_wtype_q4k_ok():
+    cm_wtype_ok(12) == 1
+
+law cm_wtype_iq4xs_ok():
+    cm_wtype_ok(23) == 1
+
+law cm_wtype_invalid_rejected():
+    cm_wtype_ok(99) == 0
+
+fn cm_ggml_row_bytes(wtype: u32, k: u32 in 0..=65536) -> u64 =
+    if wtype == 1 { u64(k) * 2 }
+    else if wtype == 2 { u64(k >> 5) * 18 }
+    else if wtype == 8 { u64(k >> 5) * 34 }
+    else if wtype == 12 { u64(k >> 8) * 144 }
+    else if wtype == 14 { u64(k >> 8) * 210 }
+    else if wtype == 23 { u64(k >> 8) * 136 }
+    else { 0 }
+
+law cm_q4k_row_256_bytes():
+    cm_ggml_row_bytes(12, 256) == 144
+
+law cm_iq4xs_row_256_bytes():
+    cm_ggml_row_bytes(23, 256) == 136
+
+fn cm_grid_div_up(n: u32 in 0..=16777216, blk: u32 in 1..=1024) -> u32
+    ensures result == (n + blk - 1) / blk
+=
+    (n + blk - 1) / blk
+
+// ---------------------------------------------------------------------------
+// 2. Constants, Kernel IDs & Static Zero-Heap Driver State (`cm_`/`CM_`)
+// ---------------------------------------------------------------------------
+
+const CM_K_RMSNORM:       u32 = 0
+const CM_K_SWIGLU:        u32 = 1
+const CM_K_ROPE:          u32 = 2
+const CM_K_RESIDUAL_ADD:  u32 = 3
+const CM_K_VEC_ADD_OFF:   u32 = 4
+const CM_K_EMBED_Q8_0:    u32 = 5
+const CM_K_EMBED_Q4_0:    u32 = 6
+const CM_K_Q8_0_GEMV:     u32 = 7
+const CM_K_Q4_0_GEMV:     u32 = 8
+const CM_K_Q4_K_GEMV:     u32 = 9
+const CM_K_Q6_K_GEMV:     u32 = 10
+const CM_K_F16_GEMV:      u32 = 11
+const CM_K_IQ4_XS_GEMV:   u32 = 12
+const CM_K_KV_SCATTER:    u32 = 13
+const CM_K_FLASH_ATTN:    u32 = 14
+const CM_K_ARGMAX:        u32 = 15
+const CM_KERNEL_COUNT:    u32 = 16
+
+const CM_MAX_LAYERS:      u64 = 64
+const CM_BIAS_NONE:       u32 = 0xFFFFFFFF
+
+// CUDA Device Attribute IDs
+const CM_ATTR_MAX_SMEM_BLK: u64 = 8
+const CM_ATTR_MP_COUNT:     u64 = 16
+const CM_ATTR_CC_MAJOR:     u64 = 75
+const CM_ATTR_CC_MINOR:     u64 = 76
+
+// Extended CUDA Driver API symbols (resolved from cu_h[0] = libcuda.so.1)
+const CM_SYM_00: [u8] = "cuDeviceGetAttribute\u0000"
+const CM_SYM_01: [u8] = "cuStreamCreate\u0000"
+const CM_SYM_02: [u8] = "cuStreamSynchronize\u0000"
+const CM_SYM_03: [u8] = "cuStreamDestroy_v2\u0000"
+const CM_SYM_04: [u8] = "cuMemcpyHtoDAsync_v2\u0000"
+const CM_SYM_05: [u8] = "cuMemcpyDtoHAsync_v2\u0000"
+const CM_SYM_06: [u8] = "cuModuleLoadData\u0000"
+const CM_SYM_07: [u8] = "cuModuleUnload\u0000"
+const CM_SYM_08: [u8] = "cuStreamBeginCapture_v2\u0000"
+const CM_SYM_09: [u8] = "cuStreamEndCapture\u0000"
+const CM_SYM_10: [u8] = "cuGraphInstantiateWithFlags\u0000"
+const CM_SYM_11: [u8] = "cuGraphLaunch\u0000"
+const CM_SYM_12: [u8] = "cuGraphExecDestroy\u0000"
+const CM_SYM_13: [u8] = "cuGraphDestroy\u0000"
+
+const CM_TN_EMBD:     [u8] = "token_embd.weight"
+const CM_TN_OUT_NORM: [u8] = "output_norm.weight"
+const CM_TN_OUTPUT:   [u8] = "output.weight"
+const CM_TN_ATTN_NRM: [u8] = ".attn_norm.weight"
+const CM_TN_WQ:       [u8] = ".attn_q.weight"
+const CM_TN_BQ:       [u8] = ".attn_q.bias"
+const CM_TN_WK:       [u8] = ".attn_k.weight"
+const CM_TN_BK:       [u8] = ".attn_k.bias"
+const CM_TN_WV:       [u8] = ".attn_v.weight"
+const CM_TN_BV:       [u8] = ".attn_v.bias"
+const CM_TN_WO:       [u8] = ".attn_output.weight"
+const CM_TN_FFN_NRM:  [u8] = ".ffn_norm.weight"
+const CM_TN_WGATE:    [u8] = ".ffn_gate.weight"
+const CM_TN_WUP:      [u8] = ".ffn_up.weight"
+const CM_TN_WDOWN:    [u8] = ".ffn_down.weight"
+
+// Extended function pointer table (14 syms)
+state cm_fp:        [u64; 16].align(64)
+// Device & driver info:
+//   [0]=available, [1]=probed, [2]=ctx_inited, [3]=sm_major, [4]=sm_minor,
+//   [5]=mp_count, [6]=max_smem_blk, [7]=vram_bytes, [8]=stream, [9]=graph,
+//   [10]=graph_exec, [11]=graph_pos, [12]=kernels_loaded
+state cm_dev_info:  [u64; 16].align(64)
+
+// Loaded CUDA modules & function handles for all 16 `ptxe_*` kernels
+state cm_mods:      [u64; 16].align(64)
+state cm_funcs:     [u64; 16].align(64)
+
+// Model config (`cm_cfg` mirrors `gm_cfg` layout):
+//   [0]=loaded, [1]=arch_id, [2]=dim, [3]=hidden_dim, [4]=n_layers,
+//   [5]=n_heads, [6]=n_kv_heads, [7]=head_dim, [8]=kv_dim, [9]=vocab_size,
+//   [10]=max_ctx, [11]=rope_mode(0=NeoX,1=interleaved), [12]=eps_bits,
+//   [13]=inv_sqrt_d_bits, [14]=embd_byte_off, [15]=out_norm_f32_off,
+//   [16]=lm_head_byte_off, [17]=max_kv_blks, [18]=layer_kv_elems,
+//   [19]=weight_bytes, [20]=upload_ns, [21]=emb_type, [22]=lm_head_type,
+//   [23]=has_qkv_bias
+state cm_cfg:       [u64; 24].align(64)
+
+// Resident VRAM device pointers (CUdeviceptr, 16 buffers):
+//   [0]=d_weights, [1]=d_x, [2]=d_xb, [3]=d_xb2, [4]=d_q, [5]=d_k, [6]=d_v,
+//   [7]=d_gate, [8]=d_up, [9]=d_logits, [10]=d_kcache, [11]=d_vcache,
+//   [12]=d_blktbl, [13]=d_rope, [14]=d_tok, [15]=d_argmax (8 bytes: u32 idx + f32 val)
+state cm_dptrs:     [u64; 16].align(64)
+
+// Per-layer offsets & types (up to 64 layers, 64-bit byte offsets support >4 GiB models!)
+state cm_anorm_off: [u32; 64].align(64) // f32 element offsets
+state cm_fnorm_off: [u32; 64].align(64) // f32 element offsets
+state cm_wq_off:    [u64; 64].align(64) // byte offsets
+state cm_wk_off:    [u64; 64].align(64)
+state cm_wv_off:    [u64; 64].align(64)
+state cm_wo_off:    [u64; 64].align(64)
+state cm_wgate_off: [u64; 64].align(64)
+state cm_wup_off:   [u64; 64].align(64)
+state cm_wdown_off: [u64; 64].align(64)
+
+state cm_wq_t:      [u32; 64].align(64)
+state cm_wk_t:      [u32; 64].align(64)
+state cm_wv_t:      [u32; 64].align(64)
+state cm_wo_t:      [u32; 64].align(64)
+state cm_wgate_t:   [u32; 64].align(64)
+state cm_wup_t:     [u32; 64].align(64)
+state cm_wdown_t:   [u32; 64].align(64)
+
+state cm_bq_off:    [u32; 64].align(64) // f32 elem offsets (CM_BIAS_NONE if absent)
+state cm_bk_off:    [u32; 64].align(64)
+state cm_bv_off:    [u32; 64].align(64)
+
+// Scratch storage for FFI calls, kernelParams marshalling, and NUL-terminated PTX staging
+state cm_sc:        [u64; 16].align(64)
+state cm_arg_val:   [u64; 16].align(64)
+state cm_arg_ptr:   [u64; 16].align(64)
+state cm_tname:     [u8; 64].align(64)
+state cm_ptx_stg:   [u8; 65536].align(64)
+
+// ---------------------------------------------------------------------------
+// 3. Self-Contained f64 Math Helpers for RoPE Table Generation
+// ---------------------------------------------------------------------------
+
+fn cm_ln_f64(x: f64) cap(io) -> f64 =
+    if x <= 0.0 { return 0.0 }
+    let v: f64 = x
+    let k: i64 = 0
+    loop {
+        if v < 1.4142135623730951 { break }
+        v = v * 0.5
+        k = k + 1
+    }
+    loop {
+        if v >= 0.7071067811865476 { break }
+        v = v * 2.0
+        k = k - 1
+    }
+    let y: f64 = (v - 1.0) / (v + 1.0)
+    let y2: f64 = y * y
+    let term: f64 = y
+    let s: f64 = y
+    let d: f64 = 3.0
+    let i: u64 = 0
+    loop {
+        if i >= 12 { break }
+        term = term * y2
+        s = s + term / d
+        d = d + 2.0
+        i = i + 1
+    }
+    2.0 * s + f64_from_i64(k) * 0.6931471805599453
+
+fn cm_exp_f64(x: f64) cap(io) -> f64 =
+    let inv_ln2: f64 = 1.4426950408889634
+    let ln2: f64 = 0.6931471805599453
+    let kf: f64 = x * inv_ln2
+    let k: i64 = f64_to_i64(if kf >= 0.0 { kf + 0.5 } else { kf - 0.5 })
+    let r: f64 = x - f64_from_i64(k) * ln2
+    let term: f64 = 1.0
+    let s: f64 = 1.0
+    let i: i64 = 1
+    loop {
+        if i > 14 { break }
+        term = term * r / f64_from_i64(i)
+        s = s + term
+        i = i + 1
+    }
+    let res: f64 = s
+    if k > 0 {
+        let j: i64 = 0
+        loop { if j >= k { break }; res = res * 2.0; j = j + 1 }
+    } else if k < 0 {
+        let j: i64 = 0
+        let nk: i64 = 0 - k
+        loop { if j >= nk { break }; res = res * 0.5; j = j + 1 }
+    }
+    res
+
+fn cm_sin_cos_f64(angle: f64, is_cos: u64) cap(io) -> f64 =
+    let two_pi: f64 = 6.2831853071795865
+    let pi: f64 = 3.1415926535897932
+    let half_pi: f64 = 1.5707963267948966
+    let x: f64 = angle
+    if is_cos != 0 { x = x + half_pi }
+    let q: i64 = f64_to_i64(x / two_pi)
+    x = x - f64_from_i64(q) * two_pi
+    if x > pi { x = x - two_pi }
+    if x < (0.0 - pi) { x = x + two_pi }
+    let sgn: f64 = 1.0
+    if x > half_pi { x = pi - x }
+    else if x < (0.0 - half_pi) { x = (0.0 - pi) - x }
+    let x2: f64 = x * x
+    let term: f64 = x
+    let sum: f64 = x
+    let i: i64 = 1
+    loop {
+        if i > 9 { break }
+        let d: f64 = f64_from_i64((2 * i) * (2 * i + 1))
+        term = (0.0 - term) * x2 / d
+        sum = sum + term
+        i = i + 1
+    }
+    sgn * sum
+
+// ---------------------------------------------------------------------------
+// 4. Extended CUDA Driver Symbol Loader & Graceful Hardware Probe (`cm_probe`)
+// ---------------------------------------------------------------------------
+
+fn cm_load_ext_syms(lib: u64) cap(io) -> u32 =
+    if lib == 0 { return 1 }
+    cm_fp[0]  = ffi_dlsym(lib, CM_SYM_00)
+    cm_fp[1]  = ffi_dlsym(lib, CM_SYM_01)
+    cm_fp[2]  = ffi_dlsym(lib, CM_SYM_02)
+    cm_fp[3]  = ffi_dlsym(lib, CM_SYM_03)
+    cm_fp[4]  = ffi_dlsym(lib, CM_SYM_04)
+    cm_fp[5]  = ffi_dlsym(lib, CM_SYM_05)
+    cm_fp[6]  = ffi_dlsym(lib, CM_SYM_06)
+    cm_fp[7]  = ffi_dlsym(lib, CM_SYM_07)
+    cm_fp[8]  = ffi_dlsym(lib, CM_SYM_08)
+    cm_fp[9]  = ffi_dlsym(lib, CM_SYM_09)
+    cm_fp[10] = ffi_dlsym(lib, CM_SYM_10)
+    cm_fp[11] = ffi_dlsym(lib, CM_SYM_11)
+    cm_fp[12] = ffi_dlsym(lib, CM_SYM_12)
+    cm_fp[13] = ffi_dlsym(lib, CM_SYM_13)
+    let i: u32 = 0
+    loop {
+        if i >= 14 { break }
+        if cm_fp[i] == 0 { return i + 2 }
+        i = i + 1
+    }
+    0
+
+fn cm_query_dev_attr(attr: u64, dev: u64) cap(io) -> u32 =
+    if cm_fp[0] == 0 { return 0 }
+    cm_sc[0] = 0
+    if cm_cu_ok(ffi_invoke(cm_fp[0], ptr_of(cm_sc), attr, dev)) == 0 { return 0 }
+    ptr_read_u32(ptr_of(cm_sc))
+
+// Graceful runtime probe for NVIDIA CUDA Driver (`libcuda.so.1`) & device 0.
+// Returns 1 if an NVIDIA CUDA GPU is ready, 0 cleanly on non-NVIDIA hosts!
+fn cm_probe() cap(io) -> u32 =
+    if cm_dev_info[1] != 0 { return u32(cm_dev_info[0]) }
+    for i in 0..16 { cm_dev_info[i] = 0 }
+    cm_dev_info[1] = 1
+    if cuda_available() == 0 { return 0 }
+    if cm_load_ext_syms(cu_h[0]) != 0 { return 0 }
+    // Query device 0 attributes without requiring an active context
+    cm_sc[0] = 0
+    if cm_cu_ok(ffi_invoke(cu_fp[2], ptr_of(cm_sc), 0)) == 0 { return 0 }
+    let dev: u64 = u64(ptr_read_u32(ptr_of(cm_sc)))
+    cm_dev_info[3] = u64(cm_query_dev_attr(CM_ATTR_CC_MAJOR, dev))
+    cm_dev_info[4] = u64(cm_query_dev_attr(CM_ATTR_CC_MINOR, dev))
+    cm_dev_info[5] = u64(cm_query_dev_attr(CM_ATTR_MP_COUNT, dev))
+    cm_dev_info[6] = u64(cm_query_dev_attr(CM_ATTR_MAX_SMEM_BLK, dev))
+    cm_sc[1] = 0
+    _ = ffi_invoke(cu_fp[4], ptr_of(cm_sc) + 8, dev)
+    cm_dev_info[7] = cm_sc[1]
+    cu_dev_name[0] = 0
+    _ = ffi_invoke(cu_fp[3], ptr_of(cu_dev_name), 255, dev)
+    cm_dev_info[0] = 1
+    1
+
+fn cm_device_sm_major() cap(io) -> u32 = u32(cm_dev_info[3])
+fn cm_device_sm_minor() cap(io) -> u32 = u32(cm_dev_info[4])
+fn cm_device_mp_count() cap(io) -> u32 = u32(cm_dev_info[5])
+fn cm_device_vram_bytes() cap(io) -> u64 = cm_dev_info[7]
+fn cm_device_name_ptr() cap(io) -> u64 = ptr_of(cu_dev_name)
+
+// ---------------------------------------------------------------------------
+// 5. PTX Module Loading & Typed `kernelParams` Launch Wrappers
+// ---------------------------------------------------------------------------
+
+fn cm_init_arg_ptrs() cap(io) -> u32 =
+    let base: u64 = ptr_of(cm_arg_val)
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        cm_arg_ptr[i] = base + (i << 3)
+        i = i + 1
+    }
+    0
+
+fn cm_set_arg_u64(idx: u64, v: u64) with Inline cap(io) -> u32 =
+    cm_arg_val[idx] = v
+    0
+
+fn cm_set_arg_u32(idx: u64, v: u32) with Inline cap(io) -> u32 =
+    cm_arg_val[idx] = u64(v)
+    0
+
+fn cm_set_arg_f32_bits(idx: u64, bits: u32) with Inline cap(io) -> u32 =
+    cm_arg_val[idx] = u64(bits)
+    0
+
+// Load all 16 embedded `with GPU(ptx, sm_80)` `@gpu_blob(...)` kernels into CUDA!
+fn cm_load_all_kernels() cap(io) -> u32 =
+    if cu_h[5] == 0 or cm_fp[6] == 0 { return 1 }
+    let cnt: u32 = gke_ptx_count()
+    let i: u32 = 0
+    loop {
+        if i >= cnt { break }
+        let bp: u64 = gke_ptx_blob_ptr(i)
+        let bn: u64 = gke_ptx_blob_len(i)
+        if bp == 0 or bn == 0 or bn + 1 > 65536 { return 10 + i }
+        let k: u64 = 0
+        loop {
+            if k >= bn { break }
+            cm_ptx_stg[k] = ptr_read_u8(bp + k)
+            k = k + 1
+        }
+        cm_ptx_stg[bn] = 0
+        cm_sc[0] = 0
+        if cm_cu_ok(ffi_invoke(cm_fp[6], ptr_of(cm_sc), ptr_of(cm_ptx_stg))) == 0 {
+            return 30 + i
+        }
+        let mh: u64 = cm_sc[0]
+        cm_mods[i] = mh
+        let fh: u64 = cuda_get_func(mh, gke_ptx_name(i))
+        if fh == 0 { return 50 + i }
+        cm_funcs[i] = fh
+        i = i + 1
+    }
+    cm_dev_info[12] = 1
+    0
+
+fn cm_unload_all_kernels() cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= CM_KERNEL_COUNT { break }
+        if cm_mods[i] != 0 and cm_fp[7] != 0 {
+            _ = ffi_invoke(cm_fp[7], cm_mods[i])
+        }
+        cm_mods[i] = 0
+        cm_funcs[i] = 0
+        i = i + 1
+    }
+    cm_dev_info[12] = 0
+    0
+
+fn cm_stream_sync() cap(io) -> u32 =
+    if cm_dev_info[8] == 0 or cm_fp[2] == 0 { return cuda_sync() }
+    if cm_cu_ok(ffi_invoke(cm_fp[2], cm_dev_info[8])) == 0 { 1 } else { 0 }
+
+fn cm_htod_async(dst_dev: u64, src_host: u64, bytes: u64) cap(io) -> u32 =
+    if cm_dev_info[8] != 0 and cm_fp[4] != 0 {
+        if cm_cu_ok(ffi_invoke(cm_fp[4], dst_dev, src_host, bytes, cm_dev_info[8])) == 0 { 1 } else { 0 }
+    } else {
+        cuda_memcpy_htod(dst_dev, src_host, bytes)
+    }
+
+fn cm_dtoh_async(dst_host: u64, src_dev: u64, bytes: u64) cap(io) -> u32 =
+    if cm_dev_info[8] != 0 and cm_fp[5] != 0 {
+        if cm_cu_ok(ffi_invoke(cm_fp[5], dst_host, src_dev, bytes, cm_dev_info[8])) == 0 { 1 } else { 0 }
+    } else {
+        cuda_memcpy_dtoh(dst_host, src_dev, bytes)
+    }
+
+fn cm_launch_embed(tok_idx: u32, dim: u32) cap(io) -> u32 =
+    let k_id: u32 = if cm_cfg[21] == 2 { CM_K_EMBED_Q4_0 } else { CM_K_EMBED_Q8_0 }
+    _ = cm_set_arg_u64(0, cm_dptrs[1])
+    _ = cm_set_arg_u64(1, cm_dptrs[0])
+    _ = cm_set_arg_u64(2, cm_dptrs[14])
+    _ = cm_set_arg_u32(3, dim)
+    _ = cm_set_arg_u64(4, cm_cfg[14])
+    _ = cm_set_arg_u32(5, tok_idx)
+    let gx: u32 = cm_grid_div_up(dim, 256)
+    cuda_launch(cm_funcs[k_id], gx, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_rmsnorm(d_out: u64, d_x: u64, w_f32_off: u32, dim: u32, eps_bits: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_out)
+    _ = cm_set_arg_u64(1, d_x)
+    _ = cm_set_arg_u64(2, cm_dptrs[0])
+    _ = cm_set_arg_u32(3, w_f32_off)
+    _ = cm_set_arg_u32(4, dim)
+    _ = cm_set_arg_f32_bits(5, eps_bits)
+    cuda_launch(cm_funcs[CM_K_RMSNORM], 1, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_gemv(wtype: u32, d_y: u64, d_x: u64, m: u32, k: u32, w_byte_off: u64) cap(io) -> u32 =
+    let k_id: u32 =
+        if wtype == 8  { CM_K_Q8_0_GEMV }
+        else if wtype == 2  { CM_K_Q4_0_GEMV }
+        else if wtype == 12 { CM_K_Q4_K_GEMV }
+        else if wtype == 14 { CM_K_Q6_K_GEMV }
+        else if wtype == 1  { CM_K_F16_GEMV }
+        else { CM_K_IQ4_XS_GEMV }
+    let p3: u32 =
+        if wtype == 8 or wtype == 2 { k >> 5 }
+        else if wtype == 1 { k }
+        else { k >> 8 }
+    _ = cm_set_arg_u64(0, d_y)
+    _ = cm_set_arg_u64(1, cm_dptrs[0])
+    _ = cm_set_arg_u64(2, d_x)
+    _ = cm_set_arg_u32(3, p3)
+    _ = cm_set_arg_u64(4, w_byte_off)
+    cuda_launch(cm_funcs[k_id], m, 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_vec_add_off(d_y: u64, d_x: u64, n: u32, x_off: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_y)
+    _ = cm_set_arg_u64(1, d_x)
+    _ = cm_set_arg_u32(2, n)
+    _ = cm_set_arg_u32(3, x_off)
+    let gx: u32 = cm_grid_div_up(n, 256)
+    cuda_launch(cm_funcs[CM_K_VEC_ADD_OFF], gx, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_residual_add(d_y: u64, d_x: u64, n: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_y)
+    _ = cm_set_arg_u64(1, d_x)
+    _ = cm_set_arg_u32(2, n)
+    let gx: u32 = cm_grid_div_up(n, 256)
+    cuda_launch(cm_funcs[CM_K_RESIDUAL_ADD], gx, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_rope(d_x: u64, n_heads: u32, hd: u32, pos: u32, sin_base: u32, mode: u32) cap(io) -> u32 =
+    let half: u32 = hd >> 1
+    _ = cm_set_arg_u64(0, d_x)
+    _ = cm_set_arg_u64(1, cm_dptrs[13])
+    _ = cm_set_arg_u32(2, hd)
+    _ = cm_set_arg_u32(3, half)
+    _ = cm_set_arg_u32(4, pos)
+    _ = cm_set_arg_u32(5, sin_base)
+    _ = cm_set_arg_u32(6, mode)
+    let gx: u32 = cm_grid_div_up(half, 64)
+    cuda_launch(cm_funcs[CM_K_ROPE], gx, n_heads, 1, 64, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_kv_scatter(pos: u32, hd: u32, n_kv: u32, lay_off: u64) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, cm_dptrs[10])
+    _ = cm_set_arg_u64(1, cm_dptrs[11])
+    _ = cm_set_arg_u64(2, cm_dptrs[5])
+    _ = cm_set_arg_u64(3, cm_dptrs[6])
+    _ = cm_set_arg_u64(4, cm_dptrs[12])
+    _ = cm_set_arg_u32(5, pos)
+    _ = cm_set_arg_u32(6, hd)
+    _ = cm_set_arg_u32(7, n_kv)
+    _ = cm_set_arg_u64(8, lay_off)
+    let gx: u32 = cm_grid_div_up(hd, 64)
+    cuda_launch(cm_funcs[CM_K_KV_SCATTER], gx, n_kv, 1, 64, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_flash_paged_attention(n_heads: u32, n_kv: u32, hd: u32, seq_len: u32, inv_sd_bits: u32, lay_off: u64) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, cm_dptrs[2])
+    _ = cm_set_arg_u64(1, cm_dptrs[4])
+    _ = cm_set_arg_u64(2, cm_dptrs[10])
+    _ = cm_set_arg_u64(3, cm_dptrs[11])
+    _ = cm_set_arg_u64(4, cm_dptrs[12])
+    _ = cm_set_arg_u32(5, n_heads)
+    _ = cm_set_arg_u32(6, n_kv)
+    _ = cm_set_arg_u32(7, hd)
+    _ = cm_set_arg_u32(8, seq_len)
+    _ = cm_set_arg_f32_bits(9, inv_sd_bits)
+    _ = cm_set_arg_u64(10, lay_off)
+    cuda_launch(cm_funcs[CM_K_FLASH_ATTN], n_heads, 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_swiglu(d_out: u64, d_gate: u64, d_up: u64, n: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_out)
+    _ = cm_set_arg_u64(1, d_gate)
+    _ = cm_set_arg_u64(2, d_up)
+    _ = cm_set_arg_u32(3, n)
+    let gx: u32 = cm_grid_div_up(n, 256)
+    cuda_launch(cm_funcs[CM_K_SWIGLU], gx, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_argmax(vocab: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, cm_dptrs[15])
+    _ = cm_set_arg_u64(1, cm_dptrs[15] + 4)
+    _ = cm_set_arg_u64(2, cm_dptrs[9])
+    _ = cm_set_arg_u32(3, vocab)
+    cuda_launch(cm_funcs[CM_K_ARGMAX], 1, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+// ---------------------------------------------------------------------------
+// 6. GGUF Tensor Resolution, RoPE Upload & VRAM Model Loader (`cm_load_model`)
+// ---------------------------------------------------------------------------
+
+fn cm_fmt_blk(layer: u64, sfx_p: u64, sfx_n: u64) cap(io) -> u64 =
+    cm_tname[0] = 98; cm_tname[1] = 108; cm_tname[2] = 107; cm_tname[3] = 46
+    let p: u64 = 4
+    if layer >= 10 {
+        cm_tname[p] = u8(48 + (layer / 10))
+        p = p + 1
+    }
+    cm_tname[p] = u8(48 + (layer % 10))
+    p = p + 1
+    let i: u64 = 0
+    loop {
+        if i >= sfx_n { break }
+        cm_tname[p] = u8(ptr_read_u8(sfx_p + i))
+        p = p + 1
+        i = i + 1
+    }
+    p
+
+fn cm_find_blk(layer: u64, sfx_p: u64, sfx_n: u64) cap(io) -> i64 =
+    let n: u64 = cm_fmt_blk(layer, sfx_p, sfx_n)
+    gguf_find_tensor(ptr_of(cm_tname), n)
+
+fn cm_build_and_upload_rope(d_rope: u64, max_ctx: u64, head_dim: u64, theta_bits: u64) cap(io) -> i64 =
+    let half: u64 = head_dim >> 1
+    let tbl_elems: u64 = max_ctx * half
+    let total_bytes: u64 = tbl_elems * 2 * 4
+    let aligned: u64 = ((total_bytes + 4095) / 4096) * 4096
+    let tmp_i: i64 = sys_mmap_anon_rw(aligned)
+    if tmp_i < 0 { return -1 }
+    let base: u64 = u64(tmp_i)
+    let sin_base: u64 = base + tbl_elems * 4
+
+    let inv_freq: [f64; 128]
+    let theta_f32: f32 = bits_to_f32(u32(theta_bits))
+    let theta_f64: f64 = f64(theta_f32)
+    let ln_th: f64 = cm_ln_f64(if theta_f64 > 1.0 { theta_f64 } else { 10000.0 })
+    let hd_f64: f64 = f64_from_i64(i64(head_dim))
+    let j: u64 = 0
+    loop {
+        if j >= half { break }
+        let exp_arg: f64 = (0.0 - ln_th) * f64_from_i64(i64(j * 2)) / hd_f64
+        inv_freq[j] = cm_exp_f64(exp_arg)
+        j = j + 1
+    }
+
+    let pos: u64 = 0
+    loop {
+        if pos >= max_ctx { break }
+        let pf: f64 = f64_from_i64(i64(pos))
+        let row_off: u64 = pos * half * 4
+        let k: u64 = 0
+        loop {
+            if k >= half { break }
+            let ang: f64 = pf * inv_freq[k]
+            let cf: f32 = f32(cm_sin_cos_f64(ang, 1))
+            let sf: f32 = f32(cm_sin_cos_f64(ang, 0))
+            _ = ptr_write_u32(base + row_off + (k << 2),     u64(f32_to_bits(cf)))
+            _ = ptr_write_u32(sin_base + row_off + (k << 2), u64(f32_to_bits(sf)))
+            k = k + 1
+        }
+        pos = pos + 1
+    }
+    let urc: u32 = cuda_memcpy_htod(d_rope, base, total_bytes)
+    _ = sys_munmap(base, aligned)
+    if urc == 0 { 0 } else { -2 }
+
+fn cm_destroy_decode_graph() cap(io) -> u32 =
+    if cm_dev_info[10] != 0 and cm_fp[12] != 0 {
+        _ = ffi_invoke(cm_fp[12], cm_dev_info[10])
+        cm_dev_info[10] = 0
+    }
+    if cm_dev_info[9] != 0 and cm_fp[13] != 0 {
+        _ = ffi_invoke(cm_fp[13], cm_dev_info[9])
+        cm_dev_info[9] = 0
+    }
+    cm_dev_info[11] = 0
+    0
+
+fn cm_close() cap(io) -> u64 =
+    _ = cm_destroy_decode_graph()
+    if cm_dev_info[2] != 0 {
+        let i: u64 = 0
+        loop {
+            if i >= 16 { break }
+            if cm_dptrs[i] != 0 {
+                _ = cuda_free(cm_dptrs[i])
+                cm_dptrs[i] = 0
+            }
+            i = i + 1
+        }
+        _ = cm_unload_all_kernels()
+        if cm_dev_info[8] != 0 and cm_fp[3] != 0 {
+            _ = ffi_invoke(cm_fp[3], cm_dev_info[8])
+            cm_dev_info[8] = 0
+        }
+        _ = cuda_destroy()
+        cm_dev_info[2] = 0
+    }
+    _ = gguf_close()
+    cm_cfg[0] = 0
+    0
+
+// Load any Q8_0 / Q4_0 / Q4_K / Q6_K / F16 / IQ4_XS GGUF model 100% resident
+// into NVIDIA VRAM and JIT-load all 16 `ptxe_*` PTX `sm_80` kernels!
+fn cm_load_model(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
+    for i in 0..24 { cm_cfg[i] = 0 }
+    for i in 0..16 { cm_dptrs[i] = 0 }
+    _ = cm_init_arg_ptrs()
+
+    if cm_probe() == 0 { return -50 }
+
+    let rc: i64 = gguf_open_and_parse(path_cstr)
+    if rc < 0 { return -100 + rc }
+
+    let arch: u64 = gguf_meta[5]
+    let dim: u64 = gguf_meta[6]
+    let hdim: u64 = gguf_meta[7]
+    let n_layers: u64 = gguf_meta[8]
+    let n_heads: u64 = gguf_meta[9]
+    let n_kv_heads: u64 = gguf_meta[10]
+    let vocab: u64 = gguf_meta[11]
+    let head_dim: u64 = if gguf_meta[13] > 0 { gguf_meta[13] } else { dim / n_heads }
+    if n_layers == 0 or n_layers > CM_MAX_LAYERS or dim == 0 or vocab == 0 { return -300 }
+
+    let max_ctx: u64 = if max_ctx_req == 0 { 2048 } else if max_ctx_req > 8192 { 8192 } else { max_ctx_req }
+    let max_kv_blks: u64 = (max_ctx + 15) / 16
+    let kv_dim: u64 = n_kv_heads * head_dim
+
+    let data_off: u64 = gguf_meta[4]
+    let file_sz: u64 = gguf_file[1]
+    if file_sz <= data_off { return -301 }
+    let w_bytes: u64 = file_sz - data_off
+
+    // Resolve global tensors
+    let i_emb: i64 = gguf_find_tensor(ptr_of(CM_TN_EMBD), CM_TN_EMBD.len)
+    let i_onrm: i64 = gguf_find_tensor(ptr_of(CM_TN_OUT_NORM), CM_TN_OUT_NORM.len)
+    if i_emb < 0 or i_onrm < 0 { return -303 }
+    let emb_t: u64 = gguf_tensor_type(u64(i_emb))
+    if emb_t != 8 and emb_t != 2 { return -304 }
+    let emb_off: u64 = gguf_t_rel_off[u64(i_emb)]
+    let onrm_off: u64 = gguf_t_rel_off[u64(i_onrm)]
+    let i_out: i64 = gguf_find_tensor(ptr_of(CM_TN_OUTPUT), CM_TN_OUTPUT.len)
+    let lm_off: u64 = if i_out >= 0 { gguf_t_rel_off[u64(i_out)] } else { emb_off }
+    let lm_t: u64 = if i_out >= 0 { gguf_tensor_type(u64(i_out)) } else { emb_t }
+    if cm_wtype_ok(lm_t) == 0 { return -305 }
+
+    let has_bias: u64 = 0
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let ian: i64 = cm_find_blk(l, ptr_of(CM_TN_ATTN_NRM), CM_TN_ATTN_NRM.len)
+        let iq:  i64 = cm_find_blk(l, ptr_of(CM_TN_WQ), CM_TN_WQ.len)
+        let ik:  i64 = cm_find_blk(l, ptr_of(CM_TN_WK), CM_TN_WK.len)
+        let iv:  i64 = cm_find_blk(l, ptr_of(CM_TN_WV), CM_TN_WV.len)
+        let io:  i64 = cm_find_blk(l, ptr_of(CM_TN_WO), CM_TN_WO.len)
+        let ifn: i64 = cm_find_blk(l, ptr_of(CM_TN_FFN_NRM), CM_TN_FFN_NRM.len)
+        let ig:  i64 = cm_find_blk(l, ptr_of(CM_TN_WGATE), CM_TN_WGATE.len)
+        let iu:  i64 = cm_find_blk(l, ptr_of(CM_TN_WUP), CM_TN_WUP.len)
+        let id:  i64 = cm_find_blk(l, ptr_of(CM_TN_WDOWN), CM_TN_WDOWN.len)
+        if ian < 0 or iq < 0 or ik < 0 or iv < 0 or io < 0 or ifn < 0 or ig < 0 or iu < 0 or id < 0 {
+            return -310
+        }
+        cm_anorm_off[l] = u32(gguf_t_rel_off[u64(ian)] >> 2)
+        cm_fnorm_off[l] = u32(gguf_t_rel_off[u64(ifn)] >> 2)
+        cm_wq_off[l]    = gguf_t_rel_off[u64(iq)]
+        cm_wk_off[l]    = gguf_t_rel_off[u64(ik)]
+        cm_wv_off[l]    = gguf_t_rel_off[u64(iv)]
+        cm_wo_off[l]    = gguf_t_rel_off[u64(io)]
+        cm_wgate_off[l] = gguf_t_rel_off[u64(ig)]
+        cm_wup_off[l]   = gguf_t_rel_off[u64(iu)]
+        cm_wdown_off[l] = gguf_t_rel_off[u64(id)]
+
+        cm_wq_t[l]    = u32(gguf_tensor_type(u64(iq)))
+        cm_wk_t[l]    = u32(gguf_tensor_type(u64(ik)))
+        cm_wv_t[l]    = u32(gguf_tensor_type(u64(iv)))
+        cm_wo_t[l]    = u32(gguf_tensor_type(u64(io)))
+        cm_wgate_t[l] = u32(gguf_tensor_type(u64(ig)))
+        cm_wup_t[l]   = u32(gguf_tensor_type(u64(iu)))
+        cm_wdown_t[l] = u32(gguf_tensor_type(u64(id)))
+        if cm_wtype_ok(u64(cm_wq_t[l])) == 0 or cm_wtype_ok(u64(cm_wk_t[l])) == 0
+           or cm_wtype_ok(u64(cm_wv_t[l])) == 0 or cm_wtype_ok(u64(cm_wo_t[l])) == 0
+           or cm_wtype_ok(u64(cm_wgate_t[l])) == 0 or cm_wtype_ok(u64(cm_wup_t[l])) == 0
+           or cm_wtype_ok(u64(cm_wdown_t[l])) == 0 {
+            return -311
+        }
+
+        let ibq: i64 = cm_find_blk(l, ptr_of(CM_TN_BQ), CM_TN_BQ.len)
+        let ibk: i64 = cm_find_blk(l, ptr_of(CM_TN_BK), CM_TN_BK.len)
+        let ibv: i64 = cm_find_blk(l, ptr_of(CM_TN_BV), CM_TN_BV.len)
+        if ibq >= 0 { has_bias = 1; cm_bq_off[l] = u32(gguf_t_rel_off[u64(ibq)] >> 2) } else { cm_bq_off[l] = CM_BIAS_NONE }
+        if ibk >= 0 { has_bias = 1; cm_bk_off[l] = u32(gguf_t_rel_off[u64(ibk)] >> 2) } else { cm_bk_off[l] = CM_BIAS_NONE }
+        if ibv >= 0 { has_bias = 1; cm_bv_off[l] = u32(gguf_t_rel_off[u64(ibv)] >> 2) } else { cm_bv_off[l] = CM_BIAS_NONE }
+        l = l + 1
+    }
+
+    // Initialize CUDA primary context + non-blocking stream
+    let crc: u32 = cuda_init(0)
+    if crc != 0 { return -400 - i64(crc) }
+    cm_dev_info[2] = 1
+
+    cm_sc[0] = 0
+    if cm_cu_ok(ffi_invoke(cm_fp[1], ptr_of(cm_sc), 1)) == 0 {
+        _ = cm_close()
+        return -410
+    }
+    cm_dev_info[8] = cm_sc[0]
+
+    // JIT-compile & load all 16 embedded `ptxe_*` PTX `sm_80` modules
+    let krc: u32 = cm_load_all_kernels()
+    if krc != 0 {
+        _ = cm_close()
+        return -420 - i64(krc)
+    }
+
+    // Allocate resident VRAM buffers
+    let layer_kv_elems: u64 = max_kv_blks * n_kv_heads * 16 * head_dim
+    let total_kv_bytes: u64 = n_layers * layer_kv_elems * 4
+    let rope_bytes: u64 = max_ctx * (head_dim >> 1) * 2 * 4
+
+    cm_dptrs[0]  = cuda_malloc(w_bytes + 64)
+    cm_dptrs[1]  = cuda_malloc(dim * 4)
+    cm_dptrs[2]  = cuda_malloc(dim * 4)
+    cm_dptrs[3]  = cuda_malloc(dim * 4)
+    cm_dptrs[4]  = cuda_malloc(dim * 4)
+    cm_dptrs[5]  = cuda_malloc(kv_dim * 4)
+    cm_dptrs[6]  = cuda_malloc(kv_dim * 4)
+    cm_dptrs[7]  = cuda_malloc(hdim * 4)
+    cm_dptrs[8]  = cuda_malloc(hdim * 4)
+    cm_dptrs[9]  = cuda_malloc(vocab * 4)
+    cm_dptrs[10] = cuda_malloc(total_kv_bytes)
+    cm_dptrs[11] = cuda_malloc(total_kv_bytes)
+    cm_dptrs[12] = cuda_malloc(max_kv_blks * 4 + 64)
+    cm_dptrs[13] = cuda_malloc(rope_bytes)
+    cm_dptrs[14] = cuda_malloc(256)
+    cm_dptrs[15] = cuda_malloc(64)
+
+    let bi: u64 = 0
+    loop {
+        if bi >= 16 { break }
+        if cm_dptrs[bi] == 0 {
+            _ = cm_close()
+            return -440 - i64(bi)
+        }
+        bi = bi + 1
+    }
+
+    // Upload weights + RoPE table + linear PagedKV block table into VRAM
+    let tu0: u64 = now_ns()
+    if cuda_memcpy_htod(cm_dptrs[0], gguf_file[0] + data_off, w_bytes) != 0 {
+        _ = cm_close()
+        return -460
+    }
+    if cm_build_and_upload_rope(cm_dptrs[13], max_ctx, head_dim, gguf_meta[14]) < 0 {
+        _ = cm_close()
+        return -461
+    }
+    let bt_bytes: u64 = max_kv_blks * 4
+    let bt_al: u64 = ((bt_bytes + 4095) / 4096) * 4096
+    let bt_mem: i64 = sys_mmap_anon_rw(bt_al)
+    if bt_mem < 0 { _ = cm_close(); return -462 }
+    let kb: u64 = 0
+    loop {
+        if kb >= max_kv_blks { break }
+        _ = ptr_write_u32(u64(bt_mem) + (kb << 2), kb)
+        kb = kb + 1
+    }
+    let btrc: u32 = cuda_memcpy_htod(cm_dptrs[12], u64(bt_mem), bt_bytes)
+    _ = sys_munmap(u64(bt_mem), bt_al)
+    if btrc != 0 { _ = cm_close(); return -463 }
+    let tu1: u64 = now_ns()
+
+    let inv_sd: f32 = 1.0 / f32_sqrt(f32(i64(head_dim)))
+    cm_cfg[1]  = arch
+    cm_cfg[2]  = dim
+    cm_cfg[3]  = hdim
+    cm_cfg[4]  = n_layers
+    cm_cfg[5]  = n_heads
+    cm_cfg[6]  = n_kv_heads
+    cm_cfg[7]  = head_dim
+    cm_cfg[8]  = kv_dim
+    cm_cfg[9]  = vocab
+    cm_cfg[10] = max_ctx
+    cm_cfg[11] = if arch == 2 { 0 } else { 1 } // 0=NeoX (Qwen2), 1=interleaved (Llama)
+    cm_cfg[12] = gguf_meta[15]
+    cm_cfg[13] = u64(f32_to_bits(inv_sd))
+    cm_cfg[14] = emb_off
+    cm_cfg[15] = onrm_off >> 2
+    cm_cfg[16] = lm_off
+    cm_cfg[17] = max_kv_blks
+    cm_cfg[18] = layer_kv_elems
+    cm_cfg[19] = w_bytes
+    cm_cfg[20] = if tu1 >= tu0 { tu1 - tu0 } else { 0 }
+    cm_cfg[21] = emb_t
+    cm_cfg[22] = lm_t
+    cm_cfg[23] = has_bias
+    cm_cfg[0]  = 1
+    0
+
+// ---------------------------------------------------------------------------
+// 7. Full Single-Stream Transformer Forward Pass + CUDA Graph Capture/Replay
+// ---------------------------------------------------------------------------
+
+fn cm_record_forward_stream(tok_idx: u32, pos: u32, compute_logits: u64, do_argmax: u64) cap(io) -> u32 =
+    let dim: u32 = u32(cm_cfg[2])
+    let hdim: u32 = u32(cm_cfg[3])
+    let n_layers: u64 = cm_cfg[4]
+    let n_heads: u32 = u32(cm_cfg[5])
+    let n_kv: u32 = u32(cm_cfg[6])
+    let hd: u32 = u32(cm_cfg[7])
+    let kv_dim: u32 = u32(cm_cfg[8])
+    let vocab: u32 = u32(cm_cfg[9])
+    let sin_base: u32 = u32(cm_cfg[10] * (cm_cfg[7] >> 1))
+    let rope_mode: u32 = u32(cm_cfg[11])
+    let eps_bits: u32 = u32(cm_cfg[12])
+    let inv_sd_bits: u32 = u32(cm_cfg[13])
+    let lay_kv_st: u64 = cm_cfg[18]
+
+    // 0. GPU Token Embedding Gather -> d_x
+    if cm_launch_embed(tok_idx, dim) != 0 { return 1 }
+
+    // 1. All Transformer Layers (100% resident on single CUstream!)
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let lay_off: u64 = l * lay_kv_st
+
+        // 1a. Attention RMSNorm: d_x -> d_xb
+        if cm_launch_rmsnorm(cm_dptrs[2], cm_dptrs[1], cm_anorm_off[l], dim, eps_bits) != 0 { return 2 }
+
+        // 1b. Q, K, V projections
+        if cm_launch_gemv(cm_wq_t[l], cm_dptrs[4], cm_dptrs[2], dim, dim, cm_wq_off[l]) != 0 { return 3 }
+        if cm_launch_gemv(cm_wk_t[l], cm_dptrs[5], cm_dptrs[2], kv_dim, dim, cm_wk_off[l]) != 0 { return 4 }
+        if cm_launch_gemv(cm_wv_t[l], cm_dptrs[6], cm_dptrs[2], kv_dim, dim, cm_wv_off[l]) != 0 { return 5 }
+
+        // 1c. Optional QKV Bias Add
+        if cm_cfg[23] != 0 {
+            if cm_bq_off[l] != CM_BIAS_NONE {
+                if cm_launch_vec_add_off(cm_dptrs[4], cm_dptrs[0], dim, cm_bq_off[l]) != 0 { return 6 }
+            }
+            if cm_bk_off[l] != CM_BIAS_NONE {
+                if cm_launch_vec_add_off(cm_dptrs[5], cm_dptrs[0], kv_dim, cm_bk_off[l]) != 0 { return 7 }
+            }
+            if cm_bv_off[l] != CM_BIAS_NONE {
+                if cm_launch_vec_add_off(cm_dptrs[6], cm_dptrs[0], kv_dim, cm_bv_off[l]) != 0 { return 8 }
+            }
+        }
+
+        // 1d. In-place RoPE on Q and K
+        if cm_launch_rope(cm_dptrs[4], n_heads, hd, pos, sin_base, rope_mode) != 0 { return 9 }
+        if cm_launch_rope(cm_dptrs[5], n_kv, hd, pos, sin_base, rope_mode) != 0 { return 10 }
+
+        // 1e. PagedKV Cache Scatter (K + V in 1 launch!)
+        if cm_launch_kv_scatter(pos, hd, n_kv, lay_off) != 0 { return 11 }
+
+        // 1f. Online-Softmax GQA Flash PagedAttention -> d_xb
+        if cm_launch_flash_paged_attention(n_heads, n_kv, hd, pos + 1, inv_sd_bits, lay_off) != 0 { return 12 }
+
+        // 1g. Output projection Wo -> d_xb2 + Residual add d_x += d_xb2
+        if cm_launch_gemv(cm_wo_t[l], cm_dptrs[3], cm_dptrs[2], dim, dim, cm_wo_off[l]) != 0 { return 13 }
+        if cm_launch_residual_add(cm_dptrs[1], cm_dptrs[3], dim) != 0 { return 14 }
+
+        // 1h. FFN RMSNorm: d_x -> d_xb
+        if cm_launch_rmsnorm(cm_dptrs[2], cm_dptrs[1], cm_fnorm_off[l], dim, eps_bits) != 0 { return 15 }
+
+        // 1i. Gate & Up projections -> d_gate, d_up
+        if cm_launch_gemv(cm_wgate_t[l], cm_dptrs[7], cm_dptrs[2], hdim, dim, cm_wgate_off[l]) != 0 { return 16 }
+        if cm_launch_gemv(cm_wup_t[l], cm_dptrs[8], cm_dptrs[2], hdim, dim, cm_wup_off[l]) != 0 { return 17 }
+
+        // 1j. SwiGLU: d_gate = silu(d_gate) * d_up
+        if cm_launch_swiglu(cm_dptrs[7], cm_dptrs[7], cm_dptrs[8], hdim) != 0 { return 18 }
+
+        // 1k. Down projection -> d_xb2 + Residual add d_x += d_xb2
+        if cm_launch_gemv(cm_wdown_t[l], cm_dptrs[3], cm_dptrs[7], dim, hdim, cm_wdown_off[l]) != 0 { return 19 }
+        if cm_launch_residual_add(cm_dptrs[1], cm_dptrs[3], dim) != 0 { return 20 }
+
+        l = l + 1
+    }
+
+    // 2. Final RMSNorm + LM Head + Optional GPU-side Argmax
+    if compute_logits == 1 {
+        if cm_launch_rmsnorm(cm_dptrs[2], cm_dptrs[1], u32(cm_cfg[15]), dim, eps_bits) != 0 { return 21 }
+        if cm_launch_gemv(u32(cm_cfg[22]), cm_dptrs[9], cm_dptrs[2], vocab, dim, cm_cfg[16]) != 0 { return 22 }
+        if do_argmax == 1 {
+            if cm_launch_argmax(vocab) != 0 { return 23 }
+        }
+    }
+    0
+
+// Execute ONE full token forward pass on NVIDIA CUDA with GPU-side argmax!
+// Returns winning greedy token ID (or 0xFFFFFFFFFFFFFFFF on error).
+fn cm_forward_token(tok_id: u64, pos: u64) cap(io) -> u64 =
+    if cm_cfg[0] == 0 or pos >= cm_cfg[10] { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_record_forward_stream(0, u32(pos), 1, 1) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[3] = 0
+    if cm_dtoh_async(ptr_of(cm_sc) + 24, cm_dptrs[15], 8) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_stream_sync() != 0 { return 0xFFFFFFFFFFFFFFFF }
+    u64(ptr_read_u32(ptr_of(cm_sc) + 24))
+
+// Execute ONE token forward pass and download full logits[0..vocab) to host_logits_dst.
+fn cm_forward_token_logits(tok_id: u64, pos: u64, host_logits_dst: u64) cap(io) -> i64 =
+    if cm_cfg[0] == 0 or pos >= cm_cfg[10] or host_logits_dst == 0 { return -1 }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return -2 }
+    if cm_record_forward_stream(0, u32(pos), 1, 0) != 0 { return -3 }
+    if cm_dtoh_async(host_logits_dst, cm_dptrs[9], cm_cfg[9] * 4) != 0 { return -4 }
+    if cm_stream_sync() != 0 { return -5 }
+    0
+
+// Capture an entire Transformer forward pass at `pos` into an executable CUDA Graph!
+// Uses `cuStreamBeginCapture_v2` -> `cm_record_forward_stream` -> `cuStreamEndCapture`
+// -> `cuGraphInstantiateWithFlags`.
+fn cm_capture_decode_graph(pos: u32) cap(io) -> i64 =
+    if cm_cfg[0] == 0 or cm_dev_info[8] == 0 or u64(pos) >= cm_cfg[10] { return -1 }
+    if cm_fp[8] == 0 or cm_fp[9] == 0 or cm_fp[10] == 0 { return -2 }
+    _ = cm_destroy_decode_graph()
+    let st: u64 = cm_dev_info[8]
+    if cm_cu_ok(ffi_invoke(cm_fp[8], st, 0)) == 0 { return -3 } // CU_STREAM_CAPTURE_MODE_GLOBAL
+    let rrc: u32 = cm_record_forward_stream(0, pos, 1, 1)
+    cm_sc[0] = 0
+    let erc: u32 = cm_cu_ok(ffi_invoke(cm_fp[9], st, ptr_of(cm_sc)))
+    if rrc != 0 or erc == 0 or cm_sc[0] == 0 { return -4 }
+    let g: u64 = cm_sc[0]
+    cm_dev_info[9] = g
+    cm_sc[1] = 0
+    if cm_cu_ok(ffi_invoke(cm_fp[10], ptr_of(cm_sc) + 8, g, 0)) == 0 {
+        _ = cm_destroy_decode_graph()
+        return -5
+    }
+    cm_dev_info[10] = cm_sc[1]
+    cm_dev_info[11] = u64(pos)
+    0
+
+// Replay the captured CUDA Graph for `tok_id` in ONE single `cuGraphLaunch`!
+fn cm_launch_decode_graph(tok_id: u64) cap(io) -> u64 =
+    if cm_cfg[0] == 0 or cm_dev_info[10] == 0 or cm_fp[11] == 0 { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_cu_ok(ffi_invoke(cm_fp[11], cm_dev_info[10], cm_dev_info[8])) == 0 { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[3] = 0
+    if cm_dtoh_async(ptr_of(cm_sc) + 24, cm_dptrs[15], 8) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_stream_sync() != 0 { return 0xFFFFFFFFFFFFFFFF }
+    u64(ptr_read_u32(ptr_of(cm_sc) + 24))
+
+// ---------------------------------------------------------------------------
+// 8. Static Symbol & Layout Invariant Verification (Host-Independent!)
+// ---------------------------------------------------------------------------
+
+// Verifies all `cuda_model` layout, kernel registry, arg-pointer table, and
+// GGML row-size invariants cleanly on ANY host (with or without NVIDIA GPU).
+// Returns 0 on PASS, >0 error code otherwise.
+fn cm_validate_invariants() cap(io) -> u32 =
+    _ = cm_init_arg_ptrs()
+    if gke_ptx_count() != CM_KERNEL_COUNT { return 1 }
+    if cm_wtype_ok(1) != 1 or cm_wtype_ok(2) != 1 or cm_wtype_ok(8) != 1 { return 2 }
+    if cm_wtype_ok(12) != 1 or cm_wtype_ok(14) != 1 or cm_wtype_ok(23) != 1 { return 3 }
+    if cm_wtype_ok(99) != 0 { return 4 }
+    if cm_ggml_row_bytes(1, 256) != 512 { return 5 }
+    if cm_ggml_row_bytes(2, 256) != 144 { return 6 }
+    if cm_ggml_row_bytes(8, 256) != 272 { return 7 }
+    if cm_ggml_row_bytes(12, 256) != 144 { return 8 }
+    if cm_ggml_row_bytes(14, 256) != 210 { return 9 }
+    if cm_ggml_row_bytes(23, 256) != 136 { return 10 }
+    if cm_grid_div_up(151936, 256) != 594 { return 11 }
+    let base: u64 = ptr_of(cm_arg_val)
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        if cm_arg_ptr[i] != base + (i << 3) { return 12 }
+        i = i + 1
+    }
+    // Check RoPE f64 math accuracy: sin(0)=0, cos(0)=1, exp(ln(10000))~10000
+    let c0: f64 = cm_sin_cos_f64(0.0, 1)
+    let s0: f64 = cm_sin_cos_f64(0.0, 0)
+    if c0 < 0.999999 or c0 > 1.000001 { return 13 }
+    if s0 < -0.000001 or s0 > 0.000001 { return 14 }
+    let e_ln: f64 = cm_exp_f64(cm_ln_f64(10000.0))
+    if e_ln < 9999.9 or e_ln > 10000.1 { return 15 }
+    0

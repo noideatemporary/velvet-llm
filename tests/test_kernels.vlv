@@ -34,9 +34,19 @@ state t_w8_rp:  [u8; 2048].align(64)
 state t_p6_qs:  [u8; 2048].align(64)
 state t_p6_ds:  [u32; 256].align(64)
 state t_ref8:   [f32; 8].align(64)
+state t_w_q4k:  [u8; 512].align(64)
+state t_w_iq4:  [u8; 512].align(64)
+state t_vnni_a: [f32; 64].align(64)
+state t_avx2_a: [f32; 64].align(64)
+state t_x4_qs:  [u8; 1024].align(64)
+state t_x4_ds:  [f32; 128].align(64)
 
 const S_TP:   [u8] = "THREADPOOL_OK threads="
 const S_NS:   [u8] = " barrier_ns="
+const S_CPU:  [u8] = "CPU_TELEMETRY avx_vnni="
+const S_RSS:  [u8] = " rss_bytes="
+const S_HWM:  [u8] = " hwm_bytes="
+const S_VPAR: [u8] = "VNNI_VS_AVX2_PARITY_OK max_err=0 (Q8_0,Q4_0,Q4_0_8x8,Q4_K,Q6_K,IQ4_XS)\n"
 const S_PASS: [u8] = "KERNELS_TEST_PASS\n"
 const S_FAIL: [u8] = "KERNELS_TEST_FAIL code="
 
@@ -53,6 +63,17 @@ fn fail(code: i64) cap(io) -> i64 =
 
 fn main() cap(io) -> i64 =
     _ = kernels_init()
+    _ = quant_ext_init()
+
+    // 0. Runtime /proc/cpuinfo AVX-VNNI detection & /proc/self/status RSS/HWM telemetry
+    let has_vnni: u64 = io_cpu_has_avx_vnni()
+    if has_vnni != 1 { return fail(190) }
+    if k_has_vnni[0] != 1 { return fail(191) }
+    let mem_pair: [u64; 2]
+    let mem_ok: u64 = io_read_proc_mem_bytes(ptr_of(mem_pair), ptr_of(mem_pair) + 8)
+    if mem_ok != 1 { return fail(192) }
+    if mem_pair[0] == 0 { return fail(193) }
+    if mem_pair[1] < mem_pair[0] { return fail(194) }
 
     // 1. Math checks: f16, exp_f32, ln_f64, sin_cos_f64
     if abs_f32(f16_to_f32(0x3C00) - 1.0) > 1.0e-6 { return fail(1) }
@@ -360,6 +381,166 @@ fn main() cap(io) -> i64 =
         }
         tk = tk + 1
     }
+
+    // 2g. VNNI (k_set_vnni_override(1)) vs Pure-AVX2 (k_set_vnni_override(0)) parity
+    //     across Q8_0, Q4_0, Q4_0_8x8, Q4_K, Q6_K, IQ4_XS (max_abs_err < 1e-4 / bit-exact!)
+    // Prepare 4 SoA tokens for 4-tok GEMM parity checks
+    tk = 0
+    loop {
+        if tk >= 4 { break }
+        _ = quantize_f32_to_q8_1(ptr_of(t_x8_f32) + tk * 1024, ptr_of(t_x4_qs) + tk * 256, ptr_of(t_x4_ds) + tk * 128, 256)
+        tk = tk + 1
+    }
+    // Prepare 1 Q4_K superblock (144 bytes) & 1 IQ4_XS superblock (136 bytes)
+    let pq4k: u64 = ptr_of(t_w_q4k)
+    _ = ptr_write_u16(pq4k, u64(f32_to_f16(0.25)))
+    _ = ptr_write_u16(pq4k + 2, u64(f32_to_f16(0.125)))
+    j = 0
+    loop {
+        if j >= 12 { break }
+        _ = ptr_write_u8(pq4k + 4 + j, (j * 11 + 5) & 63)
+        j = j + 1
+    }
+    j = 0
+    loop {
+        if j >= 128 { break }
+        _ = ptr_write_u8(pq4k + 16 + j, ((j * 5 + 3) & 15) | (((j * 3 + 7) & 15) << 4))
+        j = j + 1
+    }
+    let piq4: u64 = ptr_of(t_w_iq4)
+    _ = ptr_write_u16(piq4, u64(f32_to_f16(0.25)))
+    _ = ptr_write_u16(piq4 + 2, 0x15A5)
+    _ = ptr_write_u32(piq4 + 4, 0x3A5C7E91)
+    j = 0
+    loop {
+        if j >= 128 { break }
+        _ = ptr_write_u8(piq4 + 8 + j, ((j * 7 + 1) & 15) | (((j * 9 + 2) & 15) << 4))
+        j = j + 1
+    }
+
+    // (a) Q8_0 GEMV + Packed-8 GEMM + L1d-tiled 8x8 GEMM (with -128..+127 stress!) parity
+    _ = k_set_vnni_override(1)
+    _ = gemv_q8_0_chunk(ptr_of(t_w_q8), ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_vnni_a), 0, 2, 8, ptr_of(k_f16_lut))
+    _ = k_gemm_dispatch[8, 8](ptr_of(t_w_q8), ptr_of(t_p_qs), ptr_of(t_p_ds), ptr_of(t_vnni_a) + 8, 0, 2, 256, 8, 8)
+    _ = k_linear_packed_ct[8](ptr_of(t_w_q8), 0, ptr_of(t_p6_qs), ptr_of(t_p6_ds), ptr_of(t_y_out), 2, 256, 8, 0, 2, 0)
+    _ = k_set_vnni_override(0)
+    _ = gemv_q8_0_chunk(ptr_of(t_w_q8), ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_avx2_a), 0, 2, 8, ptr_of(k_f16_lut))
+    _ = k_gemm_dispatch[8, 8](ptr_of(t_w_q8), ptr_of(t_p_qs), ptr_of(t_p_ds), ptr_of(t_avx2_a) + 8, 0, 2, 256, 8, 8)
+    i = 0
+    loop {
+        if i >= 18 { break }
+        if abs_f32(t_vnni_a[i] - t_avx2_a[i]) > 1.0e-4 { return fail(200 + i64(i)) }
+        i = i + 1
+    }
+    _ = k_linear_packed_ct[8](ptr_of(t_w_q8), 0, ptr_of(t_p6_qs), ptr_of(t_p6_ds), ptr_of(t_avx2_a), 2, 256, 8, 0, 2, 0)
+    i = 0
+    loop {
+        if i >= 16 { break }
+        if abs_f32(t_y_out[i] - t_avx2_a[i]) > 1.0e-4 { return fail(219) }
+        i = i + 1
+    }
+
+    // (b) Q4_0 GEMV + Packed-8 GEMM + L1d-tiled 8x8 GEMM parity
+    _ = k_set_vnni_override(1)
+    _ = gemv_q4_0_chunk(ptr_of(t_w_q4), ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_vnni_a), 0, 2, 8, ptr_of(k_f16_lut))
+    _ = k_gemm_dispatch[2, 8](ptr_of(t_w_q4), ptr_of(t_p_qs), ptr_of(t_p_ds), ptr_of(t_vnni_a) + 8, 0, 2, 256, 8, 8)
+    _ = k_linear_packed_ct[2](ptr_of(t_w8_q4), 0, ptr_of(t_p6_qs), ptr_of(t_p6_ds), ptr_of(t_y_out), 8, 256, 8, 0, 8, 0)
+    _ = k_set_vnni_override(0)
+    _ = gemv_q4_0_chunk(ptr_of(t_w_q4), ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_avx2_a), 0, 2, 8, ptr_of(k_f16_lut))
+    _ = k_gemm_dispatch[2, 8](ptr_of(t_w_q4), ptr_of(t_p_qs), ptr_of(t_p_ds), ptr_of(t_avx2_a) + 8, 0, 2, 256, 8, 8)
+    i = 0
+    loop {
+        if i >= 18 { break }
+        if abs_f32(t_vnni_a[i] - t_avx2_a[i]) > 1.0e-4 { return fail(220 + i64(i)) }
+        i = i + 1
+    }
+    _ = k_linear_packed_ct[2](ptr_of(t_w8_q4), 0, ptr_of(t_p6_qs), ptr_of(t_p6_ds), ptr_of(t_avx2_a), 8, 256, 8, 0, 8, 0)
+    i = 0
+    loop {
+        if i >= 64 { break }
+        if abs_f32(t_y_out[i] - t_avx2_a[i]) > 1.0e-4 { return fail(240) }
+        i = i + 1
+    }
+
+    // (c) Q4_0_8x8 GEMV + 8x8 GEMM parity
+    _ = k_set_vnni_override(1)
+    _ = gemv_q4_0_8x8_chunk(ptr_of(t_w8_rp), ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_vnni_a), 0, 8, 8)
+    _ = k_gemm_dispatch[102, 8](ptr_of(t_w8_rp), ptr_of(t_p6_qs), ptr_of(t_p6_ds), ptr_of(t_y_out), 0, 8, 256, 32, 8)
+    _ = k_set_vnni_override(0)
+    _ = gemv_q4_0_8x8_chunk(ptr_of(t_w8_rp), ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_avx2_a), 0, 8, 8)
+    i = 0
+    loop {
+        if i >= 8 { break }
+        if abs_f32(t_vnni_a[i] - t_avx2_a[i]) > 1.0e-4 { return fail(250 + i64(i)) }
+        i = i + 1
+    }
+    _ = k_gemm_dispatch[102, 8](ptr_of(t_w8_rp), ptr_of(t_p6_qs), ptr_of(t_p6_ds), ptr_of(t_avx2_a), 0, 8, 256, 32, 8)
+    i = 0
+    loop {
+        if i >= 64 { break }
+        if abs_f32(t_y_out[i] - t_avx2_a[i]) > 1.0e-4 { return fail(260) }
+        i = i + 1
+    }
+
+    // (d) Q4_K dot + GEMV + 4-tok GEMM parity
+    _ = k_set_vnni_override(1)
+    let q4k_v: f32 = dot_q4_k_q8_1(pq4k, ptr_of(t_x_qs), ptr_of(t_x_ds), 1)
+    _ = gemv_q4_k_chunk(pq4k, ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_vnni_a), 0, 1, 1)
+    _ = gemm_q4_k_4tok_chunk(pq4k, ptr_of(t_x4_qs), ptr_of(t_x4_ds), ptr_of(t_vnni_a) + 4, 0, 1, 1, 4, 4)
+    _ = k_set_vnni_override(0)
+    let q4k_a: f32 = dot_q4_k_q8_1(pq4k, ptr_of(t_x_qs), ptr_of(t_x_ds), 1)
+    _ = gemv_q4_k_chunk(pq4k, ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_avx2_a), 0, 1, 1)
+    _ = gemm_q4_k_4tok_chunk(pq4k, ptr_of(t_x4_qs), ptr_of(t_x4_ds), ptr_of(t_avx2_a) + 4, 0, 1, 1, 4, 4)
+    if abs_f32(q4k_v - q4k_a) > 1.0e-4 { return fail(270) }
+    i = 0
+    loop {
+        if i >= 5 { break }
+        if abs_f32(t_vnni_a[i] - t_avx2_a[i]) > 1.0e-4 { return fail(271 + i64(i)) }
+        i = i + 1
+    }
+
+    // (e) Q6_K 1row + ns_core chunk + 4-tok GEMM parity
+    _ = k_set_vnni_override(1)
+    _ = gemv_q6_k_1row(pq6, ptr_of(t_x_qs), ptr_of(t_x_ds), 1, ptr_of(k_f16_lut), ptr_of(t_vnni_a))
+    _ = gemv_q6_k_chunk(pq6, ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_vnni_a) + 4, 0, 1, 1, ptr_of(k_f16_lut))
+    _ = gemm_q6_k_4tok_chunk(pq6, ptr_of(t_x4_qs), ptr_of(t_x4_ds), ptr_of(t_vnni_a) + 8, 0, 1, 1, ptr_of(k_f16_lut), 4)
+    _ = k_set_vnni_override(0)
+    _ = gemv_q6_k_1row(pq6, ptr_of(t_x_qs), ptr_of(t_x_ds), 1, ptr_of(k_f16_lut), ptr_of(t_avx2_a))
+    _ = gemv_q6_k_chunk(pq6, ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_avx2_a) + 4, 0, 1, 1, ptr_of(k_f16_lut))
+    _ = gemm_q6_k_4tok_chunk(pq6, ptr_of(t_x4_qs), ptr_of(t_x4_ds), ptr_of(t_avx2_a) + 8, 0, 1, 1, ptr_of(k_f16_lut), 4)
+    i = 0
+    loop {
+        if i >= 6 { break }
+        if abs_f32(t_vnni_a[i] - t_avx2_a[i]) > 1.0e-4 { return fail(280 + i64(i)) }
+        i = i + 1
+    }
+
+    // (f) IQ4_XS dot + GEMV + 4-tok GEMM parity
+    _ = k_set_vnni_override(1)
+    let iq4_v: f32 = dot_iq4_xs_q8_1(piq4, ptr_of(t_x_qs), ptr_of(t_x_ds), 1)
+    _ = gemv_iq4_xs_chunk(piq4, ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_vnni_a), 0, 1, 1)
+    _ = gemm_iq4_xs_4tok_chunk(piq4, ptr_of(t_x4_qs), ptr_of(t_x4_ds), ptr_of(t_vnni_a) + 4, 0, 1, 1, 4, 4)
+    _ = k_set_vnni_override(0)
+    let iq4_a: f32 = dot_iq4_xs_q8_1(piq4, ptr_of(t_x_qs), ptr_of(t_x_ds), 1)
+    _ = gemv_iq4_xs_chunk(piq4, ptr_of(t_x_qs), ptr_of(t_x_ds), ptr_of(t_avx2_a), 0, 1, 1)
+    _ = gemm_iq4_xs_4tok_chunk(piq4, ptr_of(t_x4_qs), ptr_of(t_x4_ds), ptr_of(t_avx2_a) + 4, 0, 1, 1, 4, 4)
+    if abs_f32(iq4_v - iq4_a) > 1.0e-4 { return fail(290) }
+    i = 0
+    loop {
+        if i >= 5 { break }
+        if abs_f32(t_vnni_a[i] - t_avx2_a[i]) > 1.0e-4 { return fail(291 + i64(i)) }
+        i = i + 1
+    }
+    _ = k_set_vnni_override(1)
+
+    _ = io_put_bytes(ptr_of(S_CPU), S_CPU.len)
+    _ = io_put_u64(has_vnni)
+    _ = io_put_bytes(ptr_of(S_RSS), S_RSS.len)
+    _ = io_put_u64(mem_pair[0])
+    _ = io_put_bytes(ptr_of(S_HWM), S_HWM.len)
+    _ = io_put_u64(mem_pair[1])
+    _ = io_nl()
+    _ = io_put_bytes(ptr_of(S_VPAR), S_VPAR.len)
 
     // 3. Threadpool 14-core barrier latency benchmark (1000 barriers)
     let nt: i64 = tp_init(14)

@@ -16,7 +16,7 @@
 //   4. Anti-vacuity existential `witness` checks inside every `modifier`.
 // ===========================================================================
 
-pub const ROUTER_PROOF_MAX_BACKENDS: u64 = 32
+const ROUTER_PROOF_MAX_BACKENDS: u64 = 32
 
 // Private internal constant & helper (inaccessible via `import ... as`; enforces E0603)
 const ROUTER_PRIV_TAG: u64 = 0x52545231
@@ -31,11 +31,11 @@ fn router_priv_tag() -> u64 =
 // Proves tenant-isolated affinity key encodes the exact tenant domain in its
 // upper 32 bits so distinct tenants NEVER share a tenant affinity key.
 modifier SoundTenantAffinityKey() {
-    law encodes_exact_tenant_domain(p: u64, t: u64 in 1..4294967295):
+    law encodes_exact_tenant_domain(p: u64, t: u64 in 1..=4294967295):
         (proceed(p, t) >> 32) == t
-    law nonzero_key_for_valid_tenant(p: u64, t: u64 in 1..4294967295):
+    law nonzero_key_for_valid_tenant(p: u64, t: u64 in 1..=4294967295):
         proceed(p, t) >= 4294967296
-    witness produces_distinct_tenant_key(p: u64, t: u64 in 1..4294967295)
+    witness produces_distinct_tenant_key(p: u64, t: u64 in 1..=4294967295)
         requires t == 101
         : (proceed(p, t) >> 32) == 101
 }
@@ -86,12 +86,12 @@ modifier SoundRouterSelect() {
 // Tenant-isolated 64-bit affinity key:
 //   - Upper 32 bits carry the exact `tenant_id` domain
 //   - Lower 32 bits mix `prefix_hash` with `tenant_id`
-pub fn router_proof_affinity_key(prefix_hash: u64, tenant_id: u64 in 1..4294967295) with SoundTenantAffinityKey -> u64 =
+fn router_proof_affinity_key(prefix_hash: u64, tenant_id: u64 in 1..=4294967295) with SoundTenantAffinityKey -> u64 =
     let m: u64.wrap = tenant_id * 2654435761
     (tenant_id << 32) | ((prefix_hash ^ u64(m)) & 4294967295)
 
 // Verify whether an affinity key belongs to `tenant_id`.
-pub fn router_proof_key_matches_tenant(key: u64, tenant_id: u64) with SoundTenantKeyMatch -> u64 =
+fn router_proof_key_matches_tenant(key: u64, tenant_id: u64) with SoundTenantKeyMatch -> u64 =
     if tenant_id != 0 and (key >> 32) == tenant_id { 1 } else { 0 }
 
 // Private helper: lowest healthy replica in 0..3 (<= n_backends).
@@ -118,7 +118,7 @@ fn router_priv_failover_hi4(n_backends: u64, healthy_mask: u64) -> u64
 //   - Fast path: routes to tenant-isolated primary slot `s < n_backends` when healthy
 //   - Failover path: deterministically picks lowest healthy replica `< n_backends`
 //   - Sentinel path: returns `n_backends` when no healthy backend exists or `tenant_id == 0`
-pub fn router_proof_select_backend(
+fn router_proof_select_backend(
     prefix_hash: u64,
     tenant_id: u64,
     n_backends: u64,
@@ -142,7 +142,7 @@ pub fn router_proof_select_backend(
     }
 
 // Certified guard verifying a chosen backend index is strictly `< n_backends` and healthy.
-pub fn router_proof_backend_ok(be_idx: u64, n_backends: u64, healthy_mask: u64) -> u64
+fn router_proof_backend_ok(be_idx: u64, n_backends: u64, healthy_mask: u64) -> u64
     ensures result <= 1
 =
     if n_backends > 0 and n_backends <= 64 and be_idx < n_backends and ((healthy_mask >> be_idx) & 1) == 1 {
@@ -152,7 +152,7 @@ pub fn router_proof_backend_ok(be_idx: u64, n_backends: u64, healthy_mask: u64) 
     }
 
 // Certified tenant-isolated route-cache match gatekeeper.
-pub fn router_proof_tenant_route_match(req_t: u64, cached_t: u64, req_pfx: u64, cached_pfx: u64) -> u64
+fn router_proof_tenant_route_match(req_t: u64, cached_t: u64, req_pfx: u64, cached_pfx: u64) -> u64
     ensures result <= 1
 =
     if req_t != 0 and req_t == cached_t and req_pfx == cached_pfx { 1 } else { 0 }
@@ -172,7 +172,7 @@ law router_cross_tenant_route_never_matches(pa: u64, pb: u64, ta: u64, tb: u64)
     requires ta != tb
     : router_proof_tenant_route_match(ta, tb, pa, pb) == 0
 
-law router_same_tenant_key_always_matches(p: u64, t: u64 in 1..4294967295):
+law router_same_tenant_key_always_matches(p: u64, t: u64 in 1..=4294967295):
     router_proof_key_matches_tenant(router_proof_affinity_key(p, t), t) == 1
 
 law router_oob_backend_never_ok(be_idx: u64, n_backends: u64, healthy_mask: u64)

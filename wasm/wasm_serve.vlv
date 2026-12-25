@@ -1,0 +1,266 @@
+// ===========================================================================
+// Velvet-LLM Pure-Velvet COOP/COEP Static HTTP Server (`wasm/wasm_serve.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure Velvet — Zero Python, Zero Node, Zero libc!
+// Binds strictly to loopback 127.0.0.1 (default port 8090, `--port P`,
+// optional `--max-requests N`), serving:
+//   /                                       -> wasm/index.html
+//   /index.html                             -> wasm/index.html
+//   /velvet_llm_wasm.wasm                   -> build/velvet_llm_wasm.wasm
+//   /velvet_kernels.wgsl                    -> wasm/velvet_kernels.wgsl
+//   /models/SmolLM2-135M-Instruct-Q8_0.gguf -> models/SmolLM2-135M-Instruct-Q8_0.gguf
+//   /models/qwen2.5-0.5b-instruct-q8_0.gguf -> models/qwen2.5-0.5b-instruct-q8_0.gguf
+//   /models/qwen2.5-1.5b-instruct-q4_0.gguf -> models/qwen2.5-1.5b-instruct-q4_0.gguf
+//
+// Every response includes strict cross-origin isolation headers for
+// WebAssembly SharedArrayBuffer / Web Workers + WebGPU:
+//   Cross-Origin-Opener-Policy: same-origin
+//   Cross-Origin-Embedder-Policy: require-corp
+//   Cross-Origin-Resource-Policy: same-origin
+// ===========================================================================
+
+include "std/linux.vlv"
+include "src/io_util.vlv"
+
+state srv_req:  [u8; 8192].align(64)
+state srv_hdr:  [u8; 2048].align(64)
+state srv_arg:  [u8; 256].align(64)
+state srv_hpos: [u64; 1].align(64)
+
+// Route paths
+const R_ROOT:   [u8] = "/"
+const R_INDEX:  [u8] = "/index.html"
+const R_WASM:   [u8] = "/velvet_llm_wasm.wasm"
+const R_WGSL:   [u8] = "/velvet_kernels.wgsl"
+const R_SMOLLM: [u8] = "/models/SmolLM2-135M-Instruct-Q8_0.gguf"
+const R_QWEN05: [u8] = "/models/qwen2.5-0.5b-instruct-q8_0.gguf"
+const R_QWEN15: [u8] = "/models/qwen2.5-1.5b-instruct-q4_0.gguf"
+
+// Filesystem paths (NUL-terminated)
+const P_INDEX:  [u8] = "/home/jan/velvet-llm/wasm/index.html\u0000"
+const P_WASM:   [u8] = "/home/jan/velvet-llm/build/velvet_llm_wasm.wasm\u0000"
+const P_WGSL:   [u8] = "/home/jan/velvet-llm/wasm/velvet_kernels.wgsl\u0000"
+const P_SMOLLM: [u8] = "/home/jan/velvet-llm/models/SmolLM2-135M-Instruct-Q8_0.gguf\u0000"
+const P_QWEN05: [u8] = "/home/jan/velvet-llm/models/qwen2.5-0.5b-instruct-q8_0.gguf\u0000"
+const P_QWEN15: [u8] = "/home/jan/velvet-llm/models/qwen2.5-1.5b-instruct-q4_0.gguf\u0000"
+
+// MIME types
+const M_HTML: [u8] = "text/html; charset=utf-8"
+const M_WASM: [u8] = "application/wasm"
+const M_TEXT: [u8] = "text/plain; charset=utf-8"
+const M_BIN:  [u8] = "application/octet-stream"
+
+// CLI flags
+const FL_PORT:   [u8] = "--port"
+const FL_MAXREQ: [u8] = "--max-requests"
+
+fn parse_u64_str(p: u64, n: u64) cap(io) -> u64 =
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let ch: u8 = u8(ptr_read_u8(p + i))
+        if ch < 48 or ch > 57 { break }
+        v = v * 10 + u64(ch - 48)
+        i = i + 1
+    }
+    v
+
+fn hdr_reset() cap(io) -> u64 =
+    srv_hpos[0] = 0
+    0
+
+fn hdr_puts(p: u64, n: u64) cap(io) -> u64 =
+    let cur: u64 = srv_hpos[0]
+    if cur + n > 2048 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        srv_hdr[cur + i] = u8(ptr_read_u8(p + i))
+        i = i + 1
+    }
+    srv_hpos[0] = cur + n
+    n
+
+fn hdr_u64(v: u64) cap(io) -> u64 =
+    let digs: [u8; 24]
+    let n: u64 = 0
+    let x: u64 = v
+    if x == 0 {
+        digs[0] = 48; n = 1
+    } else {
+        loop {
+            if x == 0 or n >= 24 { break }
+            digs[n] = u8(48 + (x % 10))
+            x = x / 10
+            n = n + 1
+        }
+    }
+    let cur: u64 = srv_hpos[0]
+    let i: u64 = n
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if cur < 2048 { srv_hdr[cur] = digs[i]; cur = cur + 1 }
+    }
+    srv_hpos[0] = cur
+    n
+
+fn write_all(fd: i64, buf: u64, len: u64) cap(io) -> i64 =
+    let off: u64 = 0
+    loop {
+        if off >= len { break }
+        let chunk: u64 = if len - off > 1048576 { 1048576 } else { len - off }
+        let nw: i64 = sys_write_buf(fd, buf, off, chunk)
+        if nw <= 0 {
+            if nw == -4 { continue }  // EINTR
+            return -1
+        }
+        off = off + u64(nw)
+    }
+    0
+
+fn send_404(cfd: i64) cap(io) -> u64 =
+    let resp: [u8] = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n\r\nNot Found"
+    _ = write_all(cfd, ptr_of(resp), resp.len)
+    0
+
+fn send_file(cfd: i64, path_cstr: u64, mime_p: u64, mime_n: u64, is_head: u64) cap(io) -> u64 =
+    let fd: i64 = sys_open_file(path_cstr, 0, 0)
+    if fd < 0 { return send_404(cfd) }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 0 {
+        _ = sys_close(fd)
+        return send_404(cfd)
+    }
+    let fsz: u64 = u64(fsz_i)
+
+    _ = hdr_reset()
+    let h0: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: "
+    let h1: [u8] = "\r\nContent-Length: "
+    let h2: [u8] = "\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    _ = hdr_puts(ptr_of(h0), h0.len)
+    _ = hdr_puts(mime_p, mime_n)
+    _ = hdr_puts(ptr_of(h1), h1.len)
+    _ = hdr_u64(fsz)
+    _ = hdr_puts(ptr_of(h2), h2.len)
+    if write_all(cfd, ptr_of(srv_hdr), srv_hpos[0]) < 0 {
+        _ = sys_close(fd)
+        return 0
+    }
+    if is_head == 0 and fsz > 0 {
+        let mp: i64 = sys_mmap_ro_file(fd, fsz)
+        if mp >= 0 {
+            _ = write_all(cfd, u64(mp), fsz)
+            _ = sys_munmap(u64(mp), fsz)
+        }
+    }
+    _ = sys_close(fd)
+    0
+
+fn handle_client(cfd: i64) cap(io) -> u64 =
+    let nr: i64 = sys_read_buf(cfd, ptr_of(srv_req), 0, 8191)
+    if nr <= 4 { return 0 }
+    let n: u64 = u64(nr)
+    let p: u64 = ptr_of(srv_req)
+
+    // Parse method (GET or HEAD) and request target
+    let is_head: u64 = 0
+    let pos: u64 = 0
+    if srv_req[0] == 71 and srv_req[1] == 69 and srv_req[2] == 84 and srv_req[3] == 32 {
+        pos = 4
+    } else if srv_req[0] == 72 and srv_req[1] == 69 and srv_req[2] == 65 and srv_req[3] == 68 and srv_req[4] == 32 {
+        is_head = 1
+        pos = 5
+    } else {
+        return send_404(cfd)
+    }
+
+    let path_start: u64 = pos
+    loop {
+        if pos >= n { break }
+        let c: u8 = srv_req[pos]
+        if c == 32 or c == 63 or c == 13 or c == 10 { break }
+        pos = pos + 1
+    }
+    let path_p: u64 = p + path_start
+    let path_n: u64 = pos - path_start
+
+    if (path_n == R_ROOT.len and mem_eq(path_p, ptr_of(R_ROOT), path_n) == 1) or
+       (path_n == R_INDEX.len and mem_eq(path_p, ptr_of(R_INDEX), path_n) == 1) {
+        return send_file(cfd, ptr_of(P_INDEX), ptr_of(M_HTML), M_HTML.len, is_head)
+    }
+    if path_n == R_WASM.len and mem_eq(path_p, ptr_of(R_WASM), path_n) == 1 {
+        return send_file(cfd, ptr_of(P_WASM), ptr_of(M_WASM), M_WASM.len, is_head)
+    }
+    if path_n == R_WGSL.len and mem_eq(path_p, ptr_of(R_WGSL), path_n) == 1 {
+        return send_file(cfd, ptr_of(P_WGSL), ptr_of(M_TEXT), M_TEXT.len, is_head)
+    }
+    if path_n == R_SMOLLM.len and mem_eq(path_p, ptr_of(R_SMOLLM), path_n) == 1 {
+        return send_file(cfd, ptr_of(P_SMOLLM), ptr_of(M_BIN), M_BIN.len, is_head)
+    }
+    if path_n == R_QWEN05.len and mem_eq(path_p, ptr_of(R_QWEN05), path_n) == 1 {
+        return send_file(cfd, ptr_of(P_QWEN05), ptr_of(M_BIN), M_BIN.len, is_head)
+    }
+    if path_n == R_QWEN15.len and mem_eq(path_p, ptr_of(R_QWEN15), path_n) == 1 {
+        return send_file(cfd, ptr_of(P_QWEN15), ptr_of(M_BIN), M_BIN.len, is_head)
+    }
+    send_404(cfd)
+
+fn main() cap(io) -> i64 =
+    let port: u64 = 8090
+    let max_req: u64 = 0
+    let ai: u64 = 1
+    loop {
+        let al: i64 = sys_argv_copy(ai, srv_arg, 250)
+        if al <= 0 { break }
+        let an: u64 = u64(al)
+        let ap: u64 = ptr_of(srv_arg)
+        if an == FL_PORT.len and mem_eq(ap, ptr_of(FL_PORT), an) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, srv_arg, 250)
+            if vl > 0 { port = parse_u64_str(ptr_of(srv_arg), u64(vl)) }
+        } else if an == FL_MAXREQ.len and mem_eq(ap, ptr_of(FL_MAXREQ), an) == 1 {
+            ai = ai + 1
+            let vl: i64 = sys_argv_copy(ai, srv_arg, 250)
+            if vl > 0 { max_req = parse_u64_str(ptr_of(srv_arg), u64(vl)) }
+        }
+        ai = ai + 1
+    }
+
+    // AF_INET=2, SOCK_STREAM=1, proto=0
+    let lfd: i64 = sys_socket(2, 1, 0)
+    if lfd < 0 { return 1 }
+    _ = sys_setsockopt_reuseaddr(lfd)
+    // Loopback ONLY: 127.0.0.1 = 0x7F000001
+    if sys_bind_ipv4(lfd, 0x7F000001, port) < 0 {
+        let e: [u8] = "ERR: bind 127.0.0.1 failed\n"
+        _ = io_put_bytes(ptr_of(e), e.len); _ = io_flush()
+        _ = sys_close(lfd)
+        return 2
+    }
+    if sys_listen(lfd, 64) < 0 {
+        _ = sys_close(lfd)
+        return 3
+    }
+
+    let m0: [u8] = "WASM_SERVE_READY url=http://127.0.0.1:"
+    _ = io_put_bytes(ptr_of(m0), m0.len); _ = io_put_u64(port)
+    let m1: [u8] = "/ coop=same-origin coep=require-corp\n"
+    _ = io_put_bytes(ptr_of(m1), m1.len); _ = io_flush()
+
+    let served: u64 = 0
+    loop {
+        if max_req > 0 and served >= max_req { break }
+        let cfd: i64 = sys_accept(lfd)
+        if cfd < 0 {
+            if cfd == -4 { continue }
+            break
+        }
+        _ = sys_setsockopt_nodelay(cfd)
+        _ = handle_client(cfd)
+        _ = sys_close(cfd)
+        served = served + 1
+    }
+    _ = sys_close(lfd)
+    0

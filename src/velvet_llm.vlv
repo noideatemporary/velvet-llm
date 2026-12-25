@@ -69,9 +69,10 @@ include "quant_ext.vlv"
 include "safetensors.vlv"
 include "arch_ext.vlv"
 include "model.vlv"
+include "vfuse_llm.vlv"
 include "speculative.vlv"
 include "platform/hw_gpu.vlv"
-include "velvetc/vlv_spirv_backend.vlv"
+include "gpu/backends/vlv_spirv_backend.vlv"
 include "gpu/vk_compute.vlv"
 include "gpu/spirv_llm_kernels.vlv"
 include "gpu/cuda_driver.vlv"
@@ -185,13 +186,15 @@ const F_THREADS:    [u8] = "--threads"
 const F_BATCH:      [u8] = "--batch"
 const F_TOP5:       [u8] = "--top5"
 const F_PREFIX:     [u8] = "--prefix-test"
+const F_NO_VNNI:    [u8] = "--no-vnni"
+const F_VFUSE:      [u8] = "--vfuse"
 const V_DEV_CPU:    [u8] = "cpu"
 const V_DEV_GPU:    [u8] = "gpu"
 const V_DEV_AUTO:   [u8] = "auto"
 const V_PD_PREFILL: [u8] = "prefill"
 const V_PD_DECODE:  [u8] = "decode"
 
-const S_USAGE:   [u8] = "Usage: velvet-llm [--model] <model.gguf> [--serve] [--port P] [--host IP] [--max-requests N] [--db-dir DIR] [--device cpu|gpu|auto] [--gpu-selftest] [--draft-model GGUF] [--draft-k K] [--tp N] [--pp N] [--sm90-info] [--pd-role prefill|decode] [--prompt TEXT] [--chat] [--max-new N] [--threads T] [--batch B] [--top5] [--prefix-test]\n"
+const S_USAGE:   [u8] = "Usage: velvet-llm [--model] <model.gguf> [--serve] [--port P] [--host IP] [--max-requests N] [--db-dir DIR] [--device cpu|gpu|auto] [--gpu-selftest] [--draft-model GGUF] [--draft-k K] [--vfuse] [--no-vnni] [--tp N] [--pp N] [--sm90-info] [--pd-role prefill|decode] [--prompt TEXT] [--chat] [--max-new N] [--threads T] [--batch B] [--top5] [--prefix-test]\n"
 const S_ERR:     [u8] = "VELVET_LLM_ERR rc="
 const S_LOAD:    [u8] = "MODEL_LOADED arch="
 const S_DIM:     [u8] = " dim="
@@ -320,7 +323,7 @@ fn copy_bytes(dst: u64, src: u64, n: u64) cap(io) -> u64 =
     n
 
 fn wrap_cli_prompt_chat(p_len: u64) cap(io) -> u64 =
-    buf raw_p: [u8; 1024]
+    let raw_p: [u8; 1024]
     let rl: u64 = if p_len > 1024 { 1024 } else { p_len }
     _ = copy_bytes(ptr_of(raw_p), ptr_of(cli_prompt), rl)
     let off: u64 = 0
@@ -454,8 +457,8 @@ fn run_gpu_cli_inference(p_len: u64, max_new: u64, show_top5: u64, t_prog0: u64)
     let pf_tps_x100: u64 = (n_ptoks * 100000000000) / pf_ns
     let vocab: u64 = gm_cfg[9]
 
-    buf top5_ids: [u32; 8]
-    buf top5_vals: [f32; 8]
+    let top5_ids: [u32; 8]
+    let top5_vals: [f32; 8]
     _ = sample_topk_extract(logits_p, vocab, 5, ptr_of(top5_ids), ptr_of(top5_vals))
     if show_top5 == 1 {
         _ = io_put_bytes(ptr_of(S_TOP5), S_TOP5.len)
@@ -658,7 +661,7 @@ fn srv_ensure_fsm_vocab() cap(io) -> u64 =
     let blob: u64 = base + off_bytes
     let bos_id: u64 = m_cfg[15]
     let eos_id: u64 = m_cfg[16]
-    buf one_t: [u32; 1]
+    let one_t: [u32; 1]
     let pos: u64 = 0
     let t: u64 = 0
     loop {
@@ -682,7 +685,7 @@ fn srv_ensure_fsm_vocab() cap(io) -> u64 =
     1
 
 fn srv_setup_signalfd() cap(io) -> i64 =
-    buf mask: [u64; 1]
+    let mask: [u64; 1]
     mask[0] = (u64(1) << 1) | (u64(1) << 14)
     let mp: u64 = ptr_of(mask)
     if sys_syscall(14, 0, mp, 0, 8) < 0 { return -1 }
@@ -771,8 +774,8 @@ fn srv_record_logprob(logits: u64, sl: u64, hs: u64, chosen_tok: u64) cap(io) ->
     _ = ptr_write_u32(base + (step << 2), chosen_tok)
     _ = ptr_write_u32(base + 256 + (step << 2), u64(f32_to_bits(c_lp)))
 
-    buf k_ids: [u32; 8]
-    buf k_vals: [f32; 8]
+    let k_ids: [u32; 8]
+    let k_vals: [f32; 8]
     _ = sample_topk_extract(logits, vocab, tk, ptr_of(k_ids), ptr_of(k_vals))
     let k: u64 = 0
     loop {
@@ -843,9 +846,9 @@ fn srv_sample_for_sslot(logits: u64, hidden_ptr: u64, sl: u64, hs: u64) cap(io) 
     tok
 
 fn srv_prefill_chunk(seq_id: u64, tok_ptr: u64, start_pos: u64, cnt: u64, need_logits: u64) cap(io) -> u64 =
-    buf p_tids: [u32; 64]
-    buf p_sids: [u32; 64]
-    buf p_poss: [u32; 64]
+    let p_tids: [u32; 64]
+    let p_sids: [u32; 64]
+    let p_poss: [u32; 64]
     let max_b: u64 = m_cfg[17]
     let end_pos: u64 = start_pos + cnt
     let cur: u64 = start_pos
@@ -897,7 +900,7 @@ fn srv_handle_sampled_tok(sl: u64, hs: u64, tok: u64) cap(io) -> u64 =
     _ = http_record_tokens(1)
 
     // Decode this token's UTF-8 text
-    buf one_t: [u32; 1]
+    let one_t: [u32; 1]
     one_t[0] = u32(tok)
     let tlen: u64 = tok_decode(ptr_of(one_t), 1, ptr_of(srv_tok_txt), 256)
 
@@ -974,7 +977,7 @@ fn srv_build_logprobs_json(sl: u64, hs: u64) cap(io) -> u64 =
     let base: u64 = srv_lp_slot_ptr(sl)
     let tbuf: u64 = ptr_of(srv_lp_tbuf)
     let tpos: u64 = 0
-    buf one_t: [u32; 1]
+    let one_t: [u32; 1]
 
     let i: u64 = 0
     loop {
@@ -1033,8 +1036,8 @@ fn srv_finalize_req(sslot: u64, hs: u64) cap(io) -> u64 =
         }
         // Emit structured SSE tool_call chunk if tools enabled and output contains `<tool_call>`
         if is_chat == 1 and http_req_tool_count(hs) > 0 and out_len > 0 {
-            buf tc_nl: [u64; 1]
-            buf tc_al: [u64; 1]
+            let tc_nl: [u64; 1]
+            let tc_al: [u64; 1]
             if http_extract_tool_call(
                 out_p, out_len,
                 ptr_of(http_tc_name_tmp), 128, ptr_of(tc_nl),
@@ -1054,9 +1057,9 @@ fn srv_finalize_req(sslot: u64, hs: u64) cap(io) -> u64 =
         }
         _ = http_write_sse_final_done(fd)
     } else {
-        buf ch_ptrs: [u64; 1]
-        buf ch_lens: [u64; 1]
-        buf ch_fins: [u64; 1]
+        let ch_ptrs: [u64; 1]
+        let ch_lens: [u64; 1]
+        let ch_fins: [u64; 1]
         ch_ptrs[0] = out_p
         ch_lens[0] = out_len
         ch_fins[0] = fin_r
@@ -1561,6 +1564,8 @@ fn main() cap(io) -> i64 =
     let tp_size: u64 = 1
     let pp_size: u64 = 1
     let pd_role: u64 = 0        // 0=unified, 1=prefill, 2=decode
+    let no_vnni: u64 = 0
+    let do_vfuse: u64 = 0
 
     let ai: u64 = 1
     loop {
@@ -1651,11 +1656,21 @@ fn main() cap(io) -> i64 =
             show_top5 = 1
         } else if arg_eq(ap, an, ptr_of(F_PREFIX), F_PREFIX.len) == 1 {
             do_prefix = 1
+        } else if arg_eq(ap, an, ptr_of(F_NO_VNNI), F_NO_VNNI.len) == 1 {
+            no_vnni = 1
+        } else if arg_eq(ap, an, ptr_of(F_VFUSE), F_VFUSE.len) == 1 {
+            do_vfuse = 1
         } else if u8(ptr_read_u8(ap)) != 45 and model_len == 0 {
             model_len = copy_bytes(ptr_of(cli_model), ap, an)
             cli_model[model_len] = 0
         }
         ai = ai + 1
+    }
+
+    if no_vnni == 1 {
+        _ = k_set_vnni_override(0)
+    } else {
+        _ = k_check_vnni()
     }
 
     // Mode 0a: Hopper `sm_90a` PTX 8.4 + CUDA Graphs info
@@ -1766,6 +1781,60 @@ fn main() cap(io) -> i64 =
     }
     _ = io_putc(93); _ = io_nl()
 
+    // Mode 4a: VFuse Lossless Demand-Pull Self-Speculative Decode (`--vfuse`)
+    if do_vfuse == 1 {
+        let gen_n_vf: u64 = if max_new > 512 { 512 } else if max_new == 0 { 1 } else { max_new }
+        let vf_rc: i64 = vfl_init()
+        if vf_rc < 0 {
+            _ = io_put_cstr("VFUSE_INIT_ERR rc="); _ = io_put_i64(vf_rc); _ = io_nl(); _ = io_flush()
+            _ = model_close(); _ = gpu_shutdown(); _ = tp_shutdown()
+            return 5
+        }
+        let dk: u64 = if draft_k > 0 and draft_k <= 6 { draft_k } else { 4 }
+        let vf_gen: u64 = vfl_decode_lossless(ptr_of(cli_ptoks), n_ptoks, ptr_of(cli_gtoks), gen_n_vf, dk, 0)
+        let vf_pf_ns: u64 = if vfl_stats[8] > 0 { vfl_stats[8] } else { 1 }
+        let vf_dc_ns: u64 = if vfl_stats[9] > 0 { vfl_stats[9] } else { 1 }
+        let vf_pf_tps_x100: u64 = (n_ptoks * 100000000000) / vf_pf_ns
+        let vf_dc_toks: u64 = if vf_gen > 1 { vf_gen - 1 } else { 0 }
+        let vf_dc_tps_x100: u64 = if vf_dc_toks > 0 { (vf_dc_toks * 100000000000) / vf_dc_ns } else { 0 }
+        let vf_acc_pct_x100: u64 = if vfl_stats[1] > 0 { (vfl_stats[2] * 10000) / vfl_stats[1] } else { 0 }
+
+        _ = io_put_bytes(ptr_of(S_PF), S_PF.len); _ = io_put_u64(n_ptoks)
+        _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(vf_pf_ns / 10000)
+        _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(vf_pf_tps_x100); _ = io_nl()
+
+        _ = io_put_cstr("VFUSE_DECODE toks="); _ = io_put_u64(vf_dc_toks)
+        _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(vf_dc_ns / 10000)
+        _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(vf_dc_tps_x100)
+        _ = io_put_cstr(" drafted="); _ = io_put_u64(vfl_stats[1])
+        _ = io_put_cstr(" accepted="); _ = io_put_u64(vfl_stats[2])
+        _ = io_put_cstr(" acc_pct="); _ = io_put_u64_2(vf_acc_pct_x100)
+        _ = io_put_cstr("% steps="); _ = io_put_u64(vfl_stats[3]); _ = io_nl()
+
+        _ = io_put_bytes(ptr_of(S_GEN_IDS), S_GEN_IDS.len)
+        let gv: u64 = 0
+        loop {
+            if gv >= vf_gen { break }
+            if gv > 0 { _ = io_putc(44) }
+            _ = io_put_u64(u64(cli_gtoks[gv]))
+            gv = gv + 1
+        }
+        _ = io_putc(93); _ = io_nl()
+
+        let vf_dlen: u64 = tok_decode(ptr_of(cli_gtoks), vf_gen, ptr_of(cli_decbuf), 4096)
+        _ = io_put_bytes(ptr_of(S_GEN_TXT), S_GEN_TXT.len)
+        _ = io_put_bytes(ptr_of(cli_decbuf), vf_dlen)
+        _ = io_putc(124); _ = io_nl()
+
+        _ = io_put_bytes(ptr_of(S_RSS), S_RSS.len); _ = io_put_u64(read_peak_rss_kb()); _ = io_nl()
+        _ = io_flush()
+        _ = vfl_close()
+        if pd_shm_m[0] != 0 { _ = pd_shm_ring_destroy() }
+        if kvdb_st[0] == 1 { _ = kvdb_close() }
+        _ = model_close(); _ = gpu_shutdown(); _ = tp_shutdown()
+        return 0
+    }
+
     let sid_i: i64 = kv_seq_alloc(1)
     let sid: u64 = u64(sid_i)
     let pfx_m: u64 = kv_seq_attach_prefix(sid, ptr_of(cli_ptoks), n_ptoks)
@@ -1784,8 +1853,8 @@ fn main() cap(io) -> i64 =
         _ = kvdb_persist_seq_prefixes(sid, old_c, m_kv_arena[0], m_cfg[21])
     }
 
-    buf top5_ids: [u32; 8]
-    buf top5_vals: [f32; 8]
+    let top5_ids: [u32; 8]
+    let top5_vals: [f32; 8]
     _ = sample_topk_extract(logits_p, m_cfg[10], 5, ptr_of(top5_ids), ptr_of(top5_vals))
     if show_top5 == 1 {
         _ = io_put_bytes(ptr_of(S_TOP5), S_TOP5.len)

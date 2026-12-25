@@ -294,13 +294,13 @@ fn q4_init_math() cap(io) -> u64 =
 // Pure-VEX AVX2 8-wide in-place SiLU: `x[i] = x[i] / (1 + exp(-x[i]))`
 fn q4_silu_inplace_avx2(ptr: u64, n: u64) cap(io) -> u64 =
     let pc: u64 = ptr_of(q4_exp_c)
-    let vx: f32x8 = 0
-    let vz: f32x8 = 0
-    let vki: i32x8 = 0
-    let vkf: f32x8 = 0
-    let vp: f32x8 = 0
-    let vc: f32x8 = 0
-    let vr: f32x8 = 0
+    let vx: Vec[f32, 8] = 0
+    let vz: Vec[f32, 8] = 0
+    let vki: Vec[i32, 8] = 0
+    let vkf: Vec[f32, 8] = 0
+    let vp: Vec[f32, 8] = 0
+    let vc: Vec[f32, 8] = 0
+    let vr: Vec[f32, 8] = 0
     let p: u64 = ptr
     let rem: u64 = n
     loop {
@@ -338,14 +338,14 @@ fn q4_silu_inplace_avx2(ptr: u64, n: u64) cap(io) -> u64 =
 fn q4_hc_gate_mean4_avx2(xn_p: u64, gt_p: u64, out_p: u64, dim: u64) cap(io) -> u64 =
     let pc: u64 = ptr_of(q4_exp_c)
     let st: u64 = dim << 2
-    let vx: f32x8 = 0
-    let vz: f32x8 = 0
-    let vki: i32x8 = 0
-    let vkf: f32x8 = 0
-    let vp: f32x8 = 0
-    let vc: f32x8 = 0
-    let vr: f32x8 = 0
-    let acc: f32x8 = 0
+    let vx: Vec[f32, 8] = 0
+    let vz: Vec[f32, 8] = 0
+    let vki: Vec[i32, 8] = 0
+    let vkf: Vec[f32, 8] = 0
+    let vp: Vec[f32, 8] = 0
+    let vc: Vec[f32, 8] = 0
+    let vr: Vec[f32, 8] = 0
+    let acc: Vec[f32, 8] = 0
     let off: u64 = 0
     let lim: u64 = dim << 2
     loop {
@@ -542,7 +542,7 @@ fn q4_tp_shutdown() cap(io) -> u64 =
 // 3. Universal Row Byte Stride, Quantized GEMV & IQ4_NL Dequant
 // ---------------------------------------------------------------------------
 
-fn q4_row_bytes(K: u64 in 0..1073741824, gtype: u64) with Inline -> u64 =
+fn q4_row_bytes(K: u64 in 0..=1073741824, gtype: u64) with Inline -> u64 =
     if gtype == 0 { K << 2 }
     else if gtype == 1 or gtype == 30 { K << 1 }
     else if gtype == 2 { (K >> 5) * 18 }
@@ -587,22 +587,22 @@ fn q4_dot_row(pw: u64, gtype: u64, pXqs: u64, pXds: u64, pXf32: u64, K: u64) wit
     if gtype == 12 { return dot_q4_k_q8_1(pw, pXqs, pXds, K >> 8) }
     if gtype == 13 { return dot_q5_k_q8_1(pw, pXqs, pXds, K >> 8) }
     if gtype == 14 {
-        buf y1: [f32; 1]
+        let y1: [f32; 1]
         _ = gemv_q6_k_1row(pw, pXqs, pXds, K >> 8, p_lut, ptr_of(y1))
         return y1[0]
     }
     if gtype == 8 {
-        buf y2: [f32; 1]
+        let y2: [f32; 1]
         _ = gemv_q8_0_1row(pw, pXqs, pXds, K >> 5, p_lut, ptr_of(y2))
         return y2[0]
     }
     if gtype == 2 {
-        buf y3: [f32; 1]
+        let y3: [f32; 1]
         _ = gemv_q4_0_1row(pw, pXqs, pXds, K >> 5, p_lut, ptr_of(y3))
         return y3[0]
     }
     if gtype == 30 {
-        buf y4: [f32; 1]
+        let y4: [f32; 1]
         _ = gemv_bf16_chunk(pw, pXf32, ptr_of(y4), 0, 1, K)
         return y4[0]
     }
@@ -673,8 +673,8 @@ fn q4_l2_norm_inplace(ptr: u64, n: u64, eps: f32) cap(io) -> u64 =
     let ss: f32 = simd_dot_f32(ptr, ptr, n)
     let one: f32 = 1.0
     let inv: f32 = one / f32_sqrt(ss + eps)
-    let vx: f32x8 = 0
-    let vs: f32x8 = 0
+    let vx: Vec[f32, 8] = 0
+    let vs: Vec[f32, 8] = 0
     _ = simd_splat_f32(vs, inv)
     let p: u64 = ptr
     let rem: u64 = n
@@ -700,13 +700,13 @@ fn q4_l2_norm_inplace(ptr: u64, n: u64, eps: f32) cap(io) -> u64 =
 // Pass 1: row[i] *= decay; v_hat = dot(row, k)
 // Pass 2: row[i] += delta_j * k[i]; out_j = dot(row, q)
 fn q4_gdn_row_pass1(row_p: u64, k_p: u64, decay: f32) cap(io) -> f32 =
-    let vd: f32x8 = 0
-    let vm0: f32x8 = 0
-    let vm1: f32x8 = 0
-    let vk0: f32x8 = 0
-    let vk1: f32x8 = 0
-    let acc0: f32x8 = 0
-    let acc1: f32x8 = 0
+    let vd: Vec[f32, 8] = 0
+    let vm0: Vec[f32, 8] = 0
+    let vm1: Vec[f32, 8] = 0
+    let vk0: Vec[f32, 8] = 0
+    let vk1: Vec[f32, 8] = 0
+    let acc0: Vec[f32, 8] = 0
+    let acc1: Vec[f32, 8] = 0
     _ = simd_splat_f32(vd, decay)
     _ = simd_xor(acc0, acc0, acc0)
     _ = simd_xor(acc1, acc1, acc1)
@@ -735,15 +735,15 @@ fn q4_gdn_row_pass1(row_p: u64, k_p: u64, decay: f32) cap(io) -> f32 =
     res
 
 fn q4_gdn_row_pass2(row_p: u64, k_p: u64, q_p: u64, delta_j: f32) cap(io) -> f32 =
-    let vdj: f32x8 = 0
-    let vm0: f32x8 = 0
-    let vm1: f32x8 = 0
-    let vk0: f32x8 = 0
-    let vk1: f32x8 = 0
-    let vq0: f32x8 = 0
-    let vq1: f32x8 = 0
-    let acc0: f32x8 = 0
-    let acc1: f32x8 = 0
+    let vdj: Vec[f32, 8] = 0
+    let vm0: Vec[f32, 8] = 0
+    let vm1: Vec[f32, 8] = 0
+    let vk0: Vec[f32, 8] = 0
+    let vk1: Vec[f32, 8] = 0
+    let vq0: Vec[f32, 8] = 0
+    let vq1: Vec[f32, 8] = 0
+    let acc0: Vec[f32, 8] = 0
+    let acc1: Vec[f32, 8] = 0
     _ = simd_splat_f32(vdj, delta_j)
     _ = simd_xor(acc0, acc0, acc0)
     _ = simd_xor(acc1, acc1, acc1)
@@ -837,7 +837,7 @@ fn q4_w_moe_gate_up(cb: u64) cap(io) -> u64 =
     let su_rb: u64 = q4_row_bytes(dim, shu_t)
     let g_eb: u64  = n_ff * g_rb
     let u_eb: u64  = n_ff * u_rb
-    buf u_tmp: [f32; 32]
+    let u_tmp: [f32; 32]
     let pu_tmp: u64 = ptr_of(u_tmp)
     loop {
         let idx0: u64 = q4_tp_steal(chunk)
@@ -932,7 +932,7 @@ fn q4_w_gdn_heads(cb: u64) cap(io) -> u64 =
     let n_kh: u64    = q4_gdn_desc[7]
     let eps: f32     = bits_to_f32(u32(q4_gdn_desc[8]))
     let inv_sd: f32  = 0.08838834764831845  // 1 / sqrt(128)
-    buf head_tmp: [f32; 128]
+    let head_tmp: [f32; 128]
     let ptmp: u64 = ptr_of(head_tmp)
     loop {
         let hv: u64 = q4_tp_steal(1)
@@ -978,7 +978,7 @@ fn q4_w_full_attn(cb: u64) cap(io) -> u64 =
     let seq_len: u64  = q4_attn_desc[6]
     let kvh_st: u64   = q4_attn_desc[7]  // bytes per kv_head in cache (max_ctx * hd * 2)
     let scale: f32    = 1.0 / f32_sqrt(f32(i64(hd)))
-    buf acc: [f32; 256]
+    let acc: [f32; 256]
     loop {
         let h: u64 = q4_tp_steal(1)
         if h >= total { break }
@@ -1427,7 +1427,7 @@ fn q4_free_arena(handle: u64) cap(io) -> u64 =
     _ = ptr_write_u64(handle + 8, 0)
     0
 
-fn q4_align64(x: u64 in 0..1099511627776) with Inline -> u64 =
+fn q4_align64(x: u64 in 0..=1099511627776) with Inline -> u64 =
     (x + 63) & 0xFFFFFFFFFFFFFFC0
 
 fn q4_build_rope(max_ctx: u64, rope_dim: u64, theta_bits: u64) cap(io) -> i64 =
@@ -1440,7 +1440,7 @@ fn q4_build_rope(max_ctx: u64, rope_dim: u64, theta_bits: u64) cap(io) -> i64 =
     q4_buf[27] = cos_p
     q4_buf[28] = sin_p
 
-    buf inv_freq: [f64; 128]
+    let inv_freq: [f64; 128]
     let th_f: f64 = f64(bits_to_f32(u32(theta_bits)))
     let ln_th: f64 = ln_f64(if th_f > 1.0 { th_f } else { 10000000.0 })
     let rd_f: f64 = f64_from_i64(i64(rope_dim))
@@ -1938,9 +1938,9 @@ fn q4_hc_combine() cap(io) -> u64 =
         if c >= hc { break }
         let w: f32 = 2.0 * q4_sigmoid_f32(bits_to_f32(u32(ptr_read_u32(inj_p + (c << 2)))))
         let dst: u64 = res_p + c * (dim << 2)
-        let vw: f32x8 = 0
-        let vr: f32x8 = 0
-        let vb: f32x8 = 0
+        let vw: Vec[f32, 8] = 0
+        let vr: Vec[f32, 8] = 0
+        let vb: Vec[f32, 8] = 0
         _ = simd_splat_f32(vw, w)
         let pd: u64 = dst
         let pb: u64 = blk_p
@@ -2477,13 +2477,13 @@ fn q4_forward_token(tok_id: u64, compute_logits: u64) cap(io) -> u64 =
 // Pure-VEX AVX2 8-wide SwiGLU: `gate[i] = silu(gate[i]) * up[i]`
 fn q4_swiglu_avx2(gate_p: u64, up_p: u64, n: u64) cap(io) -> u64 =
     let pc: u64 = ptr_of(q4_exp_c)
-    let vx: f32x8 = 0
-    let vz: f32x8 = 0
-    let vki: i32x8 = 0
-    let vkf: f32x8 = 0
-    let vp: f32x8 = 0
-    let vc: f32x8 = 0
-    let vr: f32x8 = 0
+    let vx: Vec[f32, 8] = 0
+    let vz: Vec[f32, 8] = 0
+    let vki: Vec[i32, 8] = 0
+    let vkf: Vec[f32, 8] = 0
+    let vp: Vec[f32, 8] = 0
+    let vc: Vec[f32, 8] = 0
+    let vr: Vec[f32, 8] = 0
     let pg: u64 = gate_p
     let pu: u64 = up_p
     let rem: u64 = n
@@ -2525,9 +2525,9 @@ fn q4_swiglu_avx2(gate_p: u64, up_p: u64, n: u64) cap(io) -> u64 =
 
 // AVX2+F16C attention online-softmax helpers
 fn q4_attn_rescale_add_f16(pacc: u64, vr: u64, corr: f32, hd: u64) cap(io) -> u64 =
-    let vc: f32x8 = 0
-    let va: f32x8 = 0
-    let vv: f32x8 = 0
+    let vc: Vec[f32, 8] = 0
+    let va: Vec[f32, 8] = 0
+    let vv: Vec[f32, 8] = 0
     _ = simd_splat_f32(vc, corr)
     let pa: u64 = pacc
     let pv: u64 = vr
@@ -2545,9 +2545,9 @@ fn q4_attn_rescale_add_f16(pacc: u64, vr: u64, corr: f32, hd: u64) cap(io) -> u6
     0
 
 fn q4_attn_fma_f16(pacc: u64, vr: u64, w: f32, hd: u64) cap(io) -> u64 =
-    let vw: f32x8 = 0
-    let va: f32x8 = 0
-    let vv: f32x8 = 0
+    let vw: Vec[f32, 8] = 0
+    let va: Vec[f32, 8] = 0
+    let vv: Vec[f32, 8] = 0
     _ = simd_splat_f32(vw, w)
     let pa: u64 = pacc
     let pv: u64 = vr
@@ -3045,9 +3045,9 @@ fn q4_w_hc_combine_batch(cb: u64) cap(io) -> u64 =
             if c >= hc { break }
             let w: f32 = 2.0 * q4_sigmoid_f32(bits_to_f32(u32(ptr_read_u32(inj_p + (c << 2)))))
             let dst: u64 = res_p + c * d_st
-            let vw: f32x8 = 0
-            let vr: f32x8 = 0
-            let vb: f32x8 = 0
+            let vw: Vec[f32, 8] = 0
+            let vr: Vec[f32, 8] = 0
+            let vb: Vec[f32, 8] = 0
             _ = simd_splat_f32(vw, w)
             let pd: u64 = dst
             let pb: u64 = blk_p
@@ -3128,7 +3128,7 @@ fn q4_w_ple_norm_gate(cb: u64) cap(io) -> u64 =
     let res_b: u64 = q4_bbuf[0]
     let slot_b: u64 = hc_dim << 2
     let inv_sd: f32 = 1.0 / f32_sqrt(f32(i64(dim)))
-    buf pq_tmp: [f32; 2048]
+    let pq_tmp: [f32; 2048]
     let pq_p: u64 = ptr_of(pq_tmp)
     loop {
         let t: u64 = q4_tp_steal(1)
@@ -3546,15 +3546,15 @@ fn q4_w_full_attn_batch(cb: u64) cap(io) -> u64 =
         let g_per_t: u64 = n_heads >> 2
         let h_qst: u64   = hd << 3
         let h_ost: u64   = hd << 2
-        buf acc0: [f32; 256]
-        buf acc1: [f32; 256]
-        buf acc2: [f32; 256]
-        buf acc3: [f32; 256]
-        buf sc0:  [f32; 256]
-        buf sc1:  [f32; 256]
-        buf sc2:  [f32; 256]
-        buf sc3:  [f32; 256]
-        buf d4:   [f32; 4]
+        let acc0: [f32; 256]
+        let acc1: [f32; 256]
+        let acc2: [f32; 256]
+        let acc3: [f32; 256]
+        let sc0:  [f32; 256]
+        let sc1:  [f32; 256]
+        let sc2:  [f32; 256]
+        let sc3:  [f32; 256]
+        let d4:   [f32; 4]
         let pa0: u64 = ptr_of(acc0); let pa1: u64 = ptr_of(acc1)
         let pa2: u64 = ptr_of(acc2); let pa3: u64 = ptr_of(acc3)
         let ps0: u64 = ptr_of(sc0);  let ps1: u64 = ptr_of(sc1)
@@ -3640,7 +3640,7 @@ fn q4_w_full_attn_batch(cb: u64) cap(io) -> u64 =
         return 0
     }
 
-    buf acc: [f32; 256]
+    let acc: [f32; 256]
     let pacc: u64 = ptr_of(acc)
     loop {
         let task: u64 = q4_tp_steal(1)
@@ -3753,10 +3753,10 @@ fn q4_w_moe_pack(cb: u64) cap(io) -> u64 =
     let dst_qs: u64 = ptr_read_u64(cb + 312)
     let dst_ds: u64 = ptr_read_u64(cb + 320)
     let ds_st: u64  = (dim >> 5) << 4
-    let t0: u8x32 = 0
-    let t1: u8x32 = 0
-    let t2: u8x32 = 0
-    let t3: u8x32 = 0
+    let t0: Vec[u8, 32] = 0
+    let t1: Vec[u8, 32] = 0
+    let t2: Vec[u8, 32] = 0
+    let t3: Vec[u8, 32] = 0
     loop {
         let s0: u64 = q4_tp_steal(8)
         if s0 >= total { break }
@@ -3955,9 +3955,9 @@ fn q4_w_moe_reduce_batch(cb: u64) cap(io) -> u64 =
     let sh_out: u64  = q4_moe_desc[25]
     let blk_b: u64   = q4_bbuf[5]
     let out_st: u64  = dim << 2
-    let vw: f32x8 = 0
-    let vacc: f32x8 = 0
-    let vx: f32x8 = 0
+    let vw: Vec[f32, 8] = 0
+    let vacc: Vec[f32, 8] = 0
+    let vx: Vec[f32, 8] = 0
     let p_sh_sc: u64 = ptr_of(q4_bm_sh_scale)
     let p_tk_wt: u64 = ptr_of(q4_bm_tok_wt)
     loop {
@@ -4481,7 +4481,7 @@ fn q4_forward_batch_spec(toks_ptr: u64, B: u64, out_argmax_ptr: u64) cap(io) -> 
     let vocab: u64 = q4_cfg[5]
     let slog: u64  = q4_sbuf[8]
     _ = q4_hc_mix_batch(B, q4_gw[2], q4_gw[3], q4_gw[4], q4_gw[5], q4_gw[6], 0, 1)
-    let b_pad: u64 = (B + 3) & ~3
+    let b_pad: u64 = (B + 3) & 0xFFFFFFFFFFFFFFFC
     let ds_st: u64 = (dim >> 5) << 4
     let pt: u64 = B
     loop {

@@ -1,0 +1,1267 @@
+// ===========================================================================
+// Velvet-LLM Extended Unified Single-Source GPU Compute Kernels
+// (`src/gpu_kernels_ext.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure Single-Source Velvet — ZERO hand-written SPIR-V opcode arrays,
+// ZERO manual PTX string builders, ZERO C, ZERO GLSL, ZERO CUDA Toolkit!
+//
+// Compiler-emitted `.rodata` GPU blobs accessed via `@gpu_blob(...)` /
+// `@gpu_blob_len(...)`:
+//
+//   Extended Vulkan 1.3 SPIR-V 1.3 (`with GPU(spirv)`, LocalSize 64x1x1, <= 6 params):
+//     0. `vke_q4_k_gemv`   — GGUF Q4_K (144B / 256-elem super-block) split-K tile
+//     1. `vke_f16_gemv`    — GGUF F16 (2B / elem, 256 elems / WG) split-K tile
+//     2. `vke_bf16_gemv`   — GGUF BF16 (2B / elem, 256 elems / WG) split-K tile
+//     3. `vke_iq4_xs_gemv` — GGUF IQ4_XS (136B / 256-elem + kvalues_iq4nl LUT) tile
+//     4. `vke_q4_0_gemm4`  — 4-token batched Q4_0 GEMM (reads weights once / 4 toks)
+//     5. `vke_argmax`      — GPU-side parallel argmax reduction (f32 -> idx + val)
+//
+//   Complete Portable NVIDIA PTX 8.0 (`with GPU(ptx, sm_80)` — Ampere/Ada/Hopper/Blackwell):
+//     0. `ptxe_rmsnorm`              — warp-shfl + SLM + rsqrt.approx.f32 (offset weight)
+//     1. `ptxe_swiglu`               — ex2.approx.f32 SiLU(gate) * up
+//     2. `ptxe_rope`                 — NeoX (mode=0) & Interleaved (mode=1) in-place RoPE
+//     3. `ptxe_residual_add`         — y[i] += x[i]
+//     4. `ptxe_vec_add_off`          — y[i] += x[x_off + i] (QKV bias / offset residual)
+//     5. `ptxe_embed_q8_0`           — GGUF Q8_0 token embedding gather on GPU
+//     6. `ptxe_embed_q4_0`           — GGUF Q4_0 token embedding gather on GPU
+//     7. `ptxe_q8_0_gemv`            — GGUF Q8_0 (34B / 32) GEMV (u64 offset)
+//     8. `ptxe_q4_0_gemv`            — GGUF Q4_0 (18B / 32) GEMV (u64 offset)
+//     9. `ptxe_q4_k_gemv`            — GGUF Q4_K (144B / 256) GEMV (u64 offset)
+//    10. `ptxe_q6_k_gemv`            — GGUF Q6_K (210B / 256) GEMV (u64 offset)
+//    11. `ptxe_f16_gemv`             — GGUF F16 (2B / elem) GEMV (u64 offset)
+//    12. `ptxe_iq4_xs_gemv`          — GGUF IQ4_XS (136B / 256) GEMV (u64 offset)
+//    13. `ptxe_kv_scatter`           — Layer-offset PagedKV scatter (K + V in 1 launch)
+//    14. `ptxe_flash_paged_attention`— Online-softmax GQA Flash PagedAttention in PTX!
+//    15. `ptxe_argmax`               — GPU-side parallel argmax (greedy token select)
+// ===========================================================================
+
+// ===========================================================================
+// PART 1: Extended Vulkan SPIR-V 1.3 Kernels (`with GPU(spirv)`)
+// ===========================================================================
+
+// 0. GGUF Q4_K (144B / 256-elem super-block: f16 d, f16 dmin, 12B scales, 128B qs)
+//    1 workgroup (64 threads) = 1 super-block (8 sub-blocks x 8 threads x 4 elems)
+//    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=n_sb(K/256), pc[1]=w_byte_off(4B-aligned), pc[2]=tile_stride
+//    Dispatch: (M, n_sb, 1) -> reduce with vk_splitk_reduce(out, part, n_sb, tile_stride)
+fn vke_q4_k_gemv(part_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let sb: u32 = gpu_ctaid_y()
+    let sb_idx: u32 = tid >> 3
+    let g: u32 = tid & 7
+    let c: u32 = sb_idx >> 1
+    let hi: u32 = sb_idx & 1
+    let boff: u32 = w_byte_off + (row * n_sb + sb) * 144
+    let wbase: u32 = boff >> 2
+
+    // Word 0 holds f16 d (low 16) and f16 dmin (high 16)
+    let w_ddm: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase)))
+    let hd: u32 = w_ddm & 65535
+    let d_sign: u32 = (hd & 32768) << 16
+    let d_exp: u32 = (hd >> 10) & 31
+    let d_mant: u32 = hd & 1023
+    let d_isn: u32 = (0 - d_exp) >> 31
+    let d_nb: u32 = d_sign + ((d_exp + 112) << 23) + (d_mant << 13)
+    let d_sv: f32 = gpu_i32_to_f32(i32(d_mant)) * 0.00000005960464477539063
+    let d_sb: u32 = d_sign + f32_to_bits(d_sv)
+    let d_sc: f32 = bits_to_f32((d_nb & (0 - d_isn)) + (d_sb & (d_isn - 1)))
+
+    let hm: u32 = (w_ddm >> 16) & 65535
+    let m_sign: u32 = (hm & 32768) << 16
+    let m_exp: u32 = (hm >> 10) & 31
+    let m_mant: u32 = hm & 1023
+    let m_isn: u32 = (0 - m_exp) >> 31
+    let m_nb: u32 = m_sign + ((m_exp + 112) << 23) + (m_mant << 13)
+    let m_sv: f32 = gpu_i32_to_f32(i32(m_mant)) * 0.00000005960464477539063
+    let m_sb: u32 = m_sign + f32_to_bits(m_sv)
+    let dmin_sc: f32 = bits_to_f32((m_nb & (0 - m_isn)) + (m_sb & (m_isn - 1)))
+
+    // Unpack 6-bit scale & min for sub-block `sb_idx` (0..7) from 3 scale words
+    let ws0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase + 1)))
+    let ws1: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase + 2)))
+    let ws2: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase + 3)))
+    let j: u32 = sb_idx & 3
+    let is_hi4: u32 = sb_idx >> 2
+    let sh8: u32 = j << 3
+    let b0: u32 = (ws0 >> sh8) & 255
+    let b1: u32 = (ws1 >> sh8) & 255
+    let b2: u32 = (ws2 >> sh8) & 255
+    let sc_lo: u32 = b0 & 63
+    let mn_lo: u32 = b1 & 63
+    let sc_hi: u32 = (b2 & 15) + ((b0 >> 6) << 4)
+    let mn_hi: u32 = (b2 >> 4) + ((b1 >> 6) << 4)
+    let himask: u32 = 0 - is_hi4
+    let lomask: u32 = is_hi4 - 1
+    let sc_u: u32 = (sc_lo & lomask) + (sc_hi & himask)
+    let mn_u: u32 = (mn_lo & lomask) + (mn_hi & himask)
+    let d_eff: f32 = d_sc * gpu_i32_to_f32(i32(sc_u))
+    let m_eff: f32 = dmin_sc * gpu_i32_to_f32(i32(mn_u))
+
+    // Read 4 quantized nibbles from qs[c*32 + g*4 .. +3]
+    let qw: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase + 4 + (c << 3) + g)))
+    let qs_s: u32 = qw >> (hi << 2)
+    let q0: f32 = gpu_i32_to_f32(i32(qs_s & 15))
+    let q1: f32 = gpu_i32_to_f32(i32((qs_s >> 8) & 15))
+    let q2: f32 = gpu_i32_to_f32(i32((qs_s >> 16) & 15))
+    let q3: f32 = gpu_i32_to_f32(i32((qs_s >> 24) & 15))
+
+    let xb: u32 = (sb << 8) + (sb_idx << 5) + (g << 2)
+    let x0: f32 = gpu_load_f32(x_p, u64(xb))
+    let x1: f32 = gpu_load_f32(x_p, u64(xb + 1))
+    let x2: f32 = gpu_load_f32(x_p, u64(xb + 2))
+    let x3: f32 = gpu_load_f32(x_p, u64(xb + 3))
+    let sq: f32 = q0 * x0
+    sq = gpu_fma_f32(q1, x1, sq)
+    sq = gpu_fma_f32(q2, x2, sq)
+    sq = gpu_fma_f32(q3, x3, sq)
+    let sx: f32 = (x0 + x1) + (x2 + x3)
+
+    _ = gpu_smem_store_f32(tid, d_eff * sq - m_eff * sx)
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 32) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 16) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 8) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 4) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 2) & 63))
+    _ = gpu_bar_sync()
+    let total: f32 = gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 1) & 63) + 64)
+    if tid == 0 {
+        _ = gpu_store_f32(part_p, u64(row * tile_stride + sb), total)
+    }
+    0
+
+// 1. GGUF F16 (2B / elem) Split-K GEMV Tile (64 threads x 4 elems = 256 elems / WG)
+//    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=k_dim(multiple of 4), pc[1]=w_byte_off(4B-aligned), pc[2]=tile_stride
+//    Dispatch: (M, n_tiles, 1) where n_tiles = (k_dim + 255) >> 8
+fn vke_f16_gemv(part_p: u64, w_p: u64, x_p: u64, k_dim: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let tile: u32 = gpu_ctaid_y()
+    let col0: u32 = (tile << 8) + (tid << 2)
+    let inb: u32 = (col0 - k_dim) >> 31
+    let c_safe: u32 = col0 & (0 - inb)
+    let vf: f32 = gpu_i32_to_f32(i32(inb))
+    let widx: u32 = (w_byte_off >> 2) + ((row * k_dim + c_safe) >> 1)
+
+    let pw0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(widx)))
+    let pw1: u32 = f32_to_bits(gpu_load_f32(w_p, u64(widx + 1)))
+
+    // Unpack 4 IEEE-754 binary16 values (exact normals + subnormals + signed zero)
+    let h0: u32 = pw0 & 65535
+    let s0: u32 = (h0 & 32768) << 16
+    let e0: u32 = (h0 >> 10) & 31
+    let m0: u32 = h0 & 1023
+    let n0: u32 = (0 - e0) >> 31
+    let f0: f32 = bits_to_f32(((s0 + ((e0 + 112) << 23) + (m0 << 13)) & (0 - n0)) + ((s0 + f32_to_bits(gpu_i32_to_f32(i32(m0)) * 0.00000005960464477539063)) & (n0 - 1)))
+
+    let h1: u32 = (pw0 >> 16) & 65535
+    let s1: u32 = (h1 & 32768) << 16
+    let e1: u32 = (h1 >> 10) & 31
+    let m1: u32 = h1 & 1023
+    let n1: u32 = (0 - e1) >> 31
+    let f1: f32 = bits_to_f32(((s1 + ((e1 + 112) << 23) + (m1 << 13)) & (0 - n1)) + ((s1 + f32_to_bits(gpu_i32_to_f32(i32(m1)) * 0.00000005960464477539063)) & (n1 - 1)))
+
+    let h2: u32 = pw1 & 65535
+    let s2: u32 = (h2 & 32768) << 16
+    let e2: u32 = (h2 >> 10) & 31
+    let m2: u32 = h2 & 1023
+    let n2: u32 = (0 - e2) >> 31
+    let f2: f32 = bits_to_f32(((s2 + ((e2 + 112) << 23) + (m2 << 13)) & (0 - n2)) + ((s2 + f32_to_bits(gpu_i32_to_f32(i32(m2)) * 0.00000005960464477539063)) & (n2 - 1)))
+
+    let h3: u32 = (pw1 >> 16) & 65535
+    let s3: u32 = (h3 & 32768) << 16
+    let e3: u32 = (h3 >> 10) & 31
+    let m3: u32 = h3 & 1023
+    let n3: u32 = (0 - e3) >> 31
+    let f3: f32 = bits_to_f32(((s3 + ((e3 + 112) << 23) + (m3 << 13)) & (0 - n3)) + ((s3 + f32_to_bits(gpu_i32_to_f32(i32(m3)) * 0.00000005960464477539063)) & (n3 - 1)))
+
+    let acc: f32 = f0 * gpu_load_f32(x_p, u64(c_safe))
+    acc = gpu_fma_f32(f1, gpu_load_f32(x_p, u64(c_safe + 1)), acc)
+    acc = gpu_fma_f32(f2, gpu_load_f32(x_p, u64(c_safe + 2)), acc)
+    acc = gpu_fma_f32(f3, gpu_load_f32(x_p, u64(c_safe + 3)), acc)
+
+    _ = gpu_smem_store_f32(tid, acc * vf)
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 32) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 16) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 8) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 4) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 2) & 63))
+    _ = gpu_bar_sync()
+    let total: f32 = gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 1) & 63) + 64)
+    if tid == 0 {
+        _ = gpu_store_f32(part_p, u64(row * tile_stride + tile), total)
+    }
+    0
+
+// 2. GGUF BF16 (2B / elem) Split-K GEMV Tile (64 threads x 4 elems = 256 elems / WG)
+//    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=k_dim(multiple of 4), pc[1]=w_byte_off(4B-aligned), pc[2]=tile_stride
+//    Dispatch: (M, n_tiles, 1) where n_tiles = (k_dim + 255) >> 8
+fn vke_bf16_gemv(part_p: u64, w_p: u64, x_p: u64, k_dim: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let tile: u32 = gpu_ctaid_y()
+    let col0: u32 = (tile << 8) + (tid << 2)
+    let inb: u32 = (col0 - k_dim) >> 31
+    let c_safe: u32 = col0 & (0 - inb)
+    let vf: f32 = gpu_i32_to_f32(i32(inb))
+    let widx: u32 = (w_byte_off >> 2) + ((row * k_dim + c_safe) >> 1)
+
+    let pw0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(widx)))
+    let pw1: u32 = f32_to_bits(gpu_load_f32(w_p, u64(widx + 1)))
+    let f0: f32 = bits_to_f32((pw0 & 65535) << 16)
+    let f1: f32 = bits_to_f32(pw0 & 0xFFFF0000)
+    let f2: f32 = bits_to_f32((pw1 & 65535) << 16)
+    let f3: f32 = bits_to_f32(pw1 & 0xFFFF0000)
+
+    let acc: f32 = f0 * gpu_load_f32(x_p, u64(c_safe))
+    acc = gpu_fma_f32(f1, gpu_load_f32(x_p, u64(c_safe + 1)), acc)
+    acc = gpu_fma_f32(f2, gpu_load_f32(x_p, u64(c_safe + 2)), acc)
+    acc = gpu_fma_f32(f3, gpu_load_f32(x_p, u64(c_safe + 3)), acc)
+
+    _ = gpu_smem_store_f32(tid, acc * vf)
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 32) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 16) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 8) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 4) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 2) & 63))
+    _ = gpu_bar_sync()
+    let total: f32 = gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 1) & 63) + 64)
+    if tid == 0 {
+        _ = gpu_store_f32(part_p, u64(row * tile_stride + tile), total)
+    }
+    0
+
+// 3. GGUF IQ4_XS (136B / 256-elem super-block: f16 d, u16 scales_h, u8[4] scales_l, u8[128] qs)
+//    Non-linear 16-entry `kvalues_iq4nl` LUT unpacked into smem[128..143] once per WG!
+//    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=n_sb(K/256), pc[1]=w_byte_off(4B-aligned), pc[2]=tile_stride
+//    Dispatch: (M, n_sb, 1) -> reduce with vk_splitk_reduce
+fn vke_iq4_xs_gemv(part_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let sb: u32 = gpu_ctaid_y()
+
+    // Populate exact GGML kvalues_iq4nl[0..15] in smem[128..143] (encoded as val + 128)
+    if tid < 16 {
+        let grp: u32 = tid >> 2
+        let lw: u32 =
+            if grp == 0 { 0x3F2D1801 }
+            else if grp == 1 { 0x766A5D4F }
+            else if grp == 2 { 0xA6998D81 }
+            else { 0xF1D9C5B5 }
+        let uval: u32 = (lw >> ((tid & 3) << 3)) & 255
+        _ = gpu_smem_store_f32(128 + tid, gpu_i32_to_f32(i32(uval) - 128))
+    }
+    _ = gpu_bar_sync()
+
+    let ib: u32 = tid >> 3
+    let t: u32 = tid & 7
+    let j0: u32 = t << 1
+    let boff: u32 = w_byte_off + (row * n_sb + sb) * 136
+    let wbase: u32 = boff >> 2
+
+    // Word 0: f16 d (low 16) + u16 scales_h (high 16); Word 1: scales_l[0..3]
+    let w_dsh: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase)))
+    let w_sl: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase + 1)))
+    let hd: u32 = w_dsh & 65535
+    let d_sign: u32 = (hd & 32768) << 16
+    let d_exp: u32 = (hd >> 10) & 31
+    let d_mant: u32 = hd & 1023
+    let d_isn: u32 = (0 - d_exp) >> 31
+    let d_nb: u32 = d_sign + ((d_exp + 112) << 23) + (d_mant << 13)
+    let d_sv: f32 = gpu_i32_to_f32(i32(d_mant)) * 0.00000005960464477539063
+    let d_sb: u32 = d_sign + f32_to_bits(d_sv)
+    let d_sc: f32 = bits_to_f32((d_nb & (0 - d_isn)) + (d_sb & (d_isn - 1)))
+
+    let sh: u32 = (w_dsh >> 16) & 65535
+    let ls: u32 = ((w_sl >> (ib << 2)) & 15) + (((sh >> (ib << 1)) & 3) << 4)
+    let dl: f32 = d_sc * gpu_i32_to_f32(i32(ls) - 32)
+
+    // Load 2 qs bytes for sub-block `ib` at offsets j0 and j0 + 1
+    let qw: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase + 2 + (ib << 2) + (t >> 1))))
+    let h16: u32 = (qw >> ((t & 1) << 4)) & 65535
+    let b0: u32 = h16 & 255
+    let b1: u32 = (h16 >> 8) & 255
+    let q0_lo: f32 = gpu_smem_load_f32(128 + (b0 & 15))
+    let q0_hi: f32 = gpu_smem_load_f32(128 + ((b0 >> 4) & 15))
+    let q1_lo: f32 = gpu_smem_load_f32(128 + (b1 & 15))
+    let q1_hi: f32 = gpu_smem_load_f32(128 + ((b1 >> 4) & 15))
+
+    let xb: u32 = (sb << 8) + (ib << 5) + j0
+    let acc: f32 = q0_lo * gpu_load_f32(x_p, u64(xb))
+    acc = gpu_fma_f32(q0_hi, gpu_load_f32(x_p, u64(xb + 16)), acc)
+    acc = gpu_fma_f32(q1_lo, gpu_load_f32(x_p, u64(xb + 1)), acc)
+    acc = gpu_fma_f32(q1_hi, gpu_load_f32(x_p, u64(xb + 17)), acc)
+
+    _ = gpu_smem_store_f32(tid, dl * acc)
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 32) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 16) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 8) & 63))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 4) & 63) + 64))
+    _ = gpu_bar_sync()
+    _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid) + gpu_smem_load_f32((tid + 2) & 63))
+    _ = gpu_bar_sync()
+    let total: f32 = gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(((tid + 1) & 63) + 64)
+    if tid == 0 {
+        _ = gpu_store_f32(part_p, u64(row * tile_stride + sb), total)
+    }
+    0
+
+// 4. 4-Token Batched Q4_0 GEMM Tile (reads Q4_0 weights ONCE for 4 activation vectors!)
+//    X layout: 4 contiguous rows of K (= nb * 32) floats: x[t * K + col]
+//    Part layout: part[(t * M + row) * tile_stride + tile] (M = gpu_nctaid_x())
+//    SSBOs: b0=part(f32), b1=w(u32 as f32), b2=x(f32, 4 * K elems)
+//    PC: pc[0]=nb(K/32), pc[1]=w_byte_off, pc[2]=tile_stride
+//    Dispatch: (M, n_tiles, 1) where n_tiles = (nb + 15) >> 4
+//    Followed by single vk_splitk_reduce(out, part, n_tiles, tile_stride) with grid (4 * M, 1, 1)!
+fn vke_q4_0_gemm4(part_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, tile_stride: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let m_rows: u32 = gpu_nctaid_x()
+    let tile: u32 = gpu_ctaid_y()
+    let g: u32 = tid & 3
+    let g4: u32 = g << 2
+    let b: u32 = (tile << 4) + (tid >> 2)
+    let inb: u32 = (b - nb) >> 31
+    let b_safe: u32 = b & (0 - inb)
+    let valid_f: f32 = gpu_i32_to_f32(i32(inb))
+
+    // Load & decode Q4_0 block scale + 8 nibbles ONCE
+    let boff: u32 = w_byte_off + (row * nb + b_safe) * 18
+    let hw_w: u32 = f32_to_bits(gpu_load_f32(w_p, u64(boff >> 2)))
+    let odd: u32 = (boff >> 1) & 1
+    let h: u32 = ((hw_w & 65535) & (odd - 1)) + ((hw_w >> 16) & (0 - odd))
+    let sign: u32 = (h & 32768) << 16
+    let exp: u32 = (h >> 10) & 31
+    let mant: u32 = h & 1023
+    let is_n: u32 = (0 - exp) >> 31
+    let nbits: u32 = sign + ((exp + 112) << 23) + (mant << 13)
+    let sval: f32 = gpu_i32_to_f32(i32(mant)) * 0.00000005960464477539063
+    let sbits: u32 = sign + f32_to_bits(sval)
+    let d_sc: f32 = bits_to_f32((nbits & (0 - is_n)) + (sbits & (is_n - 1))) * valid_f
+
+    let qoff: u32 = boff + 2 + g4
+    let qw0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(qoff >> 2)))
+    let qw1: u32 = f32_to_bits(gpu_load_f32(w_p, u64((qoff >> 2) + 1)))
+    let qodd: u32 = (qoff >> 1) & 1
+    let pk: u32 = (qw0 & (qodd - 1)) + (((qw0 >> 16) + (qw1 << 16)) & (0 - qodd))
+
+    let q0: f32 = gpu_i32_to_f32(i32((pk & 15) - 8))
+    let q1: f32 = gpu_i32_to_f32(i32(((pk >> 4) & 15) - 8))
+    let q2: f32 = gpu_i32_to_f32(i32(((pk >> 8) & 15) - 8))
+    let q3: f32 = gpu_i32_to_f32(i32(((pk >> 12) & 15) - 8))
+    let q4: f32 = gpu_i32_to_f32(i32(((pk >> 16) & 15) - 8))
+    let q5: f32 = gpu_i32_to_f32(i32(((pk >> 20) & 15) - 8))
+    let q6: f32 = gpu_i32_to_f32(i32(((pk >> 24) & 15) - 8))
+    let q7: f32 = gpu_i32_to_f32(i32(((pk >> 28) & 15) - 8))
+
+    let k_dim: u32 = nb << 5
+    let xlo0: u32 = (b_safe << 5) + g4
+    let xhi0: u32 = xlo0 + 16
+
+    // Token 0
+    let s0: f32 = q0 * gpu_load_f32(x_p, u64(xlo0))
+    s0 = gpu_fma_f32(q1, gpu_load_f32(x_p, u64(xhi0)), s0)
+    s0 = gpu_fma_f32(q2, gpu_load_f32(x_p, u64(xlo0 + 1)), s0)
+    s0 = gpu_fma_f32(q3, gpu_load_f32(x_p, u64(xhi0 + 1)), s0)
+    s0 = gpu_fma_f32(q4, gpu_load_f32(x_p, u64(xlo0 + 2)), s0)
+    s0 = gpu_fma_f32(q5, gpu_load_f32(x_p, u64(xhi0 + 2)), s0)
+    s0 = gpu_fma_f32(q6, gpu_load_f32(x_p, u64(xlo0 + 3)), s0)
+    s0 = gpu_fma_f32(q7, gpu_load_f32(x_p, u64(xhi0 + 3)), s0)
+
+    // Token 1
+    let xlo1: u32 = xlo0 + k_dim
+    let xhi1: u32 = xhi0 + k_dim
+    let s1: f32 = q0 * gpu_load_f32(x_p, u64(xlo1))
+    s1 = gpu_fma_f32(q1, gpu_load_f32(x_p, u64(xhi1)), s1)
+    s1 = gpu_fma_f32(q2, gpu_load_f32(x_p, u64(xlo1 + 1)), s1)
+    s1 = gpu_fma_f32(q3, gpu_load_f32(x_p, u64(xhi1 + 1)), s1)
+    s1 = gpu_fma_f32(q4, gpu_load_f32(x_p, u64(xlo1 + 2)), s1)
+    s1 = gpu_fma_f32(q5, gpu_load_f32(x_p, u64(xhi1 + 2)), s1)
+    s1 = gpu_fma_f32(q6, gpu_load_f32(x_p, u64(xlo1 + 3)), s1)
+    s1 = gpu_fma_f32(q7, gpu_load_f32(x_p, u64(xhi1 + 3)), s1)
+
+    // Token 2
+    let xlo2: u32 = xlo1 + k_dim
+    let xhi2: u32 = xhi1 + k_dim
+    let s2: f32 = q0 * gpu_load_f32(x_p, u64(xlo2))
+    s2 = gpu_fma_f32(q1, gpu_load_f32(x_p, u64(xhi2)), s2)
+    s2 = gpu_fma_f32(q2, gpu_load_f32(x_p, u64(xlo2 + 1)), s2)
+    s2 = gpu_fma_f32(q3, gpu_load_f32(x_p, u64(xhi2 + 1)), s2)
+    s2 = gpu_fma_f32(q4, gpu_load_f32(x_p, u64(xlo2 + 2)), s2)
+    s2 = gpu_fma_f32(q5, gpu_load_f32(x_p, u64(xhi2 + 2)), s2)
+    s2 = gpu_fma_f32(q6, gpu_load_f32(x_p, u64(xlo2 + 3)), s2)
+    s2 = gpu_fma_f32(q7, gpu_load_f32(x_p, u64(xhi2 + 3)), s2)
+
+    // Token 3
+    let xlo3: u32 = xlo2 + k_dim
+    let xhi3: u32 = xhi2 + k_dim
+    let s3: f32 = q0 * gpu_load_f32(x_p, u64(xlo3))
+    s3 = gpu_fma_f32(q1, gpu_load_f32(x_p, u64(xhi3)), s3)
+    s3 = gpu_fma_f32(q2, gpu_load_f32(x_p, u64(xlo3 + 1)), s3)
+    s3 = gpu_fma_f32(q3, gpu_load_f32(x_p, u64(xhi3 + 1)), s3)
+    s3 = gpu_fma_f32(q4, gpu_load_f32(x_p, u64(xlo3 + 2)), s3)
+    s3 = gpu_fma_f32(q5, gpu_load_f32(x_p, u64(xhi3 + 2)), s3)
+    s3 = gpu_fma_f32(q6, gpu_load_f32(x_p, u64(xlo3 + 3)), s3)
+    s3 = gpu_fma_f32(q7, gpu_load_f32(x_p, u64(xhi3 + 3)), s3)
+
+    // Compact 4-token tree reduction across smem[0..255] (6 barriers total!)
+    _ = gpu_smem_store_f32(tid,       d_sc * s0)
+    _ = gpu_smem_store_f32(tid + 64,  d_sc * s1)
+    _ = gpu_smem_store_f32(tid + 128, d_sc * s2)
+    _ = gpu_smem_store_f32(tid + 192, d_sc * s3)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            _ = gpu_smem_store_f32(tid,       gpu_smem_load_f32(tid)       + gpu_smem_load_f32(tid + step))
+            _ = gpu_smem_store_f32(tid + 64,  gpu_smem_load_f32(tid + 64)  + gpu_smem_load_f32(tid + 64 + step))
+            _ = gpu_smem_store_f32(tid + 128, gpu_smem_load_f32(tid + 128) + gpu_smem_load_f32(tid + 128 + step))
+            _ = gpu_smem_store_f32(tid + 192, gpu_smem_load_f32(tid + 192) + gpu_smem_load_f32(tid + 192 + step))
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        _ = gpu_store_f32(part_p, u64(row * tile_stride + tile),                   gpu_smem_load_f32(0))
+        _ = gpu_store_f32(part_p, u64((m_rows + row) * tile_stride + tile),        gpu_smem_load_f32(64))
+        _ = gpu_store_f32(part_p, u64(((m_rows << 1) + row) * tile_stride + tile), gpu_smem_load_f32(128))
+        _ = gpu_store_f32(part_p, u64((m_rows * 3 + row) * tile_stride + tile),    gpu_smem_load_f32(192))
+    }
+    0
+
+// 5. GPU-Side Parallel Argmax Reduction (avoids 152k-vocab logits download!)
+//    SSBOs: b0=out(u32 idx at [wg*2], f32 val at [wg*2+1]), b1=x(f32)
+//    PC: pc[0]=n
+//    Dispatch: (1, 1, 1) for single-pass exact global argmax -> 8B readback!
+fn vke_argmax(out_p: u64, x_p: u64, n: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let wg: u32 = gpu_ctaid_x()
+    let stride: u32 = gpu_nctaid_x() << 6
+    let best_v: f32 = bits_to_f32(0xFF800000)
+    let best_i: u32 = 0xFFFFFFFF
+    let i: u32 = (wg << 6) + tid
+    loop {
+        if i >= n { break }
+        let xv: f32 = gpu_load_f32(x_p, u64(i))
+        let upd: u32 = 0
+        if best_i == 0xFFFFFFFF { upd = 1 }
+        if xv > best_v { upd = 1 }
+        if upd != 0 {
+            best_v = xv
+            best_i = i
+        }
+        i = i + stride
+    }
+    _ = gpu_smem_store_f32(tid, best_v)
+    _ = gpu_smem_store_u32(64 + tid, best_i)
+    _ = gpu_bar_sync()
+
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            let v0: f32 = gpu_smem_load_f32(tid)
+            let i0: u32 = gpu_smem_load_u32(64 + tid)
+            let v1: f32 = gpu_smem_load_f32(tid + step)
+            let i1: u32 = gpu_smem_load_u32(64 + tid + step)
+            let tk: u32 = 0
+            if i0 == 0xFFFFFFFF { tk = 1 }
+            if v1 > v0 { tk = 1 }
+            if v1 == v0 { if i1 < i0 { tk = 1 } }
+            if i1 == 0xFFFFFFFF { tk = 0 }
+            if tk != 0 {
+                _ = gpu_smem_store_f32(tid, v1)
+                _ = gpu_smem_store_u32(64 + tid, i1)
+            }
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        _ = gpu_store_f32(out_p, u64(wg << 1), bits_to_f32(gpu_smem_load_u32(64)))
+        _ = gpu_store_f32(out_p, u64((wg << 1) + 1), gpu_smem_load_f32(0))
+    }
+    0
+
+// ===========================================================================
+// PART 2: Complete Portable NVIDIA PTX 8.0 (`sm_80`) Kernel Suite
+//         Portable across Ampere (A100/RTX 30xx), Ada (RTX 40xx/L40S),
+//         Hopper (H100/H200), and Blackwell (B200/RTX 5090)!
+// ===========================================================================
+
+// 0. PTX `sm_80` RMSNorm (supports resident weight offset `w_off` in f32 elems)
+fn ptxe_rmsnorm(out_p: u64, x_p: u64, w_p: u64, w_off: u32, dim: u32, eps: f32) with GPU(ptx, sm_80) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let base: u64 = u64(row) * u64(dim)
+    let ss: f32 = 0.0
+    let j: u32 = tid
+    loop {
+        if j >= dim { break }
+        let xv: f32 = gpu_load_f32(x_p, base + u64(j))
+        ss = gpu_fma_f32(xv, xv, ss)
+        j = j + ntid
+    }
+    ss = ss + gpu_shfl_bfly_f32(ss, 16)
+    ss = ss + gpu_shfl_bfly_f32(ss, 8)
+    ss = ss + gpu_shfl_bfly_f32(ss, 4)
+    ss = ss + gpu_shfl_bfly_f32(ss, 2)
+    ss = ss + gpu_shfl_bfly_f32(ss, 1)
+    let lane: u32 = gpu_lane_id()
+    let warp: u32 = gpu_warp_id()
+    if lane == 0 {
+        _ = gpu_smem_store_f32(warp, ss)
+    }
+    _ = gpu_bar_sync()
+    let n_warps: u32 = ntid >> 5
+    let total: f32 = 0.0
+    let wi: u32 = 0
+    loop {
+        if wi >= n_warps { break }
+        total = total + gpu_smem_load_f32(wi)
+        wi = wi + 1
+    }
+    let fdim: f32 = gpu_i32_to_f32(i32(dim))
+    let inv: f32 = gpu_rsqrt_f32(total / fdim + eps)
+    let wb: u64 = u64(w_off)
+    j = tid
+    loop {
+        if j >= dim { break }
+        let xv: f32 = gpu_load_f32(x_p, base + u64(j))
+        let wv: f32 = gpu_load_f32(w_p, wb + u64(j))
+        _ = gpu_store_f32(out_p, base + u64(j), xv * inv * wv)
+        j = j + ntid
+    }
+    0
+
+// 1. PTX `sm_80` SwiGLU: out[i] = silu(gate[i]) * up[i]
+fn ptxe_swiglu(out_p: u64, gate_p: u64, up_p: u64, n: u32) with GPU(ptx, sm_80) -> u32 =
+    let idx: u32 = gpu_global_id_x()
+    if idx < n {
+        let g: f32 = gpu_load_f32(gate_p, u64(idx))
+        let u: f32 = gpu_load_f32(up_p, u64(idx))
+        let e: f32 = gpu_ex2_f32((0.0 - g) * 1.44269504)
+        let silu: f32 = g / (1.0 + e)
+        _ = gpu_store_f32(out_p, u64(idx), silu * u)
+    }
+    0
+
+// 2. PTX `sm_80` RoPE (NeoX mode=0 for Qwen2.5, Interleaved mode=1 for Llama/SmolLM2)
+fn ptxe_rope(x_p: u64, rope_p: u64, hd: u32, half: u32, pos: u32, sin_base: u32, mode: u32) with GPU(ptx, sm_80) -> u32 =
+    let d: u32 = gpu_global_id_x()
+    if d < half {
+        let h: u32 = gpu_ctaid_y()
+        let tidx: u32 = pos * half + d
+        let cs: f32 = gpu_load_f32(rope_p, u64(tidx))
+        let sn: f32 = gpu_load_f32(rope_p, u64(sin_base + tidx))
+        let hbase: u32 = h * hd
+        let i0: u32 = hbase + d + mode * d
+        let i1: u32 = i0 + half - mode * (half - 1)
+        let x0: f32 = gpu_load_f32(x_p, u64(i0))
+        let x1: f32 = gpu_load_f32(x_p, u64(i1))
+        _ = gpu_store_f32(x_p, u64(i0), x0 * cs - x1 * sn)
+        _ = gpu_store_f32(x_p, u64(i1), x0 * sn + x1 * cs)
+    }
+    0
+
+// 3. PTX `sm_80` Residual Add: y[i] += x[i]
+fn ptxe_residual_add(y_p: u64, x_p: u64, n: u32) with GPU(ptx, sm_80) -> u32 =
+    let idx: u32 = gpu_global_id_x()
+    if idx < n {
+        let a: f32 = gpu_load_f32(y_p, u64(idx))
+        let b: f32 = gpu_load_f32(x_p, u64(idx))
+        _ = gpu_store_f32(y_p, u64(idx), a + b)
+    }
+    0
+
+// 4. PTX `sm_80` Offset Vector Add: y[i] += x[x_off + i] (QKV bias & offset residual)
+fn ptxe_vec_add_off(y_p: u64, x_p: u64, n: u32, x_off: u32) with GPU(ptx, sm_80) -> u32 =
+    let idx: u32 = gpu_global_id_x()
+    if idx < n {
+        let a: f32 = gpu_load_f32(y_p, u64(idx))
+        let b: f32 = gpu_load_f32(x_p, u64(x_off) + u64(idx))
+        _ = gpu_store_f32(y_p, u64(idx), a + b)
+    }
+    0
+
+// 5. PTX `sm_80` GGUF Q8_0 Token Embedding Lookup on GPU (CUDA Graph friendly via tok_p!)
+fn ptxe_embed_q8_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u64, tok_idx: u32) with GPU(ptx, sm_80) -> u32 =
+    let gid: u32 = gpu_global_id_x()
+    if gid < dim {
+        let tok: u64 = u64(ptr_read_u32(tok_p + (u64(tok_idx) << 2)))
+        let nb: u64 = u64(dim >> 5)
+        let blk: u64 = u64(gid >> 5)
+        let lane: u64 = u64(gid & 31)
+        let boff: u64 = w_byte_off + (tok * nb + blk) * 34
+        let h16: u32 = u32(ptr_read_u16(w_p + boff))
+        let d_sc: f32 = gpu_f16_to_f32(h16)
+        let qb: u32 = u32(ptr_read_u8(w_p + boff + 2 + lane))
+        let qf: f32 = gpu_i32_to_f32(i32((qb ^ 128) - 128))
+        _ = gpu_store_f32(out_p, u64(gid), qf * d_sc)
+    }
+    0
+
+// 6. PTX `sm_80` GGUF Q4_0 Token Embedding Lookup on GPU (CUDA Graph friendly via tok_p!)
+fn ptxe_embed_q4_0(out_p: u64, w_p: u64, tok_p: u64, dim: u32, w_byte_off: u64, tok_idx: u32) with GPU(ptx, sm_80) -> u32 =
+    let gid: u32 = gpu_global_id_x()
+    if gid < dim {
+        let tok: u64 = u64(ptr_read_u32(tok_p + (u64(tok_idx) << 2)))
+        let nb: u64 = u64(dim >> 5)
+        let blk: u64 = u64(gid >> 5)
+        let lane: u32 = gid & 31
+        let boff: u64 = w_byte_off + (tok * nb + blk) * 18
+        let h16: u32 = u32(ptr_read_u16(w_p + boff))
+        let d_sc: f32 = gpu_f16_to_f32(h16)
+        let bv: u32 = u32(ptr_read_u8(w_p + boff + 2 + u64(lane & 15)))
+        let nib: u32 = if (lane & 16) == 0 { bv & 15 } else { (bv >> 4) & 15 }
+        let qf: f32 = gpu_i32_to_f32(i32(nib) - 8)
+        _ = gpu_store_f32(out_p, u64(gid), qf * d_sc)
+    }
+    0
+
+// 7. PTX `sm_80` GGUF Q8_0 (34B / 32) GEMV (1 CTA / output row, warp-shfl + SLM)
+fn ptxe_q8_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u64) with GPU(ptx, sm_80) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let acc: f32 = 0.0
+    let b: u32 = tid
+    loop {
+        if b >= nb { break }
+        let boff: u64 = w_byte_off + (u64(row) * u64(nb) + u64(b)) * 34
+        let d_sc: f32 = gpu_f16_to_f32(u32(ptr_read_u16(w_p + boff)))
+        let xb: u64 = u64(b) << 5
+        let bs: f32 = 0.0
+        let k: u32 = 0
+        loop {
+            if k >= 32 { break }
+            let qb: u32 = u32(ptr_read_u8(w_p + boff + 2 + u64(k)))
+            let qf: f32 = gpu_i32_to_f32(i32((qb ^ 128) - 128))
+            bs = gpu_fma_f32(qf, gpu_load_f32(x_p, xb + u64(k)), bs)
+            k = k + 1
+        }
+        acc = gpu_fma_f32(d_sc, bs, acc)
+        b = b + ntid
+    }
+    acc = acc + gpu_shfl_bfly_f32(acc, 16)
+    acc = acc + gpu_shfl_bfly_f32(acc, 8)
+    acc = acc + gpu_shfl_bfly_f32(acc, 4)
+    acc = acc + gpu_shfl_bfly_f32(acc, 2)
+    acc = acc + gpu_shfl_bfly_f32(acc, 1)
+    if gpu_lane_id() == 0 {
+        _ = gpu_smem_store_f32(gpu_warp_id(), acc)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let n_warps: u32 = ntid >> 5
+        let total: f32 = 0.0
+        let wi: u32 = 0
+        loop {
+            if wi >= n_warps { break }
+            total = total + gpu_smem_load_f32(wi)
+            wi = wi + 1
+        }
+        _ = gpu_store_f32(y_p, u64(row), total)
+    }
+    0
+
+// 8. PTX `sm_80` GGUF Q4_0 (18B / 32) GEMV (1 CTA / output row, warp-shfl + SLM)
+fn ptxe_q4_0_gemv(y_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u64) with GPU(ptx, sm_80) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let acc: f32 = 0.0
+    let b: u32 = tid
+    loop {
+        if b >= nb { break }
+        let boff: u64 = w_byte_off + (u64(row) * u64(nb) + u64(b)) * 18
+        let d_sc: f32 = gpu_f16_to_f32(u32(ptr_read_u16(w_p + boff)))
+        let xb: u64 = u64(b) << 5
+        let bs: f32 = 0.0
+        let k: u32 = 0
+        loop {
+            if k >= 16 { break }
+            let bv: u32 = u32(ptr_read_u8(w_p + boff + 2 + u64(k)))
+            let qlo: f32 = gpu_i32_to_f32(i32(bv & 15) - 8)
+            let qhi: f32 = gpu_i32_to_f32(i32((bv >> 4) & 15) - 8)
+            bs = gpu_fma_f32(qlo, gpu_load_f32(x_p, xb + u64(k)), bs)
+            bs = gpu_fma_f32(qhi, gpu_load_f32(x_p, xb + 16 + u64(k)), bs)
+            k = k + 1
+        }
+        acc = gpu_fma_f32(d_sc, bs, acc)
+        b = b + ntid
+    }
+    acc = acc + gpu_shfl_bfly_f32(acc, 16)
+    acc = acc + gpu_shfl_bfly_f32(acc, 8)
+    acc = acc + gpu_shfl_bfly_f32(acc, 4)
+    acc = acc + gpu_shfl_bfly_f32(acc, 2)
+    acc = acc + gpu_shfl_bfly_f32(acc, 1)
+    if gpu_lane_id() == 0 {
+        _ = gpu_smem_store_f32(gpu_warp_id(), acc)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let n_warps: u32 = ntid >> 5
+        let total: f32 = 0.0
+        let wi: u32 = 0
+        loop {
+            if wi >= n_warps { break }
+            total = total + gpu_smem_load_f32(wi)
+            wi = wi + 1
+        }
+        _ = gpu_store_f32(y_p, u64(row), total)
+    }
+    0
+
+// 9. PTX `sm_80` GGUF Q4_K (144B / 256) GEMV (1 CTA / output row, warp-shfl + SLM)
+fn ptxe_q4_k_gemv(y_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u64) with GPU(ptx, sm_80) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let total_subs: u32 = n_sb << 3
+    let acc: f32 = 0.0
+    let sub: u32 = tid
+    loop {
+        if sub >= total_subs { break }
+        let sb: u32 = sub >> 3
+        let sb_idx: u32 = sub & 7
+        let c: u32 = sb_idx >> 1
+        let hi: u32 = sb_idx & 1
+        let boff: u64 = w_byte_off + (u64(row) * u64(n_sb) + u64(sb)) * 144
+        let d_sc: f32 = gpu_f16_to_f32(u32(ptr_read_u16(w_p + boff)))
+        let dmin_sc: f32 = gpu_f16_to_f32(u32(ptr_read_u16(w_p + boff + 2)))
+        let j: u32 = sb_idx & 3
+        let b0: u32 = u32(ptr_read_u8(w_p + boff + 4 + u64(j)))
+        let b1: u32 = u32(ptr_read_u8(w_p + boff + 8 + u64(j)))
+        let b2: u32 = u32(ptr_read_u8(w_p + boff + 12 + u64(j)))
+        let sc_u: u32 = if sb_idx < 4 { b0 & 63 } else { (b2 & 15) | ((b0 >> 6) << 4) }
+        let mn_u: u32 = if sb_idx < 4 { b1 & 63 } else { (b2 >> 4) | ((b1 >> 6) << 4) }
+        let d_eff: f32 = d_sc * gpu_i32_to_f32(i32(sc_u))
+        let m_eff: f32 = dmin_sc * gpu_i32_to_f32(i32(mn_u))
+        let pqs: u64 = w_p + boff + 16 + u64(c << 5)
+        let xb: u64 = (u64(sb) << 8) + (u64(sb_idx) << 5)
+        let sq: f32 = 0.0
+        let sx: f32 = 0.0
+        let l: u32 = 0
+        loop {
+            if l >= 32 { break }
+            let qb: u32 = u32(ptr_read_u8(pqs + u64(l)))
+            let qn: u32 = if hi == 0 { qb & 15 } else { (qb >> 4) & 15 }
+            let xv: f32 = gpu_load_f32(x_p, xb + u64(l))
+            sq = gpu_fma_f32(gpu_i32_to_f32(i32(qn)), xv, sq)
+            sx = sx + xv
+            l = l + 1
+        }
+        acc = acc + (d_eff * sq - m_eff * sx)
+        sub = sub + ntid
+    }
+    acc = acc + gpu_shfl_bfly_f32(acc, 16)
+    acc = acc + gpu_shfl_bfly_f32(acc, 8)
+    acc = acc + gpu_shfl_bfly_f32(acc, 4)
+    acc = acc + gpu_shfl_bfly_f32(acc, 2)
+    acc = acc + gpu_shfl_bfly_f32(acc, 1)
+    if gpu_lane_id() == 0 {
+        _ = gpu_smem_store_f32(gpu_warp_id(), acc)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let n_warps: u32 = ntid >> 5
+        let total: f32 = 0.0
+        let wi: u32 = 0
+        loop {
+            if wi >= n_warps { break }
+            total = total + gpu_smem_load_f32(wi)
+            wi = wi + 1
+        }
+        _ = gpu_store_f32(y_p, u64(row), total)
+    }
+    0
+
+// 10. PTX `sm_80` GGUF Q6_K (210B / 256) GEMV (1 CTA / output row, warp-shfl + SLM)
+fn ptxe_q6_k_gemv(y_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u64) with GPU(ptx, sm_80) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let total_elems: u32 = n_sb << 8
+    let acc: f32 = 0.0
+    let idx: u32 = tid
+    loop {
+        if idx >= total_elems { break }
+        let sb: u32 = idx >> 8
+        let rem: u32 = idx & 255
+        let half_i: u32 = rem >> 7
+        let hi_nib: u32 = (rem >> 6) & 1
+        let blk32: u32 = (rem >> 5) & 1
+        let l: u32 = rem & 31
+        let boff: u64 = w_byte_off + (u64(row) * u64(n_sb) + u64(sb)) * 210
+        let d_sc: f32 = gpu_f16_to_f32(u32(ptr_read_u16(w_p + boff + 208)))
+        let b_ql: u32 = u32(ptr_read_u8(w_p + boff + u64((half_i << 6) + (blk32 << 5) + l)))
+        let ql_nib: u32 = if hi_nib == 0 { b_ql & 15 } else { (b_ql >> 4) & 15 }
+        let b_qh: u32 = u32(ptr_read_u8(w_p + boff + 128 + u64((half_i << 5) + l)))
+        let qh_shift: u32 = (hi_nib << 2) + (blk32 << 1)
+        let qh_2b: u32 = (b_qh >> qh_shift) & 3
+        let sc_idx: u32 = (half_i << 3) + (hi_nib << 2) + (blk32 << 1) + (l >> 4)
+        let b_sc: u32 = u32(ptr_read_u8(w_p + boff + 192 + u64(sc_idx)))
+        let fsc: f32 = gpu_i32_to_f32(i32((b_sc ^ 128) - 128))
+        let qv: f32 = gpu_i32_to_f32(i32(ql_nib | (qh_2b << 4)) - 32)
+        acc = gpu_fma_f32(d_sc * fsc * qv, gpu_load_f32(x_p, u64(idx)), acc)
+        idx = idx + ntid
+    }
+    acc = acc + gpu_shfl_bfly_f32(acc, 16)
+    acc = acc + gpu_shfl_bfly_f32(acc, 8)
+    acc = acc + gpu_shfl_bfly_f32(acc, 4)
+    acc = acc + gpu_shfl_bfly_f32(acc, 2)
+    acc = acc + gpu_shfl_bfly_f32(acc, 1)
+    if gpu_lane_id() == 0 {
+        _ = gpu_smem_store_f32(gpu_warp_id(), acc)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let n_warps: u32 = ntid >> 5
+        let total: f32 = 0.0
+        let wi: u32 = 0
+        loop {
+            if wi >= n_warps { break }
+            total = total + gpu_smem_load_f32(wi)
+            wi = wi + 1
+        }
+        _ = gpu_store_f32(y_p, u64(row), total)
+    }
+    0
+
+// 11. PTX `sm_80` GGUF F16 (2B / elem) GEMV (1 CTA / output row, warp-shfl + SLM)
+fn ptxe_f16_gemv(y_p: u64, w_p: u64, x_p: u64, k_dim: u32, w_byte_off: u64) with GPU(ptx, sm_80) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let row_base: u64 = w_byte_off + (u64(row) * u64(k_dim) << 1)
+    let acc: f32 = 0.0
+    let j: u32 = tid
+    loop {
+        if j >= k_dim { break }
+        let wv: f32 = gpu_f16_to_f32(u32(ptr_read_u16(w_p + row_base + (u64(j) << 1))))
+        acc = gpu_fma_f32(wv, gpu_load_f32(x_p, u64(j)), acc)
+        j = j + ntid
+    }
+    acc = acc + gpu_shfl_bfly_f32(acc, 16)
+    acc = acc + gpu_shfl_bfly_f32(acc, 8)
+    acc = acc + gpu_shfl_bfly_f32(acc, 4)
+    acc = acc + gpu_shfl_bfly_f32(acc, 2)
+    acc = acc + gpu_shfl_bfly_f32(acc, 1)
+    if gpu_lane_id() == 0 {
+        _ = gpu_smem_store_f32(gpu_warp_id(), acc)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let n_warps: u32 = ntid >> 5
+        let total: f32 = 0.0
+        let wi: u32 = 0
+        loop {
+            if wi >= n_warps { break }
+            total = total + gpu_smem_load_f32(wi)
+            wi = wi + 1
+        }
+        _ = gpu_store_f32(y_p, u64(row), total)
+    }
+    0
+
+// 12. PTX `sm_80` GGUF IQ4_XS (136B / 256) GEMV (1 CTA / output row, kvalues_iq4nl in SLM)
+fn ptxe_iq4_xs_gemv(y_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u64) with GPU(ptx, sm_80) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+
+    // Populate exact kvalues_iq4nl[0..15] in smem[64..79]
+    if tid < 16 {
+        let grp: u32 = tid >> 2
+        let lw: u32 =
+            if grp == 0 { 0x3F2D1801 }
+            else if grp == 1 { 0x766A5D4F }
+            else if grp == 2 { 0xA6998D81 }
+            else { 0xF1D9C5B5 }
+        let uval: u32 = (lw >> ((tid & 3) << 3)) & 255
+        _ = gpu_smem_store_f32(64 + tid, gpu_i32_to_f32(i32(uval) - 128))
+    }
+    _ = gpu_bar_sync()
+
+    let total_subs: u32 = n_sb << 3
+    let acc: f32 = 0.0
+    let sub: u32 = tid
+    loop {
+        if sub >= total_subs { break }
+        let sb: u32 = sub >> 3
+        let ib: u32 = sub & 7
+        let boff: u64 = w_byte_off + (u64(row) * u64(n_sb) + u64(sb)) * 136
+        let d_sc: f32 = gpu_f16_to_f32(u32(ptr_read_u16(w_p + boff)))
+        let sh: u32 = u32(ptr_read_u16(w_p + boff + 2))
+        let sl_b: u32 = u32(ptr_read_u8(w_p + boff + 4 + u64(ib >> 1)))
+        let sl_nib: u32 = if (ib & 1) == 0 { sl_b & 15 } else { (sl_b >> 4) & 15 }
+        let ls: u32 = sl_nib | (((sh >> (ib << 1)) & 3) << 4)
+        let dl: f32 = d_sc * gpu_i32_to_f32(i32(ls) - 32)
+        let pq: u64 = w_p + boff + 8 + u64(ib << 4)
+        let xb: u64 = (u64(sb) << 8) + (u64(ib) << 5)
+        let bs: f32 = 0.0
+        let j: u32 = 0
+        loop {
+            if j >= 16 { break }
+            let bv: u32 = u32(ptr_read_u8(pq + u64(j)))
+            let qlo: f32 = gpu_smem_load_f32(64 + (bv & 15))
+            let qhi: f32 = gpu_smem_load_f32(64 + ((bv >> 4) & 15))
+            bs = gpu_fma_f32(qlo, gpu_load_f32(x_p, xb + u64(j)), bs)
+            bs = gpu_fma_f32(qhi, gpu_load_f32(x_p, xb + 16 + u64(j)), bs)
+            j = j + 1
+        }
+        acc = gpu_fma_f32(dl, bs, acc)
+        sub = sub + ntid
+    }
+    acc = acc + gpu_shfl_bfly_f32(acc, 16)
+    acc = acc + gpu_shfl_bfly_f32(acc, 8)
+    acc = acc + gpu_shfl_bfly_f32(acc, 4)
+    acc = acc + gpu_shfl_bfly_f32(acc, 2)
+    acc = acc + gpu_shfl_bfly_f32(acc, 1)
+    if gpu_lane_id() == 0 {
+        _ = gpu_smem_store_f32(gpu_warp_id(), acc)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let n_warps: u32 = ntid >> 5
+        let total: f32 = 0.0
+        let wi: u32 = 0
+        loop {
+            if wi >= n_warps { break }
+            total = total + gpu_smem_load_f32(wi)
+            wi = wi + 1
+        }
+        _ = gpu_store_f32(y_p, u64(row), total)
+    }
+    0
+
+// 13. PTX `sm_80` Layer-Offset PagedKV Scatter (scatters K & V in 1 launch, block_size=16)
+//     Grid: ((hd + bx - 1) / bx, n_kv, 1)
+fn ptxe_kv_scatter(
+    k_cache_p: u64, v_cache_p: u64, k_in_p: u64, v_in_p: u64,
+    blktbl_p: u64, pos: u32, hd: u32, n_kv: u32, lay_off: u64
+) with GPU(ptx, sm_80) -> u32 =
+    let d: u32 = gpu_global_id_x()
+    if d < hd {
+        let kvh: u32 = gpu_ctaid_y()
+        let lblk: u32 = pos >> 4
+        let slot: u32 = pos & 15
+        let pblk: u32 = ptr_read_u32(blktbl_p + (u64(lblk) << 2))
+        let src: u64 = u64(kvh) * u64(hd) + u64(d)
+        let dst: u64 = lay_off + (u64(((pblk * n_kv + kvh) << 4) + slot)) * u64(hd) + u64(d)
+        _ = gpu_store_f32(k_cache_p, dst, gpu_load_f32(k_in_p, src))
+        _ = gpu_store_f32(v_cache_p, dst, gpu_load_f32(v_in_p, src))
+    }
+    0
+
+// 14. PTX `sm_80` Online-Softmax GQA Flash PagedAttention (1 CTA per Q-head!)
+//     Streams over PagedKV blocks (block_size=16) with running (m_i, l_i, O_acc) in SLM:
+//       smem[0..255]   = Q[h, 0..hd)
+//       smem[256..511] = O[h, 0..hd) accumulator
+//       smem[512..543] = warp dot-product reduction scratch
+//     Supports head_dim <= 256, arbitrary seq_len, exact causal GQA!
+//     Grid: (n_heads, 1, 1), Block: (128, 1, 1) (or any power-of-2 multiple of 32)
+fn ptxe_flash_paged_attention(
+    out_p: u64, q_p: u64, k_cache_p: u64, v_cache_p: u64, blktbl_p: u64,
+    n_heads: u32, n_kv: u32, hd: u32, seq_len: u32, inv_sd: f32, lay_off: u64
+) with GPU(ptx, sm_80) -> u32 =
+    let h: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let n_warps: u32 = ntid >> 5
+    let lane: u32 = gpu_lane_id()
+    let warp: u32 = gpu_warp_id()
+    let gqa_grp: u32 = n_heads / n_kv
+    let kv_h: u32 = h / gqa_grp
+    let q_base: u64 = u64(h) * u64(hd)
+
+    // Load Q[h, 0..hd) into smem[0..hd) and zero O accumulator in smem[256..256+hd)
+    let d: u32 = tid
+    loop {
+        if d >= hd { break }
+        _ = gpu_smem_store_f32(d, gpu_load_f32(q_p, q_base + u64(d)))
+        _ = gpu_smem_store_f32(256 + d, 0.0)
+        d = d + ntid
+    }
+    _ = gpu_bar_sync()
+
+    let m_i: f32 = bits_to_f32(0xFF7FFFFF)
+    let l_i: f32 = 0.0
+    let t: u32 = 0
+    loop {
+        if t >= seq_len { break }
+        let lblk: u32 = t >> 4
+        let slot: u32 = t & 15
+        let pblk: u32 = ptr_read_u32(blktbl_p + (u64(lblk) << 2))
+        let kv_base: u64 = lay_off + u64(((pblk * n_kv + kv_h) << 4) + slot) * u64(hd)
+
+        // Cooperative Q . K[t] dot product
+        let dot: f32 = 0.0
+        d = tid
+        loop {
+            if d >= hd { break }
+            dot = gpu_fma_f32(gpu_smem_load_f32(d), gpu_load_f32(k_cache_p, kv_base + u64(d)), dot)
+            d = d + ntid
+        }
+        dot = dot + gpu_shfl_bfly_f32(dot, 16)
+        dot = dot + gpu_shfl_bfly_f32(dot, 8)
+        dot = dot + gpu_shfl_bfly_f32(dot, 4)
+        dot = dot + gpu_shfl_bfly_f32(dot, 2)
+        dot = dot + gpu_shfl_bfly_f32(dot, 1)
+        if lane == 0 {
+            _ = gpu_smem_store_f32(512 + warp, dot)
+        }
+        _ = gpu_bar_sync()
+        let qk: f32 = 0.0
+        let wi: u32 = 0
+        loop {
+            if wi >= n_warps { break }
+            qk = qk + gpu_smem_load_f32(512 + wi)
+            wi = wi + 1
+        }
+
+        // Online softmax update: (m_i, l_i, O_acc)
+        let score: f32 = qk * inv_sd
+        let m_new: f32 = gpu_max_f32(m_i, score)
+        let alpha: f32 = gpu_ex2_f32((m_i - m_new) * 1.44269504)
+        let beta: f32 = gpu_ex2_f32((score - m_new) * 1.44269504)
+        l_i = gpu_fma_f32(l_i, alpha, beta)
+        m_i = m_new
+
+        // Rescale O_acc and accumulate beta * V[t]
+        d = tid
+        loop {
+            if d >= hd { break }
+            let o_old: f32 = gpu_smem_load_f32(256 + d) * alpha
+            let vv: f32 = gpu_load_f32(v_cache_p, kv_base + u64(d))
+            _ = gpu_smem_store_f32(256 + d, gpu_fma_f32(beta, vv, o_old))
+            d = d + ntid
+        }
+        _ = gpu_bar_sync()
+        t = t + 1
+    }
+
+    // Final normalization: out[h, d] = O_acc[d] / l_i
+    let inv_l: f32 = 1.0 / l_i
+    d = tid
+    loop {
+        if d >= hd { break }
+        _ = gpu_store_f32(out_p, q_base + u64(d), gpu_smem_load_f32(256 + d) * inv_l)
+        d = d + ntid
+    }
+    0
+
+// 15. PTX `sm_80` Parallel Argmax (1 CTA, warp-shfl + SLM -> GPU-side greedy decode!)
+//     Writes winning token u32 to out_idx_p[0] and max logit f32 to out_val_p[0].
+fn ptxe_argmax(out_idx_p: u64, out_val_p: u64, x_p: u64, n: u32) with GPU(ptx, sm_80) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let best_v: f32 = bits_to_f32(0xFF800000)
+    let best_i: u32 = 0xFFFFFFFF
+    let i: u32 = tid
+    loop {
+        if i >= n { break }
+        let xv: f32 = gpu_load_f32(x_p, u64(i))
+        if best_i == 0xFFFFFFFF or xv > best_v {
+            best_v = xv
+            best_i = i
+        }
+        i = i + ntid
+    }
+    // Warp butterfly argmax reduction
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        let ov: f32 = gpu_shfl_bfly_f32(best_v, d)
+        let oi: u32 = gpu_shfl_bfly_u32(best_i, d)
+        if oi != 0xFFFFFFFF {
+            if best_i == 0xFFFFFFFF or ov > best_v or (ov == best_v and oi < best_i) {
+                best_v = ov
+                best_i = oi
+            }
+        }
+        d = d >> 1
+    }
+    let lane: u32 = gpu_lane_id()
+    let warp: u32 = gpu_warp_id()
+    if lane == 0 {
+        _ = gpu_smem_store_f32(warp, best_v)
+        _ = gpu_smem_store_u32(64 + warp, best_i)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let n_warps: u32 = ntid >> 5
+        let fv: f32 = gpu_smem_load_f32(0)
+        let fi: u32 = gpu_smem_load_u32(64)
+        let wi: u32 = 1
+        loop {
+            if wi >= n_warps { break }
+            let wv: f32 = gpu_smem_load_f32(wi)
+            let widx: u32 = gpu_smem_load_u32(64 + wi)
+            if widx != 0xFFFFFFFF {
+                if fi == 0xFFFFFFFF or wv > fv or (wv == fv and widx < fi) {
+                    fv = wv
+                    fi = widx
+                }
+            }
+            wi = wi + 1
+        }
+        _ = ptr_write_u32(out_idx_p, u64(fi))
+        _ = gpu_store_f32(out_val_p, 0, fv)
+    }
+    0
+
+// ===========================================================================
+// PART 3: Host Blob Registry & Staging Accessors (`gke_*` — Zero Collisions)
+// ===========================================================================
+
+state gke_spv_aligned: [u32; 16384].align(64)
+
+fn gke_vk_count() -> u32 = 6
+
+fn gke_vk_blob_ptr(kind: u32) cap(io) -> u64 =
+    if kind == 0 { @gpu_blob(vke_q4_k_gemv) }
+    else if kind == 1 { @gpu_blob(vke_f16_gemv) }
+    else if kind == 2 { @gpu_blob(vke_bf16_gemv) }
+    else if kind == 3 { @gpu_blob(vke_iq4_xs_gemv) }
+    else if kind == 4 { @gpu_blob(vke_q4_0_gemm4) }
+    else if kind == 5 { @gpu_blob(vke_argmax) }
+    else { 0 }
+
+fn gke_vk_blob_len(kind: u32) cap(io) -> u64 =
+    if kind == 0 { @gpu_blob_len(vke_q4_k_gemv) }
+    else if kind == 1 { @gpu_blob_len(vke_f16_gemv) }
+    else if kind == 2 { @gpu_blob_len(vke_bf16_gemv) }
+    else if kind == 3 { @gpu_blob_len(vke_iq4_xs_gemv) }
+    else if kind == 4 { @gpu_blob_len(vke_q4_0_gemm4) }
+    else if kind == 5 { @gpu_blob_len(vke_argmax) }
+    else { 0 }
+
+fn gke_vk_name(kind: u32) cap(io) -> u64 =
+    if kind == 0 { "vke_q4_k_gemv" }
+    else if kind == 1 { "vke_f16_gemv" }
+    else if kind == 2 { "vke_bf16_gemv" }
+    else if kind == 3 { "vke_iq4_xs_gemv" }
+    else if kind == 4 { "vke_q4_0_gemm4" }
+    else if kind == 5 { "vke_argmax" }
+    else { "" }
+
+fn gke_vk_total_bytes() cap(io) -> u64 =
+    gke_vk_blob_len(0) + gke_vk_blob_len(1) + gke_vk_blob_len(2) +
+    gke_vk_blob_len(3) + gke_vk_blob_len(4) + gke_vk_blob_len(5)
+
+// Copy `.rodata` SPIR-V blob into 4B-aligned `gke_spv_aligned` & verify Khronos SPIR-V 1.3 magic
+fn gke_vk_stage_aligned(kind: u32) cap(io) -> (u64, u64) =
+    let p: u64 = gke_vk_blob_ptr(kind)
+    let n: u64 = gke_vk_blob_len(kind)
+    if p == 0 or n < 20 or (n & 3) != 0 { return (0, 0) }
+    let nw: u64 = n >> 2
+    if nw > 16384 { return (0, 0) }
+    let wi: u64 = 0
+    loop {
+        if wi >= nw { break }
+        let b0: u32 = u32(ptr_read_u8(p + (wi << 2) + 0))
+        let b1: u32 = u32(ptr_read_u8(p + (wi << 2) + 1))
+        let b2: u32 = u32(ptr_read_u8(p + (wi << 2) + 2))
+        let b3: u32 = u32(ptr_read_u8(p + (wi << 2) + 3))
+        gke_spv_aligned[wi] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        wi = wi + 1
+    }
+    if gke_spv_aligned[0] != 0x07230203 or gke_spv_aligned[1] != 0x00010300 {
+        return (0, 0)
+    }
+    (ptr_of(gke_spv_aligned), n)
+
+fn gke_ptx_count() -> u32 = 16
+
+fn gke_ptx_blob_ptr(idx: u32) cap(io) -> u64 =
+    if idx == 0  { @gpu_blob(ptxe_rmsnorm) }
+    else if idx == 1  { @gpu_blob(ptxe_swiglu) }
+    else if idx == 2  { @gpu_blob(ptxe_rope) }
+    else if idx == 3  { @gpu_blob(ptxe_residual_add) }
+    else if idx == 4  { @gpu_blob(ptxe_vec_add_off) }
+    else if idx == 5  { @gpu_blob(ptxe_embed_q8_0) }
+    else if idx == 6  { @gpu_blob(ptxe_embed_q4_0) }
+    else if idx == 7  { @gpu_blob(ptxe_q8_0_gemv) }
+    else if idx == 8  { @gpu_blob(ptxe_q4_0_gemv) }
+    else if idx == 9  { @gpu_blob(ptxe_q4_k_gemv) }
+    else if idx == 10 { @gpu_blob(ptxe_q6_k_gemv) }
+    else if idx == 11 { @gpu_blob(ptxe_f16_gemv) }
+    else if idx == 12 { @gpu_blob(ptxe_iq4_xs_gemv) }
+    else if idx == 13 { @gpu_blob(ptxe_kv_scatter) }
+    else if idx == 14 { @gpu_blob(ptxe_flash_paged_attention) }
+    else if idx == 15 { @gpu_blob(ptxe_argmax) }
+    else { 0 }
+
+fn gke_ptx_blob_len(idx: u32) cap(io) -> u64 =
+    if idx == 0  { @gpu_blob_len(ptxe_rmsnorm) }
+    else if idx == 1  { @gpu_blob_len(ptxe_swiglu) }
+    else if idx == 2  { @gpu_blob_len(ptxe_rope) }
+    else if idx == 3  { @gpu_blob_len(ptxe_residual_add) }
+    else if idx == 4  { @gpu_blob_len(ptxe_vec_add_off) }
+    else if idx == 5  { @gpu_blob_len(ptxe_embed_q8_0) }
+    else if idx == 6  { @gpu_blob_len(ptxe_embed_q4_0) }
+    else if idx == 7  { @gpu_blob_len(ptxe_q8_0_gemv) }
+    else if idx == 8  { @gpu_blob_len(ptxe_q4_0_gemv) }
+    else if idx == 9  { @gpu_blob_len(ptxe_q4_k_gemv) }
+    else if idx == 10 { @gpu_blob_len(ptxe_q6_k_gemv) }
+    else if idx == 11 { @gpu_blob_len(ptxe_f16_gemv) }
+    else if idx == 12 { @gpu_blob_len(ptxe_iq4_xs_gemv) }
+    else if idx == 13 { @gpu_blob_len(ptxe_kv_scatter) }
+    else if idx == 14 { @gpu_blob_len(ptxe_flash_paged_attention) }
+    else if idx == 15 { @gpu_blob_len(ptxe_argmax) }
+    else { 0 }
+
+fn gke_ptx_name(idx: u32) cap(io) -> u64 =
+    if idx == 0  { "ptxe_rmsnorm" }
+    else if idx == 1  { "ptxe_swiglu" }
+    else if idx == 2  { "ptxe_rope" }
+    else if idx == 3  { "ptxe_residual_add" }
+    else if idx == 4  { "ptxe_vec_add_off" }
+    else if idx == 5  { "ptxe_embed_q8_0" }
+    else if idx == 6  { "ptxe_embed_q4_0" }
+    else if idx == 7  { "ptxe_q8_0_gemv" }
+    else if idx == 8  { "ptxe_q4_0_gemv" }
+    else if idx == 9  { "ptxe_q4_k_gemv" }
+    else if idx == 10 { "ptxe_q6_k_gemv" }
+    else if idx == 11 { "ptxe_f16_gemv" }
+    else if idx == 12 { "ptxe_iq4_xs_gemv" }
+    else if idx == 13 { "ptxe_kv_scatter" }
+    else if idx == 14 { "ptxe_flash_paged_attention" }
+    else if idx == 15 { "ptxe_argmax" }
+    else { "" }
+
+fn gke_ptx_total_bytes() cap(io) -> u64 =
+    let tot: u64 = 0
+    let i: u32 = 0
+    loop {
+        if i >= 16 { break }
+        tot = tot + gke_ptx_blob_len(i)
+        i = i + 1
+    }
+    tot

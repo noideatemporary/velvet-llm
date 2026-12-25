@@ -11,7 +11,7 @@ state io_digits:  [u8; 32].align(64)
 
 // Monotonic clock in nanoseconds via Linux clock_gettime(CLOCK_MONOTONIC=1).
 fn now_ns() with Inline cap(io) -> u64 =
-    buf ts: [u64; 2]
+    let ts: [u64; 2]
     let p: u64 = ptr_of(ts)
     if sys_syscall(228, 1, p) < 0 { return 0 }
     let sec: u64 = ptr_read_u64(p)
@@ -144,3 +144,170 @@ fn mix_u64(x: u64) with Inline -> u64 =
     h = (h ^ (h >> 27)) * 0x94d049bb133111eb
     h = h ^ (h >> 31)
     if h == 0 { 1 } else { u64(h) }
+
+// ---------------------------------------------------------------------------
+// Runtime Linux /proc CPU Feature Detection & Live RSS/HWM Memory Telemetry
+// ---------------------------------------------------------------------------
+
+const IO_PROC_CPUINFO: [u8] = "/proc/cpuinfo\u0000"
+const IO_PROC_STATUS:  [u8] = "/proc/self/status\u0000"
+const IO_K_FLAGS:      [u8] = "flags"
+const IO_K_AVX_VNNI:   [u8] = "avx_vnni"
+const IO_K_VMRSS:      [u8] = "VmRSS:"
+const IO_K_VMHWM:      [u8] = "VmHWM:"
+
+state io_avx_vnni_val:    [u64; 1].align(64)
+state io_avx_vnni_inited: [u64; 1].align(64)
+
+// Detect x86-64 AVX-VNNI support at runtime by reading `/proc/cpuinfo` via
+// `openat(AT_FDCWD, ...)` and searching the `flags` line for exact token `avx_vnni`.
+// Returns 1 if supported, 0 otherwise (safe on Haswell+, AMD Zen 1/2/3/4/5).
+fn io_cpu_has_avx_vnni() cap(io) -> u64 =
+    let fd: i64 = sys_open_file(ptr_of(IO_PROC_CPUINFO), 0, 0)
+    if fd < 0 { return 0 }
+    let buf: [u8; 4096]
+    let bp: u64 = ptr_of(buf)
+    let st: u64 = 0         // 0=line start, 1=after "flags" before ':', 2=flags tokens, 3=skip line
+    let line_col: u64 = 0
+    let tok_pos: u64 = 0
+    let tok_ok: u64 = 1
+    let total_read: u64 = 0
+    loop {
+        if total_read >= 16384 { break }
+        let nr: i64 = sys_read_buf(fd, bp, 0, 4096)
+        if nr <= 0 { break }
+        let n: u64 = u64(nr)
+        total_read = total_read + n
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let b: u8 = u8(ptr_read_u8(bp + i))
+            if st == 0 {
+                if b == 10 {
+                    line_col = 0
+                } else if line_col < 5 {
+                    if b == IO_K_FLAGS[line_col] {
+                        line_col = line_col + 1
+                    } else {
+                        st = 3
+                    }
+                } else {
+                    if b == 58 {
+                        st = 2; tok_pos = 0; tok_ok = 1
+                    } else if b == 32 or b == 9 {
+                        st = 1
+                    } else {
+                        st = 3
+                    }
+                }
+            } else if st == 1 {
+                if b == 58 {
+                    st = 2; tok_pos = 0; tok_ok = 1
+                } else if b == 10 {
+                    st = 0; line_col = 0
+                } else if b != 32 and b != 9 {
+                    st = 3
+                }
+            } else if st == 2 {
+                if b == 32 or b == 9 or b == 13 or b == 10 {
+                    if tok_ok == 1 and tok_pos == 8 {
+                        _ = sys_close(fd)
+                        return 1
+                    }
+                    tok_pos = 0
+                    tok_ok = 1
+                    if b == 10 {
+                        _ = sys_close(fd)
+                        return 0
+                    }
+                } else {
+                    if tok_ok == 1 and tok_pos < 8 and b == IO_K_AVX_VNNI[tok_pos] {
+                        tok_pos = tok_pos + 1
+                    } else {
+                        tok_ok = 0
+                        tok_pos = tok_pos + 1
+                    }
+                }
+            } else {
+                if b == 10 {
+                    st = 0; line_col = 0
+                }
+            }
+            i = i + 1
+        }
+    }
+    _ = sys_close(fd)
+    if st == 2 and tok_ok == 1 and tok_pos == 8 { return 1 }
+    0
+
+fn io_cpu_get_avx_vnni() cap(io) -> u64 =
+    if io_avx_vnni_inited[0] == 0 {
+        io_avx_vnni_val[0] = io_cpu_has_avx_vnni()
+        io_avx_vnni_inited[0] = 1
+    }
+    io_avx_vnni_val[0]
+
+fn io_cpu_set_avx_vnni(v: u64) cap(io) -> u64 =
+    let flag: u64 = if v != 0 { 1 } else { 0 }
+    io_avx_vnni_val[0] = flag
+    io_avx_vnni_inited[0] = 1
+    flag
+
+// Read live process VmRSS and VmHWM from `/proc/self/status` in exact bytes (kB * 1024).
+// Writes values to `out_rss_ptr` and `out_hwm_ptr` (when non-zero). Returns 1 on success, 0 on error.
+fn io_read_proc_mem_bytes(out_rss_ptr: u64, out_hwm_ptr: u64) cap(io) -> u64 =
+    if out_rss_ptr != 0 { _ = ptr_write_u64(out_rss_ptr, 0) }
+    if out_hwm_ptr != 0 { _ = ptr_write_u64(out_hwm_ptr, 0) }
+    let fd: i64 = sys_open_file(ptr_of(IO_PROC_STATUS), 0, 0)
+    if fd < 0 { return 0 }
+    let buf: [u8; 4096]
+    let bp: u64 = ptr_of(buf)
+    let n: u64 = 0
+    loop {
+        if n >= 4095 { break }
+        let nr: i64 = sys_read_buf(fd, bp, n, 4095 - n)
+        if nr <= 0 { break }
+        n = n + u64(nr)
+    }
+    _ = sys_close(fd)
+    if n == 0 { return 0 }
+    let got_rss: u64 = 0
+    let got_hwm: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i + 6 > n { break }
+        let at_bol: u64 = if i == 0 { 1 } else if u8(ptr_read_u8(bp + i - 1)) == 10 { 1 } else { 0 }
+        if at_bol == 1 {
+            let is_rss: u64 = if got_rss == 0 and mem_eq(bp + i, ptr_of(IO_K_VMRSS), 6) == 1 { 1 } else { 0 }
+            let is_hwm: u64 = if got_hwm == 0 and mem_eq(bp + i, ptr_of(IO_K_VMHWM), 6) == 1 { 1 } else { 0 }
+            if is_rss == 1 or is_hwm == 1 {
+                let j: u64 = i + 6
+                loop {
+                    if j >= n { break }
+                    let ch: u8 = u8(ptr_read_u8(bp + j))
+                    if ch >= 48 and ch <= 57 { break }
+                    if ch == 10 { break }
+                    j = j + 1
+                }
+                let kb: u64 = 0
+                loop {
+                    if j >= n { break }
+                    let ch: u8 = u8(ptr_read_u8(bp + j))
+                    if ch < 48 or ch > 57 { break }
+                    kb = kb * 10 + u64(ch - 48)
+                    j = j + 1
+                }
+                let bytes: u64 = kb * 1024
+                if is_rss == 1 {
+                    if out_rss_ptr != 0 { _ = ptr_write_u64(out_rss_ptr, bytes) }
+                    got_rss = 1
+                } else {
+                    if out_hwm_ptr != 0 { _ = ptr_write_u64(out_hwm_ptr, bytes) }
+                    got_hwm = 1
+                }
+                if got_rss == 1 and got_hwm == 1 { break }
+            }
+        }
+        i = i + 1
+    }
+    if got_rss == 1 or got_hwm == 1 { 1 } else { 0 }

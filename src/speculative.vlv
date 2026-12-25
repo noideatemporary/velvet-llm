@@ -31,52 +31,52 @@
 // ---------------------------------------------------------------------------
 
 modifier SoundSpecRollback() {
-    law zero_when_all_accepted(k: u64 in 1..16):
+    law zero_when_all_accepted(k: u64 in 1..=16):
         proceed(k, k) == 0
-    law full_when_none_accepted(k: u64 in 1..16):
+    law full_when_none_accepted(k: u64 in 1..=16):
         proceed(k, 0) == k
-    law conserves_draft_budget(k: u64 in 1..16, acc: u64 in 0..16)
+    law conserves_draft_budget(k: u64 in 1..=16, acc: u64 in 0..=16)
         requires acc <= k
         : acc + proceed(k, acc) == k
-    witness partial_rollback(k: u64 in 1..16, acc: u64 in 0..16)
+    witness partial_rollback(k: u64 in 1..=16, acc: u64 in 0..=16)
         requires acc < k
         : proceed(k, acc) > 0
-    witness full_accept_zero_rollback(k: u64 in 1..16, acc: u64 in 0..16)
+    witness full_accept_zero_rollback(k: u64 in 1..=16, acc: u64 in 0..=16)
         requires acc == k
         : proceed(k, acc) == 0
 }
 
-fn spec_rollback_count(k: u64 in 1..16, acc: u64 in 0..16) with SoundSpecRollback -> u64
+fn spec_rollback_count(k: u64 in 1..=16, acc: u64 in 0..=16) with SoundSpecRollback -> u64
     requires acc <= k
     ensures result <= k
 =
     k - acc
 
-fn spec_accepted_kv_len(base_len: u64 in 0..8176, acc: u64 in 0..16, k: u64 in 1..16) -> u64
+fn spec_accepted_kv_len(base_len: u64 in 0..=8176, acc: u64 in 0..=16, k: u64 in 1..=16) -> u64
     requires acc <= k
     ensures result >= base_len and result <= base_len + k
 =
     base_len + acc
 
-fn spec_blocks_for_tokens(toks: u64 in 0..8192) -> u64
+fn spec_blocks_for_tokens(toks: u64 in 0..=8192) -> u64
     ensures result <= 512
 =
     if toks == 0 { 0 } else { (toks + 15) / 16 }
 
-fn spec_blocks_to_reclaim(cur_blks: u64 in 0..512, new_blks: u64 in 0..512) -> u64
+fn spec_blocks_to_reclaim(cur_blks: u64 in 0..=512, new_blks: u64 in 0..=512) -> u64
     ensures result <= cur_blks
 =
     if cur_blks > new_blks { cur_blks - new_blks } else { 0 }
 
-law spec_reclaim_exact_remainder(cur_blks: u64 in 0..512, new_blks: u64 in 0..512)
+law spec_reclaim_exact_remainder(cur_blks: u64 in 0..=512, new_blks: u64 in 0..=512)
     requires new_blks <= cur_blks
     : cur_blks - spec_blocks_to_reclaim(cur_blks, new_blks) == new_blks
 
-law spec_kv_len_never_exceeds_verified(base_len: u64 in 0..8176, acc: u64 in 0..16, k: u64 in 1..16)
+law spec_kv_len_never_exceeds_verified(base_len: u64 in 0..=8176, acc: u64 in 0..=16, k: u64 in 1..=16)
     requires acc <= k
     : spec_accepted_kv_len(base_len, acc, k) + spec_rollback_count(k, acc) == base_len + k
 
-law spec_blocks_exact_multiple(b: u64 in 1..512):
+law spec_blocks_exact_multiple(b: u64 in 1..=512):
     spec_blocks_for_tokens(b * 16) == b
 
 law spec_blocks_zero_is_zero():
@@ -318,9 +318,9 @@ fn spec_kv_rollback(seq_id: u64, new_tok_len: u64) cap(io) -> u64 =
 
 // Fast prefill helper for Draft: skips expensive `lm_head` on all chunks (`all_logits = 2`).
 fn spec_prefill_no_logits(seq_id: u64, tok_ptr: u64, total_len: u64) cap(io) -> u64 =
-    buf b_tids: [u32; 16]
-    buf b_sids: [u32; 16]
-    buf b_poss: [u32; 16]
+    let b_tids: [u32; 16]
+    let b_sids: [u32; 16]
+    let b_poss: [u32; 16]
     let max_b: u64 = m_cfg[17]
     let cap_b: u64 = if max_b > 16 { 16 } else { max_b }
     let cur: u64 = 0

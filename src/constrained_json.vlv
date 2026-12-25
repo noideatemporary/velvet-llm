@@ -27,15 +27,15 @@
 // Proves nesting stack depth stays strictly within 0..16 (no overflow/underflow).
 modifier SoundFsmStackBounds() {
     ensures result <= 16
-    law push_never_exceeds_max(depth: u64 in 0..16)
+    law push_never_exceeds_max(depth: u64 in 0..=16)
         requires depth < 16
         : proceed(depth) == depth + 1
-    law push_at_max_saturates(depth: u64 in 0..16)
+    law push_at_max_saturates(depth: u64 in 0..=16)
         requires depth == 16
         : proceed(depth) == 16
-    witness push_from_root(depth: u64 in 0..16):
+    witness push_from_root(depth: u64 in 0..=16):
         proceed(depth) == 1
-    witness push_hits_limit(depth: u64 in 0..16):
+    witness push_hits_limit(depth: u64 in 0..=16):
         proceed(depth) == 16
 }
 
@@ -44,11 +44,11 @@ modifier SoundFsmStackPop() {
     ensures result <= 16
     law pop_at_zero_is_zero():
         proceed(0) == 0
-    law pop_positive_decrements(depth: u64 in 1..16):
+    law pop_positive_decrements(depth: u64 in 1..=16):
         proceed(depth) == depth - 1
-    witness pop_to_root(depth: u64 in 1..16):
+    witness pop_to_root(depth: u64 in 1..=16):
         proceed(depth) == 0
-    witness pop_nested(depth: u64 in 2..16):
+    witness pop_nested(depth: u64 in 2..=16):
         proceed(depth) >= 1
 }
 
@@ -73,27 +73,27 @@ modifier SoundFsmRequiredFields() {
 // Proves FSM phase codes stay within 0..21 and ST_ERROR (21) is absorbing.
 modifier SoundFsmPhaseTransition() {
     ensures result <= 21
-    law error_is_absorbing(next_ok: u64 in 0..21, ok: u64 in 0..1):
+    law error_is_absorbing(next_ok: u64 in 0..=21, ok: u64 in 0..=1):
         proceed(21, next_ok, ok) == 21
-    law failure_enters_error(cur: u64 in 0..21, next_ok: u64 in 0..21):
+    law failure_enters_error(cur: u64 in 0..=21, next_ok: u64 in 0..=21):
         proceed(cur, next_ok, 0) == 21
-    law valid_step_advances(cur: u64 in 0..20, next_ok: u64 in 0..20):
+    law valid_step_advances(cur: u64 in 0..=20, next_ok: u64 in 0..=20):
         proceed(cur, next_ok, 1) == next_ok
-    witness advances_cleanly(cur: u64 in 0..20, next_ok: u64 in 0..20, ok: u64 in 0..1):
+    witness advances_cleanly(cur: u64 in 0..=20, next_ok: u64 in 0..=20, ok: u64 in 0..=1):
         proceed(cur, next_ok, ok) <= 20
-    witness traps_to_error(cur: u64 in 0..21, next_ok: u64 in 0..21, ok: u64 in 0..1):
+    witness traps_to_error(cur: u64 in 0..=21, next_ok: u64 in 0..=21, ok: u64 in 0..=1):
         proceed(cur, next_ok, ok) == 21
 }
 
-fn fsm_can_push_depth(depth: u64 in 0..16) -> u64
+fn fsm_can_push_depth(depth: u64 in 0..=16) -> u64
     ensures result <= 1
 =
     if depth < 16 { 1 } else { 0 }
 
-fn fsm_depth_push(depth: u64 in 0..16) with SoundFsmStackBounds -> u64 =
+fn fsm_depth_push(depth: u64 in 0..=16) with SoundFsmStackBounds -> u64 =
     if depth < 16 { depth + 1 } else { 16 }
 
-fn fsm_depth_pop(depth: u64 in 0..16) with SoundFsmStackPop -> u64 =
+fn fsm_depth_pop(depth: u64 in 0..=16) with SoundFsmStackPop -> u64 =
     if depth > 0 { depth - 1 } else { 0 }
 
 fn fsm_field_idx_valid(idx: u64, count: u64) -> u64
@@ -114,23 +114,23 @@ fn fsm_slot_valid(slot: u64) -> u64
 fn fsm_required_satisfied(seen: u64, req: u64) with SoundFsmRequiredFields -> u64 =
     if (seen & req) == req { 1 } else { 0 }
 
-fn fsm_phase_step(cur: u64 in 0..21, next_ok: u64 in 0..21, ok: u64 in 0..1) with SoundFsmPhaseTransition -> u64 =
+fn fsm_phase_step(cur: u64 in 0..=21, next_ok: u64 in 0..=21, ok: u64 in 0..=1) with SoundFsmPhaseTransition -> u64 =
     if cur == 21 or ok == 0 { 21 } else { next_ok }
 
-fn fsm_advance_code(phase: u64 in 0..21) -> u64
+fn fsm_advance_code(phase: u64 in 0..=21) -> u64
     ensures result <= 2
 =
     if phase == 21 { 0 } else if phase == 20 { 2 } else { 1 }
 
 // Top-level Wall-1 algebraic laws for FSM soundness & bounds conservation.
-law fsm_push_then_pop_roundtrip(depth: u64 in 0..15):
+law fsm_push_then_pop_roundtrip(depth: u64 in 0..=15):
     fsm_depth_pop(fsm_depth_push(depth)) == depth
 
-law fsm_oob_field_rejected(idx: u64, count: u64 in 0..64)
+law fsm_oob_field_rejected(idx: u64, count: u64 in 0..=64)
     requires idx >= count
     : fsm_field_idx_valid(idx, count) == 0
 
-law fsm_oob_enum_rejected(idx: u64, count: u64 in 0..32)
+law fsm_oob_enum_rejected(idx: u64, count: u64 in 0..=32)
     requires idx >= count
     : fsm_enum_idx_valid(idx, count) == 0
 
@@ -140,7 +140,7 @@ law fsm_done_returns_two():
 law fsm_error_returns_zero():
     fsm_advance_code(21) == 0
 
-law fsm_active_returns_one(phase: u64 in 0..19):
+law fsm_active_returns_one(phase: u64 in 0..=19):
     fsm_advance_code(phase) == 1
 
 // ---------------------------------------------------------------------------
@@ -384,7 +384,7 @@ fn fsm_compile_node(sid: u64, p: u64, end: u64, rec_depth: u64) cap(io) -> i64 =
     let unwrap_e: u64 = 0
     let is_json_obj_wrap: u64 = 0
 
-    buf tlen: [u64; 1]
+    let tlen: [u64; 1]
     let tlp: u64 = ptr_of(tlen)
 
     if cur < end and u8(ptr_read_u8(cur)) != 125 {
@@ -1276,7 +1276,7 @@ fn fsm_step_byte(st: u64, b: u8) cap(io) -> u64 =
 // Returns `1` iff `tok_bytes_ptr[0..tok_bytes_len]` keeps the JSON prefix valid.
 fn fsm_token_allowed(slot: u64, tok_bytes_ptr: u64, tok_bytes_len: u64) cap(io) -> u64 =
     if fsm_slot_valid(slot) == 0 or tok_bytes_len == 0 { return 0 }
-    buf work: [u64; 36]
+    let work: [u64; 36]
     let wp: u64 = ptr_of(work)
     _ = fsm_copy_state(wp, ptr_of(fsm_slots) + slot * 288)
     let i: u64 = 0
@@ -1291,7 +1291,7 @@ fn fsm_token_allowed(slot: u64, tok_bytes_ptr: u64, tok_bytes_len: u64) cap(io) 
 // Returns `0` if invalid (leaves slot unchanged), `1` if valid prefix, `2` if COMPLETE!
 fn fsm_advance_token(slot: u64, tok_bytes_ptr: u64, tok_bytes_len: u64) cap(io) -> u64 =
     if fsm_slot_valid(slot) == 0 or tok_bytes_len == 0 { return 0 }
-    buf work: [u64; 36]
+    let work: [u64; 36]
     let wp: u64 = ptr_of(work)
     let dst: u64 = ptr_of(fsm_slots) + slot * 288
     _ = fsm_copy_state(wp, dst)
@@ -1354,7 +1354,7 @@ fn fsm_mark_val_first_bytes(sid: u64, nid: u64, depth: u64) cap(io) -> u64 =
     1
 
 fn fsm_probe_delims(st: u64) cap(io) -> u64 =
-    buf w: [u64; 36]
+    let w: [u64; 36]
     let wp: u64 = ptr_of(w)
     // Test the 7 JSON delimiter bytes: ' ', '\t', '\n', '\r', ',', '}', ']'
     _ = fsm_copy_state(wp, st); if fsm_step_byte(wp, 32) == 1 { fsm_first_ok[32] = 1 }
@@ -1628,7 +1628,7 @@ fn fsm_mask_logits(
 
     let allowed_cnt: u64 = 0
     if vc != 0 {
-        buf work: [u64; 36]
+        let work: [u64; 36]
         let wp: u64 = ptr_of(work)
         let depth0: u64 = (ptr_read_u64(st) >> 16) & 255
         let words: u64 = 4 + (if depth0 > 16 { 16 } else { depth0 }) * 2

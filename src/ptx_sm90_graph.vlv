@@ -25,14 +25,14 @@
 // 1. Wall-1 Proved Bounds & Structural Pairing Laws (100% Pure Velvet)
 // ---------------------------------------------------------------------------
 
-import "gpu_kernels_unified.vlv" as gku_ptx
+include "gpu_kernels_unified.vlv"
 
-fn sm90_pos_in_bounds(pos: u32 in 0..262144) -> u32
+fn sm90_pos_in_bounds(pos: u32 in 0..=262144) -> u32
     ensures result <= 1
 =
     if pos < 131071 { 1 } else { 0 }
 
-law sm90_pos_oob(pos: u32 in 131071..262144):
+law sm90_pos_oob(pos: u32 in 131071..=262144):
     sm90_pos_in_bounds(pos) == 0
 
 fn sm90_cu_ok(r: u64) -> u32
@@ -70,7 +70,7 @@ fn sm90_mbarrier_paired(inits: u32, arrives: u32, waits: u32) -> u32
 law sm90_mbarrier_missing_init(arrives: u32, waits: u32):
     sm90_mbarrier_paired(0, arrives, waits) == 0
 
-fn sm90_decode_graph_nodes(n_layers: u32 in 1..128) -> u32
+fn sm90_decode_graph_nodes(n_layers: u32 in 1..=128) -> u32
     ensures result == n_layers * 7 and result <= 896
 =
     n_layers * 7
@@ -914,7 +914,7 @@ fn cug_capture_decode_graph(n_layers: u32, funcs_7: u64, params_7: u64, gx_dim: 
     if cug_h[5] == 0 or n_layers == 0 or n_layers > 64 { return 0 }
     let g: u64 = cug_graph_create()
     if g == 0 { return 0 }
-    buf dep_slot: [u64; 1]
+    let dep_slot: [u64; 1]
     let prev: u64 = 0
     let l: u32 = 0
     loop {
@@ -957,19 +957,19 @@ fn cug_shutdown() cap(io) -> u32 =
 // ---------------------------------------------------------------------------
 
 fn sm90_unified_kernel_count() -> u32 =
-    gku_ptx.ptx_kernel_count()
+    ptx_kernel_count()
 
 fn sm90_unified_ptx_ptr(idx: u32) cap(io) -> u64 =
-    gku_ptx.ptx_blob_ptr(idx)
+    ptx_blob_ptr(idx)
 
 fn sm90_unified_ptx_len(idx: u32) cap(io) -> u64 =
-    gku_ptx.ptx_blob_len(idx)
+    ptx_blob_len(idx)
 
 fn sm90_unified_ptx_name(idx: u32) cap(io) -> u64 =
-    gku_ptx.ptx_kernel_name(idx)
+    ptx_kernel_name(idx)
 
 fn sm90_unified_ptx_total_bytes() cap(io) -> u64 =
-    gku_ptx.ptx_total_bytes()
+    ptx_total_bytes()
 
 fn sm90_blob_has(hay: u64, hlen: u64, needle: u64) cap(io) -> u32 =
     let nlen: u64 = 0
@@ -997,12 +997,12 @@ fn sm90_blob_has(hay: u64, hlen: u64, needle: u64) cap(io) -> u32 =
 // (headers `.version 8.4`, `.target sm_90a`, `.address_size 64`, `.visible .entry`,
 // `ret;`, and balanced braces). Returns 0 on PASS.
 fn sm90_validate_unified_blobs() cap(io) -> u32 =
-    let cnt: u32 = gku_ptx.ptx_kernel_count()
+    let cnt: u32 = ptx_kernel_count()
     let idx: u32 = 0
     loop {
         if idx >= cnt { break }
-        let p: u64 = gku_ptx.ptx_blob_ptr(idx)
-        let n: u64 = gku_ptx.ptx_blob_len(idx)
+        let p: u64 = ptx_blob_ptr(idx)
+        let n: u64 = ptx_blob_len(idx)
         if p == 0 or n < 120 { return 10 + idx }
         if sm90_blob_has(p, n, ".version 8.4") == 0 { return 20 + idx }
         if sm90_blob_has(p, n, ".target sm_90a") == 0 { return 30 + idx }
@@ -1030,7 +1030,7 @@ fn sm90_validate_unified_blobs() cap(io) -> u32 =
 // active NVIDIA CUDA context via `cuModuleLoadData`. Cleanly returns 0 on CPU/iGPU.
 fn cug_load_unified_module(idx: u32) cap(io) -> u64 =
     if cug_h[5] == 0 or cug_fp[8] == 0 { return 0 }
-    let p: u64 = gku_ptx.ptx_blob_ptr(idx)
+    let p: u64 = ptx_blob_ptr(idx)
     if p == 0 { return 0 }
     cug_sc[0] = 0
     if sm90_cu_ok(ffi_invoke(cug_fp[8], ptr_of(cug_sc), p)) == 0 { return 0 }

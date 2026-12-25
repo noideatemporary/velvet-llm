@@ -1,9 +1,20 @@
 # velvet-llm
 
-**A ~30k LOC, zero-dependency LLM inference engine, OpenAI SSE server, persistent WAL/Merkle L2 KV store, and prefix-aware fleet router — written 100% in [Velvet (Stage 25)](https://github.com/noideatemporary/velvet-lang) (zero Python, zero C/C++, zero LLVM, zero CUDA toolkit, zero Redis/SQLite/Nginx).**
+**A zero-dependency LLM inference engine, OpenAI SSE server, persistent WAL/Merkle L2 KV store, prefix-aware fleet router, multi-backend GPU engine (Vulkan SPIR-V 1.3 + portable NVIDIA CUDA/PTX `sm_80`/`sm_90a`), and 86 KB 0-import browser WASM + WebGPU runner — written 100% in [Velvet (Stage 70)](https://github.com/noideatemporary/velvet-lang) (zero Python, zero C/C++, zero LLVM, zero CUDA toolkit, zero Emscripten).**
 
-- **Unified static Linux x86-64 ELF64 binaries (`--crash-trace` + ELF `.symtab`):** **`913 KB`** (`velvet-llm`), **`62 KB`** (`velvet-router`), **`530 KB`** (`velvet-qwen4-server`), **`442 KB`** (`velvet-qwen4`) — every binary verified `W^X`, exact x86-64 decode, and 16-byte stack-frame integrity via `vlv_x86_verify 0`.
-- **4-Core Formally Certified Control Plane (`velvetc --cert`, `wall1=PROVED x86_verify=OK x86_tv=PROVED syscalls=OK`):**
+### What's New in v0.3.0 (Velvet Stage 70)
+- **Universal x86-64 Portability (Runtime AVX-VNNI + Pure-AVX2 Fallback):** Automatically detects `avx_vnni` from `/proc/cpuinfo` at startup across all 290 `vpdpbusd` sites — full-speed hardware AVX-VNNI on Intel 12th–14th gen / Core Ultra / AMD Zen 5, and **bit-exact (`max_err=0`) pure-AVX2 fallback (`vpmaddubsw + vpmaddwd`)** on AMD Ryzen 1000–7000 (Zen 1–4) & Intel Haswell–11th gen (zero `SIGILL`, `--no-vnni` override included).
+- **`--vfuse` Demand-Pull Lossless Self-Speculative Decode (`diff=0`, 0 Draft Models):** N-gram suffix + layer-skip self-drafter verified via batched weight reuse + Wall-1 proved KV truncation (`48` Wall-1 obligations proved). Pushes `SmolLM2-135M` up to **`559–594 tok/s`** (`2.93×`) and `Qwen2.5-1.5B` up to **`49.9 tok/s`** (`1.47×` vs baseline, `1.85×` vs native `llama.cpp`) on code/refactor workloads with **0% quality loss**.
+- **Live RAM Telemetry Endpoints:** Added `GET /ram` (`{"rss_bytes", "rss_mb", "hwm_bytes", "hwm_mb", "kv_used_blocks", "kv_free_blocks", "avx_vnni"}`) and Prometheus gauges (`velvet_process_rss_bytes`, `velvet_process_hwm_bytes`, `velvet_cpu_avx_vnni`) on `GET /metrics` for both `velvet-llm` and `velvet-qwen4-server`.
+- **Full Multi-Backend GPU Engine (`src/gpu_kernels_ext.vlv` + `src/cuda_model.vlv` + `velvet-llm-cuda`):**
+  - **20 Vulkan SPIR-V 1.3 kernels** compiled directly from Velvet (`with GPU(spirv)`): adds `Q4_K` (`Q4_K_M`), `F16`, `BF16`, `IQ4_XS` (Qwen4-35B), GPU `argmax`, and **4-token batched `Q4_0` GEMM (`2.57×` faster live on Intel UHD 770, `max_err=0.000000`)**.
+  - **16 Portable NVIDIA PTX 8.0 (`sm_80`) kernels** (`velvet-llm-cuda`, `358 KB` — runs on Ampere/Ada/Hopper/Blackwell via `libcuda.so.1`, zero `nvcc`), including **online-softmax GQA Flash PagedAttention in PTX**, full quantization support (`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`/`F16`/`IQ4_XS`), and CUDA Graph capture/replay.
+- **86 KB 0-Import Browser WASM + WebGPU WGSL Runner (`wasm/`):** `velvet_llm_wasm.wasm` (`87,451 B`, `Wall-2 gate: PURE (0 imports)`) runs real `SmolLM2-135M-Instruct-Q8_0.gguf` inference live inside Chrome (`32/32` exact token parity, `3.74 tok/s` pure single-threaded scalar WASM + 4-way `SharedArrayBuffer` Web-Worker row-slice export) alongside **12/12 Velvet-emitted WebGPU WGSL compute shaders** (`wasm/wgsl_emit.vlv`).
+
+---
+
+- **Static / minimal Linux x86-64 ELF64 binaries (`--crash-trace` + ELF `.symtab`):** **`1,005 KB`** (`velvet-llm`), **`358 KB`** (`velvet-llm-cuda`), **`65 KB`** (`velvet-router`), **`603 KB`** (`velvet-qwen4-server`), **`511 KB`** (`velvet-qwen4`), **`86 KB`** (`velvet_llm_wasm.wasm`).
+- **4-Core Formally Certified Control Plane (`velvetc --cert`, `CERTIFIED [velvet:stage70] elf_bytes=6512 wall1=PROVED x86_verify=OK x86_tv=PROVED syscalls=OK`):**
   1. **PagedKV + `.secret` Multi-Tenant Radix Isolation** ([src/paged_kv_proof.vlv](src/paged_kv_proof.vlv))
   2. **HTTP/1.1 Framing & CL.TE/CL.CL Anti-Smuggling** ([src/http_frame_proof.vlv](src/http_frame_proof.vlv))
   3. **64-Byte Merkle WAL & CRC32C Persistence** ([src/wal_merkle_proof.vlv](src/wal_merkle_proof.vlv))
@@ -66,26 +77,38 @@ Measured sequentially on clean CPU/DDR5 (`14` threads, `64`-token OpenAI SSE dec
 
 ---
 
-## 30-Second Quickstart (Prebuilt Static Binaries — Zero Dependencies)
+## 30-Second Quickstart (Linux x86-64 — Works on Any AVX2 CPU, Auto AVX-VNNI)
 
-Download `velvet-llm-linux-x86_64.tar.gz` from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) (Linux x86-64 with AVX2 + F16C; AVX-VNNI used automatically when present):
+Download `velvet-llm-v0.3.0-linux-x86_64.tar.gz` from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) (Linux x86-64 with AVX2 + F16C; AVX-VNNI is auto-detected at runtime via `/proc/cpuinfo`, with bit-exact pure-AVX2 fallback on AMD Zen 1–4 and older Intel CPUs):
 
 ```bash
-tar -xzf velvet-llm-linux-x86_64.tar.gz
+tar -xzf velvet-llm-v0.3.0-linux-x86_64.tar.gz
 
-# Dense OpenAI SSE Server (e.g. Qwen2.5-1.5B-Instruct Q4_0)
-mkdir -p models /tmp/velvet_db
-curl -L -o models/qwen2.5-1.5b-instruct-q4_0.gguf \
-  https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf
+# Quick CLI benchmark (add --vfuse for lossless self-speculative acceleration!)
+./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
+  --chat --prompt "Explain formal verification in two sentences." --max-new 64 --threads $(nproc)
 
 ./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
+  --vfuse --prompt "def add(a, b): return a + b\ndef sub(a, b): return a - b\ndef mul(a, b):" --max-new 64 --threads $(nproc)
+
+# Dense OpenAI SSE Server (includes GET /ram JSON & GET /metrics Prometheus RSS/HWM)
+./velvet-llm --model models/qwen2.5-1.5b-instruct-q4_0.gguf \
   --serve --host 127.0.0.1 --port 8080 --threads $(nproc) --db-dir /tmp/velvet_db
+curl -s http://127.0.0.1:8080/ram
 
 # Frontier Qwen4-35B-A3B OpenAI SSE Server (native blk.40 MTP + n-gram speculative decode ON by default)
 ./velvet-qwen4-server \
   models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
   --serve --host 127.0.0.1 --port 18080 --threads $(nproc) --max-ctx 32768 --db-dir /tmp/velvet_qwen4_db
+
+# Portable NVIDIA CUDA/PTX (sm_80: Ampere/Ada/Hopper/Blackwell, zero CUDA toolkit!)
+./velvet-llm-cuda --info
+./velvet-llm-cuda --model models/qwen2.5-1.5b-instruct-q4_0.gguf --prompt "Explain formal verification." --max-new 64
+
+# 86 KB 0-Import Browser WASM + WebGPU WGSL Runner (run SmolLM2-135M locally in Chrome!)
+./wasm_serve --port 8090
+# Open http://127.0.0.1:8090/
 ```
 
 Inspect live Prometheus metrics + persistent Merkle WAL audit frames:

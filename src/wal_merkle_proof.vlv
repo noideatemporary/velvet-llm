@@ -16,9 +16,9 @@
 //   4. Anti-vacuity existential `witness` checks inside every `modifier`.
 // ===========================================================================
 
-pub const WAL_PROOF_FRAME_BYTES:  u64 = 64
-pub const WAL_PROOF_MAX_FRAMES:   u64 = 16777216
-pub const WAL_PROOF_OOB_SENTINEL: u64 = 0xFFFFFFFFFFFFFFC0
+const WAL_PROOF_FRAME_BYTES:  u64 = 64
+const WAL_PROOF_MAX_FRAMES:   u64 = 16777216
+const WAL_PROOF_OOB_SENTINEL: u64 = 0xFFFFFFFFFFFFFFC0
 
 // Private internal constant & helper (inaccessible via `import ... as`; enforces E0603)
 const WAL_PRIV_MAGIC_TAG: u64 = 0x57414C31
@@ -98,14 +98,14 @@ modifier SoundWalCrcMatch() {
 // 2. Pure Wall-1 Certified Public API
 // ---------------------------------------------------------------------------
 
-pub fn wal_proof_frame_offset(frame_idx: u64, max_frames: u64) with SoundWalOffset -> u64 =
+fn wal_proof_frame_offset(frame_idx: u64, max_frames: u64) with SoundWalOffset -> u64 =
     if max_frames > 0 and max_frames <= 16777216 and frame_idx < max_frames {
         frame_idx * 64
     } else {
         0xFFFFFFFFFFFFFFC0
     }
 
-pub fn wal_proof_chain_step(
+fn wal_proof_chain_step(
     prev_seq: u64,
     new_seq: u64,
     prev_hash: u64,
@@ -113,7 +113,7 @@ pub fn wal_proof_chain_step(
 ) with SoundWalChainStep -> u64 =
     if new_seq > prev_seq and new_seq - prev_seq == 1 and prev_hash != 0 and payload_hash != 0 { 1 } else { 0 }
 
-pub fn wal_proof_crc_match(
+fn wal_proof_crc_match(
     computed_crc: u64,
     stored_crc: u64,
     magic: u64,
@@ -122,7 +122,7 @@ pub fn wal_proof_crc_match(
     if expected_magic != 0 and magic == expected_magic and computed_crc == stored_crc { 1 } else { 0 }
 
 // Exact Merkle link equality helper (proves stored prev & tip hashes match expected chain)
-pub fn wal_proof_merkle_link(
+fn wal_proof_merkle_link(
     expected_prev: u64,
     stored_prev: u64,
     expected_tip: u64,
@@ -136,13 +136,13 @@ pub fn wal_proof_merkle_link(
 // 3. Top-Level Algebraic Security Laws
 // ---------------------------------------------------------------------------
 
-law wal_consecutive_frames_differ_by_64(idx: u64 in 0..16777214, max_f: u64 in 2..16777216)
+law wal_consecutive_frames_differ_by_64(idx: u64 in 0..=16777214, max_f: u64 in 2..=16777216)
     requires idx + 1 < max_f
     : wal_proof_frame_offset(idx + 1, max_f) == wal_proof_frame_offset(idx, max_f) + 64
 
-law wal_tampered_crc_delta_rejected(crc: u64 in 0..0xFFFFFFFE, magic: u64)
+law wal_tampered_crc_delta_rejected(crc: u64 in 0..=0xFFFFFFFE, magic: u64)
     requires magic != 0
     : wal_proof_crc_match(crc, crc + 1, magic, magic) == 0
 
-law wal_seq_gap_rejected(prev_seq: u64 in 0..16777214, ph: u64, pl: u64):
+law wal_seq_gap_rejected(prev_seq: u64 in 0..=16777214, ph: u64, pl: u64):
     wal_proof_chain_step(prev_seq, prev_seq + 2, ph, pl) == 0

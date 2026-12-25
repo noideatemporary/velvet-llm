@@ -151,7 +151,7 @@ fn rtr_set_nonblock(fd: i64) with Inline cap(io) -> i64 =
     sys_fcntl_fl(fd, 2048)
 
 fn rtr_ignore_sigpipe() with Inline cap(io) -> i64 =
-    buf act: [u64; 4]
+    let act: [u64; 4]
     let p: u64 = ptr_of(act)
     _ = ptr_write_u64(p, 1)
     _ = ptr_write_u64(p + 8, 0)
@@ -160,15 +160,15 @@ fn rtr_ignore_sigpipe() with Inline cap(io) -> i64 =
     sys_syscall(13, 13, p, 0, 8)
 
 fn rtr_setup_signalfd() cap(io) -> i64 =
-    buf mask: [u64; 1]
+    let mask: [u64; 1]
     mask[0] = (u64(1) << 1) | (u64(1) << 14) // SIGINT(2) | SIGTERM(15)
     let mp: u64 = ptr_of(mask)
     if sys_syscall(14, 0, mp, 0, 8) < 0 { return -1 }
     sys_syscall(289, -1, mp, 8, 2048)
 
 fn rtr_getsockname_port(fd: i64) with Inline cap(io) -> i64 =
-    buf sa: [u64; 2]
-    buf slen: [u32; 2]
+    let sa: [u64; 2]
+    let slen: [u32; 2]
     let sap: u64 = ptr_of(sa)
     let lp: u64 = ptr_of(slen)
     _ = ptr_write_u64(sap, 0)
@@ -180,8 +180,8 @@ fn rtr_getsockname_port(fd: i64) with Inline cap(io) -> i64 =
     i64(((p_be & 255) << 8) | (p_be >> 8))
 
 fn rtr_getsockopt_error(fd: i64) with Inline cap(io) -> i64 =
-    buf err: [u32; 2]
-    buf elen: [u32; 2]
+    let err: [u32; 2]
+    let elen: [u32; 2]
     _ = ptr_write_u32(ptr_of(err), 0)
     _ = ptr_write_u32(ptr_of(elen), 4)
     let r: i64 = sys_syscall(55, fd, 1, 4, ptr_of(err), ptr_of(elen))
@@ -189,7 +189,7 @@ fn rtr_getsockopt_error(fd: i64) with Inline cap(io) -> i64 =
     i64(ptr_read_u32(ptr_of(err)))
 
 fn rtr_poll_one(fd: i64, events: u64, timeout_ms: i64) with Inline cap(io) -> i64 =
-    buf pfd: [u64; 1]
+    let pfd: [u64; 1]
     let p: u64 = ptr_of(pfd)
     _ = ptr_write_u32(p, u64(fd) & 0xFFFFFFFF)
     _ = ptr_write_u16(p + 4, events & 0xFFFF)
@@ -199,7 +199,7 @@ fn rtr_poll_one(fd: i64, events: u64, timeout_ms: i64) with Inline cap(io) -> i6
     i64(ptr_read_u16(p + 6))
 
 fn rtr_epoll_wait_pairs(epfd: i64, dst: u64, maxev: u64, timeout_ms: i64) cap(io) -> i64 =
-    buf raw: [u64; 96]
+    let raw: [u64; 96]
     let rp: u64 = ptr_of(raw)
     let mx: u64 = if maxev > 64 { 64 } else { maxev }
     let n: i64 = sys_syscall(232, epfd, rp, mx, timeout_ms)
@@ -218,7 +218,7 @@ fn rtr_epoll_wait_pairs(epfd: i64, dst: u64, maxev: u64, timeout_ms: i64) cap(io
     n
 
 fn rtr_sleep_us(us: u64) with Inline cap(io) -> i64 =
-    buf ts: [u64; 2]
+    let ts: [u64; 2]
     let p: u64 = ptr_of(ts)
     _ = ptr_write_u64(p, us / 1000000)
     _ = ptr_write_u64(p + 8, (us % 1000000) * 1000)
@@ -572,8 +572,8 @@ fn rtr_extract_prefix_128(body_p: u64, body_n: u64, dst: u64) cap(io) -> u64 =
         return rtr_put_bytes(dst, 0, 128, body_p, fb)
     }
     cur = rtr_js_ws(cur + 1, end)
-    buf pos_v: [u64; 1]
-    buf kpos_v: [u64; 1]
+    let pos_v: [u64; 1]
+    let kpos_v: [u64; 1]
     let pp: u64 = ptr_of(pos_v)
     let kp: u64 = ptr_of(kpos_v)
     _ = ptr_write_u64(pp, 0)

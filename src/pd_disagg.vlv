@@ -229,11 +229,11 @@ fn pd_memcpy_avx2(dst: u64, src: u64, len: u64) cap(io) -> u64 =
 // FP16 (`kv_dtype == 1`): K+V = 2 * 2 bytes = 4 bytes per (layer, kv_head, head_dim, token).
 // Q8_0 (`kv_dtype == 2`): K+V quantized 34 bytes per 32-element block (or 2 bytes/elem fallback).
 fn pd_calc_page_stride(
-    n_layers: u64 in 1..256,
-    n_kv_heads: u64 in 1..128,
-    head_dim: u64 in 1..512,
-    page_tokens: u64 in 1..64,
-    kv_dtype: u64 in 1..2
+    n_layers: u64 in 1..=256,
+    n_kv_heads: u64 in 1..=128,
+    head_dim: u64 in 1..=512,
+    page_tokens: u64 in 1..=64,
+    kv_dtype: u64 in 1..=2
 ) with Inline -> u64 =
     if kv_dtype == PD_DTYPE_Q8_0 {
         if (head_dim & 31) == 0 {

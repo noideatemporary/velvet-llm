@@ -72,7 +72,7 @@ fn kvdb_fmix64(h: u64) -> u64 =
     let s2: u64.wrap = (s1 ^ (s1 >> 27)) * 0x94D049BB133111EB
     s2 ^ (s2 >> 31)
 
-fn kvdb_seed(tag: u64 in 0..15) -> u64 =
+fn kvdb_seed(tag: u64 in 0..=15) -> u64 =
     let g: u64.wrap = tag * 0x9E3779B97F4A7C15
     0xCBF29CE484222325 ^ g
 
@@ -355,14 +355,14 @@ fn kvdb_open(dir_ptr: u64, dir_len: u64, blk_stride: u64) cap(io) -> i64 =
         if foff == WAL_PROOF_OOB_SENTINEL or foff + KVDB_WAL_FRAME_BYTES > wsz { break }
         let nr: i64 = kvdb_pread_all(wfd, fp, KVDB_WAL_FRAME_BYTES, foff)
         if nr != i64(KVDB_WAL_FRAME_BYTES) { break }
-        let w0: u64 = ptr_get_field(fp, WalAuditFrame, magic_ver)
-        let w1: u64 = ptr_get_field(fp, WalAuditFrame, seq_no)
-        let w2: u64 = ptr_get_field(fp, WalAuditFrame, timestamp)
-        let w3: u64 = ptr_get_field(fp, WalAuditFrame, tenant_id)
-        let w4: u64 = ptr_get_field(fp, WalAuditFrame, packed_counts)
-        let w5: u64 = ptr_get_field(fp, WalAuditFrame, prev_merkle)
-        let w6: u64 = ptr_get_field(fp, WalAuditFrame, merkle_hash)
-        let w7: u64 = ptr_get_field(fp, WalAuditFrame, frame_csum)
+        let w0: u64 = WalAuditFrame.read(fp, magic_ver)
+        let w1: u64 = WalAuditFrame.read(fp, seq_no)
+        let w2: u64 = WalAuditFrame.read(fp, timestamp)
+        let w3: u64 = WalAuditFrame.read(fp, tenant_id)
+        let w4: u64 = WalAuditFrame.read(fp, packed_counts)
+        let w5: u64 = WalAuditFrame.read(fp, prev_merkle)
+        let w6: u64 = WalAuditFrame.read(fp, merkle_hash)
+        let w7: u64 = WalAuditFrame.read(fp, frame_csum)
 
         let exp_csum: u64 = kvdb_wal_frame_csum(w0, w1, w2, w3, w4, w5, w6)
         let exp_m: u64 = kvdb_merkle_step(mhead, seq + 1, w2, w3, w4)
@@ -414,14 +414,14 @@ fn kvdb_verify_wal() cap(io) -> i64 =
         let foff: u64 = wal_proof_frame_offset(seq, WAL_PROOF_MAX_FRAMES)
         if foff == WAL_PROOF_OOB_SENTINEL or foff != off { return -1 }
         if kvdb_pread_all(wfd, fp, KVDB_WAL_FRAME_BYTES, foff) != i64(KVDB_WAL_FRAME_BYTES) { return -1 }
-        let w0: u64 = ptr_get_field(fp, WalAuditFrame, magic_ver)
-        let w1: u64 = ptr_get_field(fp, WalAuditFrame, seq_no)
-        let w2: u64 = ptr_get_field(fp, WalAuditFrame, timestamp)
-        let w3: u64 = ptr_get_field(fp, WalAuditFrame, tenant_id)
-        let w4: u64 = ptr_get_field(fp, WalAuditFrame, packed_counts)
-        let w5: u64 = ptr_get_field(fp, WalAuditFrame, prev_merkle)
-        let w6: u64 = ptr_get_field(fp, WalAuditFrame, merkle_hash)
-        let w7: u64 = ptr_get_field(fp, WalAuditFrame, frame_csum)
+        let w0: u64 = WalAuditFrame.read(fp, magic_ver)
+        let w1: u64 = WalAuditFrame.read(fp, seq_no)
+        let w2: u64 = WalAuditFrame.read(fp, timestamp)
+        let w3: u64 = WalAuditFrame.read(fp, tenant_id)
+        let w4: u64 = WalAuditFrame.read(fp, packed_counts)
+        let w5: u64 = WalAuditFrame.read(fp, prev_merkle)
+        let w6: u64 = WalAuditFrame.read(fp, merkle_hash)
+        let w7: u64 = WalAuditFrame.read(fp, frame_csum)
 
         let exp_csum: u64 = kvdb_wal_frame_csum(w0, w1, w2, w3, w4, w5, w6)
         let exp_m: u64 = kvdb_merkle_step(mhead, seq + 1, w2, w3, w4)
@@ -456,14 +456,14 @@ fn kvdb_append_audit(tenant_id: u64, prompt_toks: u64, gen_toks: u64, prefix_hit
     if off == WAL_PROOF_OOB_SENTINEL { return 0 }
 
     let fp: u64 = ptr_of(kvdb_io_frame)
-    _ = ptr_set_field(fp, WalAuditFrame, magic_ver, w0)
-    _ = ptr_set_field(fp, WalAuditFrame, seq_no, seq)
-    _ = ptr_set_field(fp, WalAuditFrame, timestamp, ts)
-    _ = ptr_set_field(fp, WalAuditFrame, tenant_id, tenant_id)
-    _ = ptr_set_field(fp, WalAuditFrame, packed_counts, packed)
-    _ = ptr_set_field(fp, WalAuditFrame, prev_merkle, prev_m)
-    _ = ptr_set_field(fp, WalAuditFrame, merkle_hash, next_m)
-    _ = ptr_set_field(fp, WalAuditFrame, frame_csum, csum)
+    _ = WalAuditFrame.write(fp, magic_ver, w0)
+    _ = WalAuditFrame.write(fp, seq_no, seq)
+    _ = WalAuditFrame.write(fp, timestamp, ts)
+    _ = WalAuditFrame.write(fp, tenant_id, tenant_id)
+    _ = WalAuditFrame.write(fp, packed_counts, packed)
+    _ = WalAuditFrame.write(fp, prev_merkle, prev_m)
+    _ = WalAuditFrame.write(fp, merkle_hash, next_m)
+    _ = WalAuditFrame.write(fp, frame_csum, csum)
 
     if kvdb_pwrite_all(wfd, fp, KVDB_WAL_FRAME_BYTES, off) != i64(KVDB_WAL_FRAME_BYTES) { return 0 }
     _ = sys_fdatasync(wfd)
@@ -491,12 +491,12 @@ fn kvdb_persist_block(tenant_id: u64, bhash: u64, kv_pool_base: u64, phys_blk: u
     let hcsum: u64 = kvdb_l2_hdr_csum(w0, tenant_id, bhash, blk_stride, pcsum)
 
     let fp: u64 = ptr_of(kvdb_io_frame)
-    _ = ptr_set_field(fp, L2KvBlockHdr, magic_ver, w0)
-    _ = ptr_set_field(fp, L2KvBlockHdr, tenant_id, tenant_id)
-    _ = ptr_set_field(fp, L2KvBlockHdr, bhash, bhash)
-    _ = ptr_set_field(fp, L2KvBlockHdr, blk_stride, blk_stride)
-    _ = ptr_set_field(fp, L2KvBlockHdr, payload_csum, pcsum)
-    _ = ptr_set_field(fp, L2KvBlockHdr, hdr_csum, hcsum)
+    _ = L2KvBlockHdr.write(fp, magic_ver, w0)
+    _ = L2KvBlockHdr.write(fp, tenant_id, tenant_id)
+    _ = L2KvBlockHdr.write(fp, bhash, bhash)
+    _ = L2KvBlockHdr.write(fp, blk_stride, blk_stride)
+    _ = L2KvBlockHdr.write(fp, payload_csum, pcsum)
+    _ = L2KvBlockHdr.write(fp, hdr_csum, hcsum)
 
     let off: u64 = kvdb_st[6]
     if kvdb_pwrite_all(lfd, fp, KVDB_L2_HDR_BYTES, off) != i64(KVDB_L2_HDR_BYTES) { return 0 }
@@ -547,12 +547,12 @@ fn kvdb_reload_l2_kv(kv_pool_base: u64, blk_stride: u64) cap(io) -> u64 =
     loop {
         if off + KVDB_L2_HDR_BYTES > lsz { break }
         if kvdb_pread_all(lfd, fp, KVDB_L2_HDR_BYTES, off) != i64(KVDB_L2_HDR_BYTES) { break }
-        let w0: u64 = ptr_get_field(fp, L2KvBlockHdr, magic_ver)
-        let tenant: u64 = ptr_get_field(fp, L2KvBlockHdr, tenant_id)
-        let bhash: u64 = ptr_get_field(fp, L2KvBlockHdr, bhash)
-        let r_stride: u64 = ptr_get_field(fp, L2KvBlockHdr, blk_stride)
-        let pcsum: u64 = ptr_get_field(fp, L2KvBlockHdr, payload_csum)
-        let hcsum: u64 = ptr_get_field(fp, L2KvBlockHdr, hdr_csum)
+        let w0: u64 = L2KvBlockHdr.read(fp, magic_ver)
+        let tenant: u64 = L2KvBlockHdr.read(fp, tenant_id)
+        let bhash: u64 = L2KvBlockHdr.read(fp, bhash)
+        let r_stride: u64 = L2KvBlockHdr.read(fp, blk_stride)
+        let pcsum: u64 = L2KvBlockHdr.read(fp, payload_csum)
+        let hcsum: u64 = L2KvBlockHdr.read(fp, hdr_csum)
 
         let exp_hcsum: u64 = kvdb_l2_hdr_csum(w0, tenant, bhash, r_stride, pcsum)
         if wal_proof_crc_match(exp_hcsum, hcsum, w0, KVDB_L2_MAGIC_VER) == 0 { break }

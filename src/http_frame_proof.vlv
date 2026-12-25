@@ -16,8 +16,8 @@
 //      no law can pass vacuously.
 // ===========================================================================
 
-pub const HTTP_PROOF_MAX_FRAME: u64 = 131072
-pub const HTTP_PROOF_MAX_SLOTS: u64 = 4096
+const HTTP_PROOF_MAX_FRAME: u64 = 131072
+const HTTP_PROOF_MAX_SLOTS: u64 = 4096
 
 // Private internal magic tag (inaccessible via `import ... as`; enforces E0603)
 const HTTP_FRAME_PRIV_TAG: u64 = 0x48545450
@@ -89,7 +89,7 @@ modifier SoundHttpSlot() {
 // 2. Pure Wall-1 Certified Public API
 // ---------------------------------------------------------------------------
 
-pub fn http_proof_validate_frame(
+fn http_proof_validate_frame(
     hdr_end: u64,
     content_len: u64,
     buf_len: u64,
@@ -103,7 +103,7 @@ pub fn http_proof_validate_frame(
        and http_frame_priv_ok(hdr_end, content_len, max_frame) == 1
     { 1 } else { 0 }
 
-pub fn http_proof_slot_in_bounds(slot: u64, max_slots: u64) with SoundHttpSlot -> u64 =
+fn http_proof_slot_in_bounds(slot: u64, max_slots: u64) with SoundHttpSlot -> u64 =
     if max_slots > 0 and slot < max_slots { 1 } else { 0 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +116,7 @@ law http_te_smuggle_impossible(hdr_end: u64, cl: u64, bl: u64, mf: u64, cls: u64
 law http_cl_cl_smuggle_impossible(hdr_end: u64, cl: u64, bl: u64, mf: u64):
     http_proof_validate_frame(hdr_end, cl, bl, mf, 2, 0) == 0
 
-law http_u64_wrap_smuggle_impossible(hdr_end: u64 in 1..131072, bl: u64 in 1..131072):
+law http_u64_wrap_smuggle_impossible(hdr_end: u64 in 1..=131072, bl: u64 in 1..=131072):
     http_proof_validate_frame(hdr_end, 0xFFFFFFFFFFFFFFF0, bl, 131072, 1, 0) == 0
 
 law http_slot_max_rejected(max_slots: u64):

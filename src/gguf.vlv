@@ -33,7 +33,7 @@ fn gguf_scalar_size(vtype: u64) -> u64
     else if vtype == 10 or vtype == 11 or vtype == 12 { 8 }
     else { 0 }
 
-fn gguf_align32(off: u64 in 0..1099511627776) -> u64
+fn gguf_align32(off: u64 in 0..=1099511627776) -> u64
     ensures result >= off and result <= off + 31
 =
     let rem: u64 = off % 32
@@ -43,7 +43,7 @@ law gguf_range_rejects_overflow(off: u64, len: u64, fsz: u64)
     requires off > fsz
     : gguf_range_ok(off, len, fsz) == 0
 
-law gguf_align32_preserves_aligned(k: u64 in 0..1000000):
+law gguf_align32_preserves_aligned(k: u64 in 0..=1000000):
     gguf_align32(k * 32) == k * 32
 
 // ---------------------------------------------------------------------------

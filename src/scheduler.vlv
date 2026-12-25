@@ -21,21 +21,21 @@
 // ---------------------------------------------------------------------------
 
 // Compute prefill chunk size bounded strictly by both remaining prompt and token budget.
-fn sched_chunk_tokens(rem_prompt: u64 in 0..1048576, budget: u64 in 0..1048576) -> u64
+fn sched_chunk_tokens(rem_prompt: u64 in 0..=1048576, budget: u64 in 0..=1048576) -> u64
     ensures result <= rem_prompt and result <= budget
 =
     if rem_prompt < budget { rem_prompt } else { budget }
 
 // Verify request slot conservation across queues + freelist.
-fn sched_queue_conserved(w: u64 in 0..512, r: u64 in 0..512, p: u64 in 0..512, f: u64 in 0..512, qcap: u64 in 1..512) -> u64
+fn sched_queue_conserved(w: u64 in 0..=512, r: u64 in 0..=512, p: u64 in 0..=512, f: u64 in 0..=512, qcap: u64 in 1..=512) -> u64
     ensures result <= 1
 =
     if w + r + p + f == qcap { 1 } else { 0 }
 
-law sched_chunk_zero_when_budget_zero(rem: u64 in 0..1048576):
+law sched_chunk_zero_when_budget_zero(rem: u64 in 0..=1048576):
     sched_chunk_tokens(rem, 0) == 0
 
-law sched_chunk_positive_when_both_positive(rem: u64 in 1..1048576, bud: u64 in 1..1048576):
+law sched_chunk_positive_when_both_positive(rem: u64 in 1..=1048576, bud: u64 in 1..=1048576):
     sched_chunk_tokens(rem, bud) >= 1
 
 // ---------------------------------------------------------------------------

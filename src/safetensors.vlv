@@ -282,7 +282,7 @@ fn st_parse_f32_bits(buf: u64, pos: u64, end_p: u64, out_bits: u64) cap(io) -> u
 
 // Skip any JSON value (object, array, string, number, bool, null). Returns next pos or 0 on error.
 fn st_skip_val(buf: u64, pos: u64, end_p: u64) cap(io) -> u64 =
-    buf sp: [u64; 2]
+    let sp: [u64; 2]
     let p: u64 = st_skip_ws(buf, pos, end_p)
     if p >= end_p { return 0 }
     let c: u64 = u64(ptr_read_u8(buf + p))
@@ -337,8 +337,8 @@ fn st_dtype_from_str(p: u64, n: u64) with Inline cap(io) -> u32 =
 // Parse one tensor descriptor JSON object `{ "dtype": ..., "shape": [...], "data_offsets": [s, e] }`.
 // Writes `[dtype, ndims, d0, d1, d2, d3, start, end]` (8x u64) to `out_desc`, returns next pos or 0 on error.
 fn st_parse_tensor_obj(buf: u64, pos: u64, end_p: u64, out_desc: u64) cap(io) -> u64 =
-    buf pair: [u64; 2]
-    buf vtmp: [u64; 1]
+    let pair: [u64; 2]
+    let vtmp: [u64; 1]
     let p: u64 = st_skip_ws(buf, pos, end_p)
     if p >= end_p or ptr_read_u8(buf + p) != 123 { return 0 }
     p = p + 1
@@ -466,8 +466,8 @@ fn st_open_and_parse(path_cstr: u64) cap(io) -> i64 =
     let data_base: u64 = 8 + hdr_len
     let hdr_buf: u64 = base + 8
 
-    buf pair: [u64; 2]
-    buf desc: [u64; 8]
+    let pair: [u64; 2]
+    let desc: [u64; 8]
     let p: u64 = st_skip_ws(hdr_buf, 0, hdr_len)
     if p >= hdr_len or ptr_read_u8(hdr_buf + p) != 123 { _ = st_close(); return -5 }
     p = p + 1
@@ -578,8 +578,8 @@ fn st_find_tensor_in_mem(base: u64, fsz: u64, name_ptr: u64, name_len: u64, out_
     let data_base: u64 = 8 + hdr_len
     let hdr_buf: u64 = base + 8
 
-    buf pair: [u64; 2]
-    buf desc: [u64; 8]
+    let pair: [u64; 2]
+    let desc: [u64; 8]
     let p: u64 = st_skip_ws(hdr_buf, 0, hdr_len)
     if p >= hdr_len or ptr_read_u8(hdr_buf + p) != 123 { return 0 }
     p = p + 1
@@ -642,8 +642,8 @@ fn hf_config_parse_buf(buf: u64, len: u64) cap(io) -> i64 =
     hf_cfg[7] = 0x461C4000   // default rope_theta = 10000.0f
     hf_cfg[8] = 0x3727C5AC   // default rms_norm_eps = 1e-5f
 
-    buf pair: [u64; 2]
-    buf vtmp: [u64; 1]
+    let pair: [u64; 2]
+    let vtmp: [u64; 1]
     let p: u64 = st_skip_ws(buf, 0, len)
     if p >= len or ptr_read_u8(buf + p) != 123 { return -1 }
     p = p + 1

@@ -13,7 +13,7 @@
 //   `gpu/cuda_driver.vlv`, `gpu/ptx_llm_kernels.vlv`.
 // ===========================================================================
 
-import "gpu_kernels_unified.vlv" as gku_d
+include "gpu_kernels_unified.vlv"
 
 // gpu_st:
 //   [0] = active_device (0=CPU, 1=Vulkan GPU)
@@ -97,7 +97,7 @@ fn gd_build_pipe(spv_bytes: u32) cap(io) -> u64 =
     vkc_create_pipeline(ptr_of(spv_words), u64(spv_bytes))
 
 fn gd_build_unified_pipe(kind: u32) cap(io) -> u64 =
-    let (sp, sn) = gku_d.vk_stage_aligned(kind)
+    let (sp, sn) = vk_stage_aligned(kind)
     if sp == 0 or sn == 0 { return 0 }
     vkc_create_pipeline(sp, sn)
 
@@ -140,7 +140,7 @@ fn gpu_init_backend(dev_mode: u64) cap(io) -> i64 =
     }
 
     // Report compiler-emitted PTX 8.4 (`sm_90a`) bytes & probe libcuda.so.1 gracefully
-    gpu_st[3] = gku_d.ptx_total_bytes()
+    gpu_st[3] = ptx_total_bytes()
     gpu_st[2] = u64(cuda_available())
 
     // Initialize Vulkan 1.3 compute runtime
@@ -603,7 +603,7 @@ fn gpu_run_selftest() cap(io) -> i64 =
         if h >= nh { break }
         let kvh: u32 = h / 4
         let mx: f64 = -1000000000.0
-        buf scs: [f64; 64]
+        let scs: [f64; 64]
         t = 0
         loop {
             if t >= seq_len { break }
@@ -619,7 +619,7 @@ fn gpu_run_selftest() cap(io) -> i64 =
             t = t + 1
         }
         let ls: f64 = 0.0
-        buf wts: [f64; 64]
+        let wts: [f64; 64]
         t = 0
         loop { if t >= seq_len { break }; let w: f64 = exp_f64(scs[t] - mx); wts[t] = w; ls = ls + w; t = t + 1 }
         let d: u32 = 0

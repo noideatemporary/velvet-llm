@@ -1,0 +1,367 @@
+// ===========================================================================
+// Velvet-LLM VFuse Lossless Self-Speculation, KV-Page Visibility Culling &
+// Demand-Pulled LM-Head Verification + Live Benchmark (`tests/test_vfuse_llm.vlv`)
+// ---------------------------------------------------------------------------
+// Verifies:
+//   1. Wall-1 SMT proofs (`VfuseLlmLaws` + top-level formal laws, 0 unknown)
+//   2. Live head-to-head benchmarks on BOTH real local models (14 threads):
+//        - models/SmolLM2-135M-Instruct-Q8_0.gguf
+//        - models/qwen2.5-1.5b-instruct-q4_0.gguf
+//      across 3 realistic workloads (64 tokens each):
+//        - Workload 1: Code / Refactor prompt
+//        - Workload 2: Structured JSON / Summary prompt
+//        - Workload 3: Open-ended prose prompt
+//      Asserts 100% BIT-EXACT (`diff == 0`) token IDs on EVERY workload and
+//      strict PagedKV conservation (`kv_conservation_ok() == 1`).
+//   3. Live KV-Page Visibility Bounding Summary culling telemetry
+//      (`% KV pages skippable`, `max_abs_err` vs exact `paged_attn_one_head`).
+//   4. Live Demand-Pulled LM-Head Shortlist exactness (`max_abs_err == 0`,
+//      `% vocab rows skipped`, top-1 hit rate).
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "src/io_util.vlv"
+include "src/gguf.vlv"
+include "src/tokenizer.vlv"
+include "src/paged_kv_proof.vlv"
+include "src/paged_kv.vlv"
+include "src/threadpool.vlv"
+include "src/kernels_cpu.vlv"
+include "src/quant_ext.vlv"
+include "src/model.vlv"
+include "src/vfuse_llm.vlv"
+
+const PATH_SMOLLM2: [u8] = "models/SmolLM2-135M-Instruct-Q8_0.gguf\u0000"
+const PATH_QWEN15B: [u8] = "models/qwen2.5-1.5b-instruct-q4_0.gguf\u0000"
+
+const NAME_SMOLLM2: [u8] = "SmolLM2-135M-Q8_0\u0000"
+const NAME_QWEN15B: [u8] = "Qwen2.5-1.5B-Q4_0\u0000"
+
+const WL_NAME_CODE:  [u8] = "W1_Code_Refactor\u0000"
+const WL_NAME_JSON:  [u8] = "W2_JSON_Summary\u0000"
+const WL_NAME_PROSE: [u8] = "W3_Open_Prose\u0000"
+
+// Workload 1: Code / Refactor prompt (realistic refactor reusing signatures & fields)
+const P_CODE: [u8] = "<|im_start|>user\nRefactor the following Python function to add input validation and type hints while keeping the exact function name and parameter names:\n```python\ndef compute_order_total(order_items, tax_rate, discount_percent):\n    subtotal = 0.0\n    for item in order_items:\n        subtotal += item['price'] * item['quantity']\n    discount_amount = subtotal * (discount_percent / 100.0)\n    taxable_amount = subtotal - discount_amount\n    tax_amount = taxable_amount * tax_rate\n    return taxable_amount + tax_amount\n```\nReturn the refactored code.<|im_end|>\n<|im_start|>assistant\n"
+
+// Workload 2: Structured JSON / Summary prompt (realistic schema extraction & summary)
+const P_JSON: [u8] = "<|im_start|>user\nConvert these three server records into a JSON array using the exact keys \"hostname\", \"region\", \"cpu_cores\", \"memory_gb\", and \"status\":\n1) hostname: velvet-node-01, region: eu-central, cpu_cores: 32, memory_gb: 128, status: active\n2) hostname: velvet-node-02, region: eu-central, cpu_cores: 32, memory_gb: 128, status: active\n3) hostname: velvet-node-03, region: us-east, cpu_cores: 64, memory_gb: 256, status: standby\nOutput valid JSON only.<|im_end|>\n<|im_start|>assistant\n"
+
+// Workload 3: Open-ended prose prompt (pure open-ended generation)
+const P_PROSE: [u8] = "<|im_start|>user\nWrite a vivid paragraph describing an autumn morning walk through an ancient mountain pine forest as mist lifts off a quiet lake.<|im_end|>\n<|im_start|>assistant\n"
+
+// Long context prompt (~240+ tokens) for real KV-page visibility culling telemetry
+const P_LONG_KV: [u8] = "<|im_start|>user\nHere is an architectural log from a distributed inference cluster:\nNode alpha-01 processed 1420 requests in region eu-central with average latency 18.4 ms and peak memory 6.2 GB. Node alpha-02 processed 1395 requests in region eu-central with average latency 19.1 ms and peak memory 6.1 GB. Node beta-01 processed 2110 requests in region us-east with average latency 22.7 ms and peak memory 8.4 GB. Node beta-02 processed 2088 requests in region us-east with average latency 21.9 ms and peak memory 8.3 GB. Node gamma-01 processed 980 requests in region ap-south with average latency 15.2 ms and peak memory 4.9 GB. Node gamma-02 processed 1012 requests in region ap-south with average latency 15.6 ms and peak memory 5.0 GB. Every node uses 16-token paged KV blocks with tenant-isolated prefix caching and deterministic greedy verification. Storage replication completed with zero checksum errors across all 64 shards, and all health probes reported green status over the last 24 hours.\nQuestion: Which node processed the highest number of requests and in which region?<|im_end|>\n<|im_start|>assistant\n"
+
+state t_ptoks:    [u32; 1024].align(64)
+state t_base_out: [u32; 128].align(64)
+state t_vf_out:   [u32; 128].align(64)
+state t_out_ref:  [f32; 256].align(64)
+state t_out_cul:  [f32; 256].align(64)
+state t_cand_ids: [u32; 256].align(64)
+state t_q_probe:  [f32; 4096].align(64)
+state t_h_probe:  [f32; 4096].align(64)
+state t_h_qs:     [u8; 4096].align(64)
+state t_h_ds:     [u8; 2048].align(64)
+state t_failures: [u64; 1].align(64)
+
+fn t_put_u64_2(x100: u64) cap(io) -> u64 =
+    _ = io_put_u64(x100 / 100)
+    _ = io_putc(46)
+    let r: u64 = x100 % 100
+    if r < 10 { _ = io_putc(48) }
+    _ = io_put_u64(r)
+    0
+
+fn t_put_f32_5(val: f32) cap(io) -> u64 =
+    let v: f32 = val
+    if v < 0.0 {
+        _ = io_putc(45)
+        v = bits_to_f32(f32_to_bits(v) & 0x7FFFFFFF)
+    }
+    let sc: i64 = f64_to_i64(f64(v) * 100000.0 + 0.5)
+    let ip: u64 = u64(sc / 100000)
+    let fp: u64 = u64(sc % 100000)
+    _ = io_put_u64(ip)
+    _ = io_putc(46)
+    if fp < 10000 { _ = io_putc(48) }
+    if fp < 1000  { _ = io_putc(48) }
+    if fp < 100   { _ = io_putc(48) }
+    if fp < 10    { _ = io_putc(48) }
+    _ = io_put_u64(fp)
+    0
+
+// ---------------------------------------------------------------------------
+// 1. Unit Tests of Wall-1 Proved Core Functions
+// ---------------------------------------------------------------------------
+
+fn test_wall1_unit_checks() cap(io) -> u64 =
+    let ok: u64 = 1
+    // Acceptance count checks
+    if vfl_spec_accept_count_4(10, 10, 20, 20, 30, 99, 40, 40, 4) != 2 { ok = 0 }
+    if vfl_spec_accept_count_4(10, 10, 20, 20, 30, 30, 40, 40, 4) != 4 { ok = 0 }
+    if vfl_spec_accept_count_4(10, 11, 20, 20, 30, 30, 40, 40, 4) != 0 { ok = 0 }
+    if vfl_verify_laws(100, 3, 4) != 104 { ok = 0 }
+    if vfl_spec_out_count(3, 4) != 4 { ok = 0 }
+    if vfl_spec_rejected_slots(3, 4) != 1 { ok = 0 }
+
+    // KV-page visibility culling checks (sink + recent window NEVER skipped)
+    if vfl_kv_page_should_skip(0, 16, 1, 2, -999999, 0) != 0 { ok = 0 }
+    if vfl_kv_page_should_skip(14, 16, 1, 2, -999999, 0) != 0 { ok = 0 }
+    if vfl_kv_page_should_skip(15, 16, 1, 2, -999999, 0) != 0 { ok = 0 }
+    if vfl_kv_page_should_skip(5, 16, 1, 2, -100000, 0) != 1 { ok = 0 }
+    if vfl_kv_page_should_skip(5, 16, 1, 2, 100, 0) != 0 { ok = 0 }
+
+    // Shortlist exactness & epoch freshness
+    if vfl_demand_shortlist_exact(500, 400) != 1 { ok = 0 }
+    if vfl_demand_shortlist_exact(400, 400) != 0 { ok = 0 }
+    if vfl_epoch_fresh(7, 7, 1) != 1 { ok = 0 }
+    if vfl_epoch_fresh(6, 7, 1) != 0 { ok = 0 }
+
+    _ = io_put_cstr("WALL1_CORE_UNIT_CHECK status=")
+    if ok == 1 {
+        _ = io_put_cstr("PASS\n")
+    } else {
+        _ = io_put_cstr("FAIL\n")
+        t_failures[0] = t_failures[0] + 1
+    }
+    _ = io_flush()
+    ok
+
+// ---------------------------------------------------------------------------
+// 2. Live Workload Benchmark: Standard B=1 vs VFuse Lossless Decode
+// ---------------------------------------------------------------------------
+
+fn run_workload(model_name_p: u64, wl_name_p: u64, prompt_p: u64, prompt_len: u64, max_new: u64, draft_k: u64) cap(io) -> u64 =
+    let n_ptoks: u64 = tok_encode(prompt_p, prompt_len, ptr_of(t_ptoks), 1024, 0)
+
+    // 1. Standard B=1 baseline (`model_decode_one`)
+    let n_base: u64 = vfl_baseline_decode(ptr_of(t_ptoks), n_ptoks, ptr_of(t_base_out), max_new, 0)
+    let base_dec_ns: u64 = vfl_stats[9]
+    let base_dec_toks: u64 = if n_base > 1 { n_base - 1 } else { 1 }
+    let base_tps_x100: u64 = if base_dec_ns > 0 { (base_dec_toks * 100000000000) / base_dec_ns } else { 0 }
+    let cons_base: u64 = kv_conservation_ok()
+
+    // 2. VFuse Lossless Self-Speculative Decode (`vfl_decode_lossless`)
+    let n_vf: u64 = vfl_decode_lossless(ptr_of(t_ptoks), n_ptoks, ptr_of(t_vf_out), max_new, draft_k, 0)
+    let vf_dec_ns: u64 = vfl_stats[9]
+    let drafted: u64 = vfl_stats[1]
+    let accepted: u64 = vfl_stats[2]
+    let t_steps: u64 = vfl_stats[3]
+    let ng_steps: u64 = vfl_stats[4]
+    let ng_acc: u64 = vfl_stats[5]
+    let ls_steps: u64 = vfl_stats[6]
+    let ls_acc: u64 = vfl_stats[7]
+    let draft_ns: u64 = vfl_stats[10]
+    let verify_ns: u64 = vfl_stats[11]
+    let rb_blks: u64 = vfl_stats[12]
+    let fb_b1: u64 = vfl_stats[13]
+    let ng_dr: u64 = vfl_stats[14]
+    let ls_dr: u64 = vfl_stats[15]
+    let vf_dec_toks: u64 = if n_vf > 1 { n_vf - 1 } else { 1 }
+    let vf_tps_x100: u64 = if vf_dec_ns > 0 { (vf_dec_toks * 100000000000) / vf_dec_ns } else { 0 }
+    let cons_vf: u64 = kv_conservation_ok()
+
+    // 3. Strict bit-exact diff == 0 check!
+    let diffs: u64 = 0
+    let first_diff: i64 = -1
+    let i: u64 = 0
+    loop {
+        if i >= n_base or i >= n_vf { break }
+        if t_base_out[i] != t_vf_out[i] {
+            diffs = diffs + 1
+            if first_diff < 0 { first_diff = i64(i) }
+        }
+        i = i + 1
+    }
+    if n_base != n_vf or n_vf != max_new {
+        diffs = diffs + 1
+    }
+    if diffs != 0 or cons_base != 1 or cons_vf != 1 {
+        t_failures[0] = t_failures[0] + 1
+    }
+
+    let acc_pct_x100: u64 = if drafted > 0 { (accepted * 10000) / drafted } else { 0 }
+    let ng_pct_x100: u64 = if ng_dr > 0 { (ng_acc * 10000) / ng_dr } else { 0 }
+    let ls_pct_x100: u64 = if ls_dr > 0 { (ls_acc * 10000) / ls_dr } else { 0 }
+    let speedup_x100: u64 = if base_tps_x100 > 0 { (vf_tps_x100 * 100) / base_tps_x100 } else { 0 }
+
+    _ = io_put_cstr("BENCH model="); _ = io_put_cstr(model_name_p)
+    _ = io_put_cstr(" wl="); _ = io_put_cstr(wl_name_p)
+    _ = io_put_cstr(" ptoks="); _ = io_put_u64(n_ptoks)
+    _ = io_put_cstr(" gen="); _ = io_put_u64(n_vf)
+    _ = io_put_cstr(" diff="); _ = io_put_u64(diffs)
+    if first_diff >= 0 {
+        _ = io_put_cstr(" first_diff="); _ = io_put_i64(first_diff)
+        _ = io_put_cstr(" btok="); _ = io_put_u64(u64(t_base_out[u64(first_diff)]))
+        _ = io_put_cstr(" vtok="); _ = io_put_u64(u64(t_vf_out[u64(first_diff)]))
+    }
+    _ = io_put_cstr(" base_tps="); _ = t_put_u64_2(base_tps_x100)
+    _ = io_put_cstr(" vfuse_tps="); _ = t_put_u64_2(vf_tps_x100)
+    _ = io_put_cstr(" speedup="); _ = t_put_u64_2(speedup_x100); _ = io_putc(120)
+    _ = io_put_cstr(" accept="); _ = t_put_u64_2(acc_pct_x100); _ = io_putc(37)
+    _ = io_put_cstr(" (ng="); _ = io_put_u64(ng_acc); _ = io_putc(47); _ = io_put_u64(ng_dr)
+    _ = io_put_cstr("="); _ = t_put_u64_2(ng_pct_x100); _ = io_putc(37)
+    _ = io_put_cstr(" ls="); _ = io_put_u64(ls_acc); _ = io_putc(47); _ = io_put_u64(ls_dr)
+    _ = io_put_cstr("="); _ = t_put_u64_2(ls_pct_x100); _ = io_putc(37); _ = io_putc(41)
+    _ = io_put_cstr(" steps="); _ = io_put_u64(t_steps)
+    _ = io_put_cstr(" b1="); _ = io_put_u64(fb_b1)
+    _ = io_put_cstr(" draft_ms="); _ = t_put_u64_2(draft_ns / 10000)
+    _ = io_put_cstr(" verify_ms="); _ = t_put_u64_2(verify_ns / 10000)
+    _ = io_put_cstr(" rb_blks="); _ = io_put_u64(rb_blks)
+    _ = io_put_cstr(" kv_ok="); _ = io_put_u64(cons_vf)
+    _ = io_nl()
+    _ = io_flush()
+    diffs
+
+// ---------------------------------------------------------------------------
+// 3. Live KV-Page Visibility Culling & Demand LM-Head Telemetry on Real Model
+// ---------------------------------------------------------------------------
+
+fn run_kv_and_lmhead_telemetry(model_name_p: u64) cap(io) -> u64 =
+    let n_ptoks: u64 = tok_encode(ptr_of(P_LONG_KV), P_LONG_KV.len, ptr_of(t_ptoks), 1024, 0)
+    let sid_i: i64 = kv_seq_alloc(1)
+    if sid_i < 0 { t_failures[0] = t_failures[0] + 1; return 1 }
+    let sid: u64 = u64(sid_i)
+    if kv_seq_ensure_blocks(sid, n_ptoks + 4) == 0 {
+        _ = kv_seq_free(sid)
+        t_failures[0] = t_failures[0] + 1
+        return 1
+    }
+
+    // Prefill long context to populate live FP16 KV pages across all layers!
+    let full_logits: u64 = model_prefill_seq(sid, ptr_of(t_ptoks), 0, n_ptoks)
+    let dim: u64 = m_cfg[2]
+    let n_layers: u64 = m_cfg[4]
+    let n_heads: u64 = m_cfg[5]
+    let head_dim: u64 = m_cfg[7]
+    let n_rep: u64 = m_cfg[8]
+    let vocab: u64 = m_cfg[10]
+    let rms_eps: f32 = bits_to_f32(u32(m_cfg[14]))
+
+    // --- Part A: Demand-Pulled LM-Head Shortlist Exactness & Telemetry ---
+    // Save final normalized hidden state (from `m_bufs[1]` & quantized `m_bufs[8..9]`
+    // left live by `model_prefill_seq`!).
+    let top_tok: u64 = sample_argmax(full_logits, vocab)
+    _ = vfl_lmhead_shortlist_reset(256)
+    _ = vfl_lmhead_shortlist_add(top_tok)
+    _ = vfl_lmhead_shortlist_harvest(full_logits, vocab, 32)
+    let pi: u64 = 0
+    loop {
+        if pi >= n_ptoks { break }
+        _ = vfl_lmhead_shortlist_add(u64(t_ptoks[pi]))
+        pi = pi + 1
+    }
+    _ = vfl_lmhead_shortlist_seed_common(256)
+    let n_cand: u64 = vfl_sl_meta[1]
+
+    for i in 0..8 { vfl_lm_stats[i] = 0 }
+    let lm_err: f32 = vfl_lmhead_demand_verify(
+        m_bufs[1], m_bufs[8], m_bufs[9], full_logits, ptr_of(vfl_sl_ids), n_cand
+    )
+    let skip_rows_pct_x100: u64 = if vocab > 0 { ((vocab - n_cand) * 10000) / vocab } else { 0 }
+    if lm_err > 0.0001 or vfl_lm_stats[3] != 1 {
+        t_failures[0] = t_failures[0] + 1
+    }
+    _ = io_put_cstr("LMHEAD_DEMAND model="); _ = io_put_cstr(model_name_p)
+    _ = io_put_cstr(" vocab="); _ = io_put_u64(vocab)
+    _ = io_put_cstr(" shortlist="); _ = io_put_u64(n_cand)
+    _ = io_put_cstr(" rows_skipped="); _ = t_put_u64_2(skip_rows_pct_x100); _ = io_putc(37)
+    _ = io_put_cstr(" top1_hit="); _ = io_put_u64(vfl_lm_stats[3]); _ = io_putc(47); _ = io_put_u64(vfl_lm_stats[4])
+    _ = io_put_cstr(" max_abs_err="); _ = t_put_f32_5(lm_err)
+    _ = io_nl()
+
+    // --- Part B: KV-Page Visibility Bounding Summaries & Culling Telemetry ---
+    // Build exact per-page bounding summaries over all `n_ptoks` prefilled KV
+    // slots, then run `vfl_kv_probe_real_queries` across EVERY layer & head
+    // using the model's REAL RoPE-rotated queries for `top_tok` at `n_ptoks`!
+    let n_pgs: u64 = vfl_kv_summary_build_seq(sid, n_ptoks)
+    let kv_max_err: f32 = vfl_kv_probe_real_queries(sid, top_tok, n_ptoks, 1, 2, 9.0)
+
+    let tot_p: u64 = vfl_kv_stats[0]
+    let pin_p: u64 = vfl_kv_stats[1]
+    let ev_p: u64  = vfl_kv_stats[2]
+    let sk_p: u64  = vfl_kv_stats[3]
+    let unpin_p: u64 = if tot_p > pin_p { tot_p - pin_p } else { 1 }
+    let skip_all_x100: u64 = if tot_p > 0 { (sk_p * 10000) / tot_p } else { 0 }
+    let skip_mid_x100: u64 = (sk_p * 10000) / unpin_p
+    let cons_ok: u64 = if ev_p + sk_p == tot_p { 1 } else { 0 }
+    if cons_ok != 1 { t_failures[0] = t_failures[0] + 1 }
+
+    _ = io_put_cstr("KV_VIS_CULL model="); _ = io_put_cstr(model_name_p)
+    _ = io_put_cstr(" ctx_toks="); _ = io_put_u64(n_ptoks)
+    _ = io_put_cstr(" pages="); _ = io_put_u64(n_pgs)
+    _ = io_put_cstr(" heads="); _ = io_put_u64(vfl_kv_stats[5])
+    _ = io_put_cstr(" skipped="); _ = io_put_u64(sk_p); _ = io_putc(47); _ = io_put_u64(tot_p)
+    _ = io_put_cstr(" ("); _ = t_put_u64_2(skip_all_x100); _ = io_put_cstr("% all, ")
+    _ = t_put_u64_2(skip_mid_x100); _ = io_put_cstr("% interior)")
+    _ = io_put_cstr(" max_abs_err="); _ = t_put_f32_5(kv_max_err)
+    _ = io_put_cstr(" conserves="); _ = io_put_u64(cons_ok)
+    _ = io_nl()
+    _ = io_flush()
+
+    _ = kv_seq_free(sid)
+    0
+
+fn run_model_suite(path_p: u64, name_p: u64, n_threads: u64, draft_k: u64) cap(io) -> i64 =
+    _ = io_put_cstr("\n=== VFUSE_LLM SUITE: "); _ = io_put_cstr(name_p); _ = io_put_cstr(" ===\n")
+    _ = io_flush()
+    let rc: i64 = model_load(path_p, n_threads, 256, 16)
+    if rc < 0 {
+        _ = io_put_cstr("ERROR model_load rc="); _ = io_put_i64(rc); _ = io_nl(); _ = io_flush()
+        t_failures[0] = t_failures[0] + 1
+        return rc
+    }
+    let vrc: i64 = vfl_init()
+    if vrc < 0 {
+        _ = io_put_cstr("ERROR vfl_init rc="); _ = io_put_i64(vrc); _ = io_nl(); _ = io_flush()
+        _ = model_close()
+        t_failures[0] = t_failures[0] + 1
+        return vrc
+    }
+
+    _ = io_put_cstr("MODEL_INFO layers="); _ = io_put_u64(m_cfg[4])
+    _ = io_put_cstr(" active_draft_layers="); _ = io_put_u64(vfl_ls_cfg[1])
+    _ = io_put_cstr(" dim="); _ = io_put_u64(m_cfg[2])
+    _ = io_put_cstr(" vocab="); _ = io_put_u64(m_cfg[10])
+    _ = io_put_cstr(" lm_head_gtype="); _ = io_put_u64(m_glob_w[4])
+    _ = io_put_cstr(" threads="); _ = io_put_u64(m_cfg[23])
+    _ = io_nl()
+    _ = io_flush()
+
+    // Warmup run (8 tokens) so CPU turbo & instruction caches are steady
+    let w_n: u64 = tok_encode(ptr_of(P_PROSE), P_PROSE.len, ptr_of(t_ptoks), 1024, 0)
+    _ = vfl_baseline_decode(ptr_of(t_ptoks), w_n, ptr_of(t_base_out), 8, 0)
+
+    // 3 Workloads (64 tokens each)
+    _ = run_workload(name_p, ptr_of(WL_NAME_CODE),  ptr_of(P_CODE),  P_CODE.len,  64, draft_k)
+    _ = run_workload(name_p, ptr_of(WL_NAME_JSON),  ptr_of(P_JSON),  P_JSON.len,  64, draft_k)
+    _ = run_workload(name_p, ptr_of(WL_NAME_PROSE), ptr_of(P_PROSE), P_PROSE.len, 64, draft_k)
+
+    // KV-Page Visibility Culling + Demand LM-Head Telemetry
+    _ = run_kv_and_lmhead_telemetry(name_p)
+
+    _ = vfl_close()
+    _ = model_close()
+    0
+
+fn main() cap(io) -> i64 =
+    t_failures[0] = 0
+    _ = io_put_cstr("=== Velvet-LLM VFuse Lossless Verification & Live Benchmark ===\n")
+    _ = io_flush()
+
+    _ = test_wall1_unit_checks()
+
+    // Suite 1: SmolLM2-135M-Instruct-Q8_0 (14 threads, K=4)
+    _ = run_model_suite(ptr_of(PATH_SMOLLM2), ptr_of(NAME_SMOLLM2), 14, 4)
+
+    // Suite 2: Qwen2.5-1.5B-Instruct-Q4_0 (14 threads, K=4)
+    _ = run_model_suite(ptr_of(PATH_QWEN15B), ptr_of(NAME_QWEN15B), 14, 4)
+
+    _ = tp_shutdown()
+
+    _ = io_put_cstr("\n=== SUMMARY failures="); _ = io_put_u64(t_failures[0]); _ = io_put_cstr(" ===\n")
+    _ = io_flush()
+    if t_failures[0] == 0 { 0 } else { 1 }

@@ -1,0 +1,17 @@
+// ===========================================================================
+// Velvet-LLM 0-Import Browser WASM Module Entry (`wasm/velvet_llm_wasm.vlv`)
+// ---------------------------------------------------------------------------
+// Compiles cleanly with:
+//   /home/jan/velvet-lang/build/velvetc --allow-cap --target wasm \
+//     -I /home/jan/velvet-llm/wasm /home/jan/velvet-llm/wasm/velvet_llm_wasm.vlv \
+//     -o /home/jan/velvet-llm/build/velvet_llm_wasm.wasm
+// And passes 0-import audit via:
+//   /home/jan/velvet-lang/build/velvetc --lift-wasm \
+//     /home/jan/velvet-llm/build/velvet_llm_wasm.wasm
+// ===========================================================================
+
+include "velvet_llm_core.vlv"
+
+// Browser WASM self-check entry returning magic 0x564C4C4D ("VLLM")
+fn main() cap(io) -> u64 =
+    0x564C4C4D
