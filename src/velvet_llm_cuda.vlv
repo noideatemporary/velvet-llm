@@ -3,25 +3,28 @@
 // ---------------------------------------------------------------------------
 // 100% Pure Velvet — Zero C/C++, Zero Python, Zero nvcc / CUDA Toolkit!
 //
-// Embeds 46 portable NVIDIA PTX kernels (16 core `ptxe_*` + 9 fused vertical
-// mega-kernels `ptxm_*` + 15 hardware-`dp4a` turbo `ptxt_*` + 6 Tensor-Core/
-// Persistent `ptxtc_*`) compiled directly from Velvet (`with GPU(ptx, sm_80)`
-// + PTX 8.0/8.4 emitters -> runs on Ampere A100/RTX 30xx, Ada RTX 40xx/L40S,
-// Hopper H100/H200, Blackwell B200/RTX 50xx via `libcuda.so.1`), featuring:
-//   - NVIDIA JIT error log reporting (`cuModuleLoadDataEx` 8 KiB log buffer)
-//   - Hardware `dp4a.s32.s32` + 4-warps/CTA Q4_0/Q8_0/Q4_K/Q6_K (`--turbo`)
+// Embeds 55 portable NVIDIA PTX kernels (16 core `ptxe_*` + 9 fused vertical
+// mega-kernels `ptxm_*` + 15 hardware-`dp4a` turbo `ptxt_*` + 8 load-time
+// model-specialized JIT `ptxjs_*` + 1 full-model 1-launch persistent decode
+// megakernel `ptxp_persistent_decode` + 6 Tensor-Core/Persistent `ptxtc_*`)
+// compiled directly from Velvet (`with GPU(ptx, sm_80)` + PTX 8.0/8.4
+// emitters -> runs on Ampere A100/RTX 30xx, Ada RTX 40xx/L40S, Hopper
+// H100/H200, Blackwell B200/RTX 50xx via `libcuda.so.1`), featuring:
+//   - Load-time model-specialized JIT PTX (`--jit`: 2-row `dp4a` + fused QKV)
+//   - 1-launch full-model persistent decode megakernel (`--persistent`)
+//   - Hardware `dp4a.s32.s32` 4-token batched `--turbo --vfuse` decode
 //   - Real end-to-end CUDA Graph capture, `cuGraphExecUpdate` & `cuGraphLaunch`
-//   - Live hardware `--selftest` (46-kernel JIT + 15 live GPU kernel oracles)
-//   - `--dump-ptx <dir>` (exports all 46 `.ptx` files for `ptxas` inspection)
+//   - Live hardware `--selftest` (55-kernel JIT + 18 live GPU kernel oracles)
+//   - `--dump-ptx <dir>` (exports all 55 `.ptx` files for `ptxas` inspection)
 //   - `--chat` (ChatML), `--top5` (exact prefill logit check), `--bench`
-//     (`llama-bench`-style pp64/pp128/tg64/tg128 across Standard/Mega/VFuse/Turbo)
 //
 // Usage:
 //   velvet-llm-cuda --info
 //   velvet-llm-cuda --selftest
 //   velvet-llm-cuda --dump-ptx <dir>
 //   velvet-llm-cuda --model <model.gguf> [--prompt TEXT] [--chat] [--top5]
-//                   [--max-new N] [--turbo] [--mega] [--vfuse] [--graph] [--bench]
+//                   [--max-new N] [--jit] [--persistent] [--turbo] [--mega]
+//                   [--vfuse] [--graph] [--bench]
 // ===========================================================================
 
 include "std/linux.vlv"
@@ -62,6 +65,8 @@ const VCF_DUMP_PTX: [u8] = "--dump-ptx"
 const VCF_GRAPH:    [u8] = "--graph"
 const VCF_MEGA:     [u8] = "--mega"
 const VCF_TURBO:    [u8] = "--turbo"
+const VCF_JIT:      [u8] = "--jit"
+const VCF_PERSIST:  [u8] = "--persistent"
 const VCF_VFUSE:    [u8] = "--vfuse"
 const VCF_CHAT:     [u8] = "--chat"
 const VCF_TOP5:     [u8] = "--top5"
@@ -180,20 +185,76 @@ fn vc_validate_turbo_ptx() cap(io) -> (u32, u64) =
     }
     (t_ok, t_bytes)
 
+fn vc_fill_ref_pcfg() cap(io) -> u32 =
+    // Qwen2.5-1.5B-Instruct-Q4_0 reference geometry for --info / --dump-ptx / --selftest JIT
+    cm_pcfg[0]  = 1536        // dim
+    cm_pcfg[1]  = 8960        // hdim
+    cm_pcfg[2]  = 28          // n_layers
+    cm_pcfg[3]  = 12          // n_heads
+    cm_pcfg[4]  = 2           // n_kv_heads
+    cm_pcfg[5]  = 128         // head_dim
+    cm_pcfg[6]  = 151936      // vocab
+    cm_pcfg[7]  = 0           // NeoX RoPE
+    cm_pcfg[8]  = 0x358637BD  // eps = 1e-6
+    cm_pcfg[9]  = 0x3DB504F3  // inv_sqrt_d = 1/sqrt(128)
+    cm_pcfg[10] = 2           // Q4_0 embed
+    cm_pcfg[11] = 14          // Q6_K lm_head
+    cm_pcfg[12] = 2048        // max_ctx
+    cm_pcfg[13] = 524288      // layer_kv_elems
+    cm_pcfg[14] = 0           // emb_byte_off
+    cm_pcfg[15] = 0           // out_norm_f32_off
+    cm_pcfg[16] = 0           // lm_head_byte_off
+    cm_pcfg[17] = 1           // has_qkv_bias
+    0
+
+fn vc_emit_ref_js(idx: u32) cap(io) -> u64 =
+    if idx == PTXJS_K_Q4_0_GEMV_2ROW or idx == PTXJS_K_Q8_0_GEMV_2ROW {
+        ptxjs_emit(idx, 48, 0, 0, ptr_of(vc_tc_buf), 32768)
+    } else if idx == PTXJS_K_Q4_K_GEMV_2ROW or idx == PTXJS_K_Q6_K_GEMV_2ROW
+              or idx == PTXJS_K_Q4_K_DP4A_GEMM4 or idx == PTXJS_K_Q6_K_DP4A_GEMM4 {
+        ptxjs_emit(idx, 6, 0, 0, ptr_of(vc_tc_buf), 32768)
+    } else {
+        ptxjs_emit(idx, 1536, 256, 0, ptr_of(vc_tc_buf), 32768)
+    }
+
+fn vc_validate_jit_and_pers_ptx() cap(io) -> (u32, u64, u64) =
+    let ok: u32 = 1
+    let js_bytes: u64 = 0
+    let ji: u32 = 0
+    let jcnt: u32 = ptxjs_count()
+    loop {
+        if ji >= jcnt { break }
+        let jn: u64 = vc_emit_ref_js(ji)
+        if jn == 0 { ok = 0 }
+        else {
+            js_bytes = js_bytes + jn
+            if ptxjs_validate_ptx(ptr_of(vc_tc_buf), jn, ji) != 0 { ok = 0 }
+        }
+        ji = ji + 1
+    }
+    _ = vc_fill_ref_pcfg()
+    let pn: u64 = ptxp_emit_persistent(ptr_of(cm_pcfg), ptr_of(cm_pbuf), 65536)
+    if pn == 0 or ptxp_validate_ptx(ptr_of(cm_pbuf), pn) != 0 { ok = 0 }
+    (ok, js_bytes, pn)
+
 fn vc_print_info() cap(io) -> i64 =
     let has_cuda: u32 = cm_probe()
     let inv_rc: u32 = cm_validate_invariants()
     let tc_cnt: u32 = ptc_kernel_count()
     let tb_cnt: u32 = ptxt_count()
+    let js_cnt: u32 = ptxjs_count()
     let (tc_ok, tc_bytes) = vc_validate_tc_ptx()
     let (tb_ok, tb_bytes) = vc_validate_turbo_ptx()
-    let tot_ptx: u32 = gke_ptx_count() + gmk_ptx_count() + tb_cnt + tc_cnt
-    let tot_ptx_b: u64 = gke_ptx_total_bytes() + gmk_ptx_total_bytes() + tb_bytes + tc_bytes
+    let (jp_ok, js_bytes, p_bytes) = vc_validate_jit_and_pers_ptx()
+    let tot_ptx: u32 = gke_ptx_count() + gmk_ptx_count() + tb_cnt + js_cnt + 1 + tc_cnt
+    let tot_ptx_b: u64 = gke_ptx_total_bytes() + gmk_ptx_total_bytes() + tb_bytes + js_bytes + p_bytes + tc_bytes
     _ = vc_puts("VELVET_CUDA_ENGINE ptx_arch=sm_80,sm_89,sm_90a kernels=")
     _ = io_put_u64(u64(tot_ptx))
     _ = vc_puts(" base_ptx="); _ = io_put_u64(u64(gke_ptx_count()))
     _ = vc_puts(" mega_ptx="); _ = io_put_u64(u64(gmk_ptx_count()))
     _ = vc_puts(" turbo_dp4a_ptx="); _ = io_put_u64(u64(tb_cnt))
+    _ = vc_puts(" jit_spec_ptx="); _ = io_put_u64(u64(js_cnt))
+    _ = vc_puts(" persistent_ptx=1")
     _ = vc_puts(" tc_persistent_ptx="); _ = io_put_u64(u64(tc_cnt))
     _ = vc_puts(" ptx_bytes="); _ = io_put_u64(tot_ptx_b)
     _ = vc_puts(" vk_ext_kernels="); _ = io_put_u64(u64(gke_vk_count()))
@@ -201,7 +262,7 @@ fn vc_print_info() cap(io) -> i64 =
     _ = vc_puts(" persistent_launches=1 mega_launches="); _ = io_put_u64(u64(gmk_launches_mega()))
     _ = io_putc(47); _ = io_put_u64(u64(gmk_launches_unfused(1)))
     _ = vc_puts(" cuda_available="); _ = io_put_u64(u64(has_cuda))
-    let all_ok: u32 = if inv_rc == 0 and tc_ok == 1 and tb_ok == 1 { 1 } else { 0 }
+    let all_ok: u32 = if inv_rc == 0 and tc_ok == 1 and tb_ok == 1 and jp_ok == 1 { 1 } else { 0 }
     _ = vc_puts(" invariants_ok="); _ = io_put_u64(u64(all_ok))
     if has_cuda == 1 {
         _ = vc_puts(" sm="); _ = io_put_u64(u64(cm_device_sm_major()))
@@ -313,7 +374,36 @@ fn vc_run_dump_ptx(dir_p: u64, dir_n: u64) cap(io) -> i64 =
         tb = tb + 1
     }
 
-    // 4. 6 Tensor-Core & Persistent `ptxtc_*` PTX 8.4 kernels
+    // 4. 8 load-time model-specialized JIT `ptxjs_*` PTX 8.0 kernels
+    let ji: u32 = 0
+    let cnt_js: u32 = ptxjs_count()
+    loop {
+        if ji >= cnt_js { break }
+        let jn: u64 = vc_emit_ref_js(ji)
+        let w: i64 = vc_write_ptx_file(dir_p, dir_n, ptxjs_name(ji), ptr_of(vc_tc_buf), jn)
+        if w <= 0 {
+            _ = vc_puts("CUDA_DUMP_PTX_ERR kernel="); _ = io_put_cstr(ptxjs_name(ji))
+            _ = vc_puts(" rc="); _ = io_put_i64(w); _ = io_nl(); _ = io_flush()
+            return 6
+        }
+        files = files + 1
+        tot_bytes = tot_bytes + u64(w)
+        ji = ji + 1
+    }
+
+    // 5. 1 full-model 1-launch persistent decode megakernel `ptxp_persistent_decode`
+    _ = vc_fill_ref_pcfg()
+    let pn: u64 = ptxp_emit_persistent(ptr_of(cm_pcfg), ptr_of(cm_pbuf), 65536)
+    let pw: i64 = vc_write_ptx_file(dir_p, dir_n, ptxp_kernel_name(), ptr_of(cm_pbuf), pn)
+    if pw <= 0 {
+        _ = vc_puts("CUDA_DUMP_PTX_ERR kernel="); _ = io_put_cstr(ptxp_kernel_name())
+        _ = vc_puts(" rc="); _ = io_put_i64(pw); _ = io_nl(); _ = io_flush()
+        return 7
+    }
+    files = files + 1
+    tot_bytes = tot_bytes + u64(pw)
+
+    // 6. 6 Tensor-Core & Persistent `ptxtc_*` PTX 8.4 kernels
     let ti: u32 = 0
     let cnt3: u32 = ptc_kernel_count()
     loop {
@@ -344,11 +434,12 @@ fn vc_run_selftest() cap(io) -> i64 =
     let inv_rc: u32 = cm_validate_invariants()
     let (tc_ok, _tc_b) = vc_validate_tc_ptx()
     let (tb_ok, _tb_b) = vc_validate_turbo_ptx()
-    let inv_all: u32 = if inv_rc == 0 and tc_ok == 1 and tb_ok == 1 { 1 } else { 0 }
+    let (jp_ok, _js_b, _p_b) = vc_validate_jit_and_pers_ptx()
+    let inv_all: u32 = if inv_rc == 0 and tc_ok == 1 and tb_ok == 1 and jp_ok == 1 { 1 } else { 0 }
 
     if cm_probe() == 0 {
         _ = vc_puts("VELVET_CUDA_NO_DEVICE invariants_ok="); _ = io_put_u64(u64(inv_all))
-        _ = vc_puts(" kernels=46 (no NVIDIA GPU detected on host; static invariants verified)\n")
+        _ = vc_puts(" kernels=55 (no NVIDIA GPU detected on host; static invariants verified)\n")
         _ = io_flush()
         return if inv_all == 1 { 0 } else { 1 }
     }
@@ -370,11 +461,44 @@ fn vc_run_selftest() cap(io) -> i64 =
         return 1
     }
 
-    // JIT-compile all 6 `ptxtc_*` Tensor-Core/Persistent kernels via `cuModuleLoadDataEx`
     let jit_ok: u32 = CM_TOTAL_KERNELS + PTXT_KERNEL_COUNT
     let jit_att: u32 = CM_TOTAL_KERNELS + PTXT_KERNEL_COUNT
     let jit_skip: u32 = 0
     let jit_fail: u32 = 0
+
+    // JIT-compile all 8 `ptxjs_*` specialized JIT kernels via `cuModuleLoadDataEx`
+    let ji: u32 = 0
+    let js_cnt: u32 = ptxjs_count()
+    loop {
+        if ji >= js_cnt { break }
+        jit_att = jit_att + 1
+        let nm: u64 = ptxjs_name(ji)
+        let jn: u64 = vc_emit_ref_js(ji)
+        let tmp_mod: [u64; 1]
+        tmp_mod[0] = 0
+        if jn == 0 or cm_load_ptx_module(ptr_of(vc_tc_buf), jn, nm, ptr_of(tmp_mod)) != 0 {
+            jit_fail = jit_fail + 1
+        } else {
+            jit_ok = jit_ok + 1
+            if tmp_mod[0] != 0 and cm_fp[7] != 0 { _ = ffi_invoke(cm_fp[7], tmp_mod[0]) }
+        }
+        ji = ji + 1
+    }
+
+    // JIT-compile 1-launch persistent decode megakernel `ptxp_persistent_decode`
+    jit_att = jit_att + 1
+    _ = vc_fill_ref_pcfg()
+    let pn: u64 = ptxp_emit_persistent(ptr_of(cm_pcfg), ptr_of(cm_pbuf), 65536)
+    let p_mod: [u64; 1]
+    p_mod[0] = 0
+    if pn == 0 or cm_load_ptx_module(ptr_of(cm_pbuf), pn, ptxp_kernel_name(), ptr_of(p_mod)) != 0 {
+        jit_fail = jit_fail + 1
+    } else {
+        jit_ok = jit_ok + 1
+        if p_mod[0] != 0 and cm_fp[7] != 0 { _ = ffi_invoke(cm_fp[7], p_mod[0]) }
+    }
+
+    // JIT-compile all 6 `ptxtc_*` Tensor-Core/Persistent kernels via `cuModuleLoadDataEx`
     let ti: u32 = 0
     let tc_cnt: u32 = ptc_kernel_count()
     loop {
@@ -404,23 +528,23 @@ fn vc_run_selftest() cap(io) -> i64 =
     }
     _ = vc_puts("CUDA_SELFTEST_JIT "); _ = io_put_u64(u64(jit_ok))
     _ = io_putc(47); _ = io_put_u64(u64(jit_att))
-    _ = vc_puts(" total=46 skipped_arch="); _ = io_put_u64(u64(jit_skip))
+    _ = vc_puts(" total=55 skipped_arch="); _ = io_put_u64(u64(jit_skip))
     if jit_fail == 0 { _ = vc_puts(" JIT_OK\n") } else { _ = vc_puts(" JIT_FAIL\n") }
     _ = io_flush()
 
-    // Execute all 15 live GPU kernel verification tests against CPU reference oracles!
+    // Execute all 18 live GPU kernel verification tests against CPU reference oracles!
     let passed: u32 = cm_run_selftest_kernels()
     _ = cm_selftest_close_ctx()
 
-    if inv_all == 1 and jit_fail == 0 and passed == 15 {
+    if inv_all == 1 and jit_fail == 0 and passed == 18 {
         _ = vc_puts("CUDA_SELFTEST_PASS jit="); _ = io_put_u64(u64(jit_ok))
         _ = io_putc(47); _ = io_put_u64(u64(jit_att))
-        _ = vc_puts(" kernels=15/15\n"); _ = io_flush()
+        _ = vc_puts(" kernels=18/18\n"); _ = io_flush()
         return 0
     }
     _ = vc_puts("CUDA_SELFTEST_FAIL jit="); _ = io_put_u64(u64(jit_ok))
     _ = io_putc(47); _ = io_put_u64(u64(jit_att))
-    _ = vc_puts(" kernels="); _ = io_put_u64(u64(passed)); _ = vc_puts("/15\n"); _ = io_flush()
+    _ = vc_puts(" kernels="); _ = io_put_u64(u64(passed)); _ = vc_puts("/18\n"); _ = io_flush()
     1
 
 // ---------------------------------------------------------------------------
@@ -473,10 +597,10 @@ fn vc_extract_and_print_top5(logits_p: u64, vocab: u64) cap(io) -> u64 =
 //            Standard, `--mega`, and `--mega --vfuse`!
 // ---------------------------------------------------------------------------
 
-// mode: 0=standard, 1=mega, 2=mega+vfuse, 3=turbo_dp4a; returns tok/s * 100 for (pp64, pp128, tg64, tg128)
+// mode: 0=standard, 1=mega, 2=turbo_dp4a, 3=jit_2row, 4=turbo+vfuse, 5=persistent_1
 fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) cap(io) -> u32 =
     let vocab: u64 = cm_cfg[9]
-    let g_mode: u64 = if mode == 3 { 2 } else { mode }
+    let g_mode: u64 = if mode == 3 { 3 } else if mode == 2 { 2 } else { mode }
     // Build a realistic 128-token benchmark prompt by cycling seed prompt tokens
     let i: u64 = 0
     loop {
@@ -488,28 +612,30 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
     }
 
     // Warmup (8 tokens)
-    if mode == 2 { _ = cm_vfuse_reset() }
+    if mode == 4 { _ = cm_vfuse_reset() }
     i = 0
     loop {
         if i >= 8 { break }
-        if mode == 0 { _ = cm_forward_token(u64(vc_btoks[i]), i) }
-        else if mode == 3 { _ = cm_forward_token_turbo(u64(vc_btoks[i]), i) }
-        else { _ = cm_forward_token_mega(u64(vc_btoks[i]), i) }
+        if mode == 0      { _ = cm_forward_token(u64(vc_btoks[i]), i) }
+        else if mode == 1 { _ = cm_forward_token_mega(u64(vc_btoks[i]), i) }
+        else if mode == 2 { _ = cm_forward_token_turbo(u64(vc_btoks[i]), i) }
+        else if mode == 5 { _ = cm_forward_token_persistent(u64(vc_btoks[i]), i) }
+        else              { _ = cm_forward_token_jit(u64(vc_btoks[i]), i) }
         i = i + 1
     }
 
     // 1. pp64 (pos 0..63)
-    if mode == 2 { _ = cm_vfuse_reset() }
+    if mode == 4 { _ = cm_vfuse_reset() }
     let t0: u64 = now_ns()
     let cur: u64 = 1
-    if mode == 2 {
+    if mode == 4 {
         let p: u64 = 0
         let out4: [u32; 4]
         loop {
             if p >= 64 { break }
             _ = cm_vfuse_push_tok(vc_btoks[p]); _ = cm_vfuse_push_tok(vc_btoks[p + 1])
             _ = cm_vfuse_push_tok(vc_btoks[p + 2]); _ = cm_vfuse_push_tok(vc_btoks[p + 3])
-            _ = cm_forward_batch4(u64(vc_btoks[p]), u64(vc_btoks[p + 1]), u64(vc_btoks[p + 2]), u64(vc_btoks[p + 3]), p, ptr_of(out4))
+            _ = cm_forward_batch4_turbo(u64(vc_btoks[p]), u64(vc_btoks[p + 1]), u64(vc_btoks[p + 2]), u64(vc_btoks[p + 3]), p, ptr_of(out4))
             cur = u64(out4[3])
             p = p + 4
         }
@@ -517,7 +643,9 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
         let p: u64 = 0
         loop {
             if p >= 64 { break }
-            cur = if mode == 3 { cm_forward_token_turbo(u64(vc_btoks[p]), p) }
+            cur = if mode == 5 { cm_forward_token_persistent(u64(vc_btoks[p]), p) }
+                  else if mode == 3 { cm_forward_token_jit(u64(vc_btoks[p]), p) }
+                  else if mode == 2 { cm_forward_token_turbo(u64(vc_btoks[p]), p) }
                   else if mode == 1 { cm_forward_token_mega(u64(vc_btoks[p]), p) }
                   else { cm_forward_token(u64(vc_btoks[p]), p) }
             p = p + 1
@@ -529,11 +657,11 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
 
     // 2. tg64 (pos 64..127)
     let t2: u64 = now_ns()
-    if mode == 2 {
+    if mode == 4 {
         let g: u64 = 0
         loop {
             if g >= 64 { break }
-            let em: u64 = cm_vfuse_step_gpu(u32(cur), 64 + g, 64 - g, ptr_of(vc_gtoks) + (g << 2))
+            let em: u64 = cm_vfuse_step_gpu_turbo(u32(cur), 64 + g, 64 - g, ptr_of(vc_gtoks) + (g << 2))
             if em == 0 { break }
             g = g + em
             cur = u64(vc_gtoks[g - 1])
@@ -542,8 +670,10 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
         let g: u64 = 0
         loop {
             if g >= 64 { break }
-            cur = if use_graph == 1 { cm_forward_token_graph(cur, 64 + g, g_mode) }
-                  else if mode == 3 { cm_forward_token_turbo(cur, 64 + g) }
+            cur = if mode == 5 { cm_forward_token_persistent(cur, 64 + g) }
+                  else if use_graph == 1 { cm_forward_token_graph(cur, 64 + g, g_mode) }
+                  else if mode == 3 { cm_forward_token_jit(cur, 64 + g) }
+                  else if mode == 2 { cm_forward_token_turbo(cur, 64 + g) }
                   else if mode == 1 { cm_forward_token_mega(cur, 64 + g) }
                   else { cm_forward_token(cur, 64 + g) }
             g = g + 1
@@ -554,16 +684,16 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
     let tg64_tps: u64 = (64 * 100000000000) / tg64_ns
 
     // 3. pp128 (pos 0..127)
-    if mode == 2 { _ = cm_vfuse_reset() }
+    if mode == 4 { _ = cm_vfuse_reset() }
     let t4: u64 = now_ns()
-    if mode == 2 {
+    if mode == 4 {
         let p: u64 = 0
         let out4: [u32; 4]
         loop {
             if p >= 128 { break }
             _ = cm_vfuse_push_tok(vc_btoks[p]); _ = cm_vfuse_push_tok(vc_btoks[p + 1])
             _ = cm_vfuse_push_tok(vc_btoks[p + 2]); _ = cm_vfuse_push_tok(vc_btoks[p + 3])
-            _ = cm_forward_batch4(u64(vc_btoks[p]), u64(vc_btoks[p + 1]), u64(vc_btoks[p + 2]), u64(vc_btoks[p + 3]), p, ptr_of(out4))
+            _ = cm_forward_batch4_turbo(u64(vc_btoks[p]), u64(vc_btoks[p + 1]), u64(vc_btoks[p + 2]), u64(vc_btoks[p + 3]), p, ptr_of(out4))
             cur = u64(out4[3])
             p = p + 4
         }
@@ -571,7 +701,9 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
         let p: u64 = 0
         loop {
             if p >= 128 { break }
-            cur = if mode == 3 { cm_forward_token_turbo(u64(vc_btoks[p]), p) }
+            cur = if mode == 5 { cm_forward_token_persistent(u64(vc_btoks[p]), p) }
+                  else if mode == 3 { cm_forward_token_jit(u64(vc_btoks[p]), p) }
+                  else if mode == 2 { cm_forward_token_turbo(u64(vc_btoks[p]), p) }
                   else if mode == 1 { cm_forward_token_mega(u64(vc_btoks[p]), p) }
                   else { cm_forward_token(u64(vc_btoks[p]), p) }
             p = p + 1
@@ -583,11 +715,11 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
 
     // 4. tg128 (pos 128..255)
     let t6: u64 = now_ns()
-    if mode == 2 {
+    if mode == 4 {
         let g: u64 = 0
         loop {
             if g >= 128 { break }
-            let em: u64 = cm_vfuse_step_gpu(u32(cur), 128 + g, 128 - g, ptr_of(vc_gtoks) + (g << 2))
+            let em: u64 = cm_vfuse_step_gpu_turbo(u32(cur), 128 + g, 128 - g, ptr_of(vc_gtoks) + (g << 2))
             if em == 0 { break }
             g = g + em
             cur = u64(vc_gtoks[g - 1])
@@ -596,8 +728,10 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
         let g: u64 = 0
         loop {
             if g >= 128 { break }
-            cur = if use_graph == 1 { cm_forward_token_graph(cur, 128 + g, g_mode) }
-                  else if mode == 3 { cm_forward_token_turbo(cur, 128 + g) }
+            cur = if mode == 5 { cm_forward_token_persistent(cur, 128 + g) }
+                  else if use_graph == 1 { cm_forward_token_graph(cur, 128 + g, g_mode) }
+                  else if mode == 3 { cm_forward_token_jit(cur, 128 + g) }
+                  else if mode == 2 { cm_forward_token_turbo(cur, 128 + g) }
                   else if mode == 1 { cm_forward_token_mega(cur, 128 + g) }
                   else { cm_forward_token(cur, 128 + g) }
             g = g + 1
@@ -616,26 +750,37 @@ fn vc_bench_run_mode(mode: u64, use_graph: u64, seed_toks_p: u64, seed_n: u64) c
 
 fn vc_run_bench_suite(p_len: u64, use_graph: u64) cap(io) -> i64 =
     let n_seed: u64 = tok_encode(ptr_of(vc_prompt), p_len, ptr_of(vc_ptoks), 2048, 0)
+    let n_modes: u64 = if cm_persistent_ready() == 1 { 6 } else { 5 }
     _ = cm_reset_graph_stats()
-    _ = vc_bench_run_mode(0, use_graph, ptr_of(vc_ptoks), n_seed)
-    _ = vc_bench_run_mode(1, use_graph, ptr_of(vc_ptoks), n_seed)
-    _ = vc_bench_run_mode(2, use_graph, ptr_of(vc_ptoks), n_seed)
-    _ = vc_bench_run_mode(3, use_graph, ptr_of(vc_ptoks), n_seed)
+    let bm: u64 = 0
+    loop {
+        if bm >= n_modes { break }
+        _ = vc_bench_run_mode(bm, use_graph, ptr_of(vc_ptoks), n_seed)
+        bm = bm + 1
+    }
 
     _ = vc_puts("\nCUDA_BENCH_TABLE device="); _ = io_put_cstr(cm_device_name_ptr())
     _ = vc_puts(" sm="); _ = io_put_u64(u64(cm_device_sm_major())); _ = io_putc(46); _ = io_put_u64(u64(cm_device_sm_minor()))
-    _ = vc_puts(" graph="); _ = io_put_u64(use_graph); _ = io_nl()
+    _ = vc_puts(" graph="); _ = io_put_u64(use_graph)
+    _ = vc_puts(" jit_spec="); _ = io_put_u64(u64(cm_jit_compiled_count()))
+    _ = vc_puts(" persistent="); _ = io_put_u64(u64(cm_persistent_ready()))
+    if cm_persistent_ready() == 1 {
+        _ = vc_puts(" p_ctas="); _ = io_put_u64(u64(cm_persistent_n_ctas()))
+    }
+    _ = io_nl()
     _ = vc_puts("| mode         | pp64 (tok/s) | pp128 (tok/s) | tg64 (tok/s) | tg128 (tok/s) |\n")
     _ = vc_puts("|--------------|--------------|---------------|--------------|---------------|\n")
 
     let m: u64 = 0
     loop {
-        if m >= 4 { break }
+        if m >= n_modes { break }
         let b: u64 = m * 4
         if m == 0      { _ = vc_puts("| standard     | ") }
         else if m == 1 { _ = vc_puts("| mega         | ") }
-        else if m == 2 { _ = vc_puts("| mega+vfuse   | ") }
-        else           { _ = vc_puts("| turbo_dp4a   | ") }
+        else if m == 2 { _ = vc_puts("| turbo_dp4a   | ") }
+        else if m == 3 { _ = vc_puts("| jit_2row     | ") }
+        else if m == 4 { _ = vc_puts("| turbo+vfuse  | ") }
+        else           { _ = vc_puts("| persistent_1 | ") }
         _ = vc_put_u64_2(vc_bench_r[b + 0]); _ = vc_puts(" | ")
         _ = vc_put_u64_2(vc_bench_r[b + 1]); _ = vc_puts(" | ")
         _ = vc_put_u64_2(vc_bench_r[b + 2]); _ = vc_puts(" | ")
@@ -645,18 +790,20 @@ fn vc_run_bench_suite(p_len: u64, use_graph: u64) cap(io) -> i64 =
 
     m = 0
     loop {
-        if m >= 4 { break }
+        if m >= n_modes { break }
         let b: u64 = m * 4
         _ = vc_puts("CUDA_BENCH mode=")
         if m == 0      { _ = vc_puts("standard") }
         else if m == 1 { _ = vc_puts("mega") }
-        else if m == 2 { _ = vc_puts("mega+vfuse") }
-        else           { _ = vc_puts("turbo_dp4a") }
+        else if m == 2 { _ = vc_puts("turbo_dp4a") }
+        else if m == 3 { _ = vc_puts("jit_2row") }
+        else if m == 4 { _ = vc_puts("turbo+vfuse") }
+        else           { _ = vc_puts("persistent_1") }
         _ = vc_puts(" pp64="); _ = vc_put_u64_2(vc_bench_r[b + 0])
         _ = vc_puts(" pp128="); _ = vc_put_u64_2(vc_bench_r[b + 1])
         _ = vc_puts(" tg64="); _ = vc_put_u64_2(vc_bench_r[b + 2])
         _ = vc_puts(" tg128="); _ = vc_put_u64_2(vc_bench_r[b + 3])
-        if m == 2 {
+        if m == 4 {
             _ = vc_puts(" vfuse_acc="); _ = io_put_u64(cm_vf_meta[3])
             _ = io_putc(47); _ = io_put_u64(cm_vf_meta[2])
         }
@@ -685,6 +832,8 @@ fn main() cap(io) -> i64 =
     let use_graph: u64 = 0
     let use_mega: u64 = 0
     let use_turbo: u64 = 0
+    let use_jit: u64 = 0
+    let use_persist: u64 = 0
     let use_vfuse: u64 = 0
 
     let ai: u64 = 1
@@ -723,6 +872,10 @@ fn main() cap(io) -> i64 =
             use_mega = 1
         } else if vc_arg_eq(ap, an, ptr_of(VCF_TURBO), VCF_TURBO.len) == 1 {
             use_turbo = 1
+        } else if vc_arg_eq(ap, an, ptr_of(VCF_JIT), VCF_JIT.len) == 1 {
+            use_jit = 1
+        } else if vc_arg_eq(ap, an, ptr_of(VCF_PERSIST), VCF_PERSIST.len) == 1 {
+            use_persist = 1
         } else if vc_arg_eq(ap, an, ptr_of(VCF_VFUSE), VCF_VFUSE.len) == 1 {
             use_vfuse = 1; use_mega = 1
         } else if vc_arg_eq(ap, an, ptr_of(VCF_CHAT), VCF_CHAT.len) == 1 {
@@ -753,7 +906,7 @@ fn main() cap(io) -> i64 =
     if do_info == 1 or model_len == 0 {
         let rc: i64 = vc_print_info()
         if model_len == 0 and do_info == 0 {
-            _ = vc_puts("Usage: velvet-llm-cuda [--info] [--selftest] [--dump-ptx <dir>] [--model <model.gguf>] [--prompt TEXT] [--chat] [--top5] [--max-new N] [--turbo] [--mega] [--vfuse] [--graph] [--bench]\n")
+            _ = vc_puts("Usage: velvet-llm-cuda [--info] [--selftest] [--dump-ptx <dir>] [--model <model.gguf>] [--prompt TEXT] [--chat] [--top5] [--max-new N] [--jit] [--persistent] [--turbo] [--mega] [--vfuse] [--graph] [--bench]\n")
             _ = io_flush()
         }
         return rc
@@ -803,24 +956,32 @@ fn main() cap(io) -> i64 =
             let lbuf: u64 = mmap_alloc_pages(vocab * 4)
             if lbuf != 0 {
                 let flrc: i64 =
-                    if use_turbo == 1 { cm_forward_token_logits_turbo(u64(vc_ptoks[pi]), pi, lbuf) }
+                    if use_persist == 1 { cm_forward_token_logits_persistent(u64(vc_ptoks[pi]), pi, lbuf) }
+                    else if use_jit == 1 { cm_forward_token_logits_jit(u64(vc_ptoks[pi]), pi, lbuf) }
+                    else if use_turbo == 1 { cm_forward_token_logits_turbo(u64(vc_ptoks[pi]), pi, lbuf) }
                     else if use_mega == 1 { cm_forward_token_logits_mega(u64(vc_ptoks[pi]), pi, lbuf) }
                     else { cm_forward_token_logits(u64(vc_ptoks[pi]), pi, lbuf) }
                 if flrc == 0 {
                     cur_tok = vc_extract_and_print_top5(lbuf, vocab)
                 } else {
-                    cur_tok = if use_turbo == 1 { cm_forward_token_turbo(u64(vc_ptoks[pi]), pi) }
+                    cur_tok = if use_persist == 1 { cm_forward_token_persistent(u64(vc_ptoks[pi]), pi) }
+                              else if use_jit == 1 { cm_forward_token_jit(u64(vc_ptoks[pi]), pi) }
+                              else if use_turbo == 1 { cm_forward_token_turbo(u64(vc_ptoks[pi]), pi) }
                               else if use_mega == 1 { cm_forward_token_mega(u64(vc_ptoks[pi]), pi) }
                               else { cm_forward_token(u64(vc_ptoks[pi]), pi) }
                 }
                 _ = mmap_free_pages(lbuf, vocab * 4)
             } else {
-                cur_tok = if use_turbo == 1 { cm_forward_token_turbo(u64(vc_ptoks[pi]), pi) }
+                cur_tok = if use_persist == 1 { cm_forward_token_persistent(u64(vc_ptoks[pi]), pi) }
+                          else if use_jit == 1 { cm_forward_token_jit(u64(vc_ptoks[pi]), pi) }
+                          else if use_turbo == 1 { cm_forward_token_turbo(u64(vc_ptoks[pi]), pi) }
                           else if use_mega == 1 { cm_forward_token_mega(u64(vc_ptoks[pi]), pi) }
                           else { cm_forward_token(u64(vc_ptoks[pi]), pi) }
             }
         } else {
-            cur_tok = if use_turbo == 1 { cm_forward_token_turbo(u64(vc_ptoks[pi]), pi) }
+            cur_tok = if use_persist == 1 { cm_forward_token_persistent(u64(vc_ptoks[pi]), pi) }
+                      else if use_jit == 1 { cm_forward_token_jit(u64(vc_ptoks[pi]), pi) }
+                      else if use_turbo == 1 { cm_forward_token_turbo(u64(vc_ptoks[pi]), pi) }
                       else if use_mega == 1 { cm_forward_token_mega(u64(vc_ptoks[pi]), pi) }
                       else { cm_forward_token(u64(vc_ptoks[pi]), pi) }
         }
@@ -828,7 +989,7 @@ fn main() cap(io) -> i64 =
     }
     let t_pf1: u64 = now_ns()
 
-    let g_mode: u64 = if use_turbo == 1 { 2 } else { use_mega }
+    let g_mode: u64 = if use_jit == 1 { 3 } else if use_turbo == 1 { 2 } else { use_mega }
     let gen_n: u64 = if max_new > 512 { 512 } else if max_new == 0 { 1 } else { max_new }
     vc_gtoks[0] = u32(cur_tok)
     let t_d0: u64 = now_ns()
@@ -836,17 +997,28 @@ fn main() cap(io) -> i64 =
     loop {
         if gi >= gen_n { break }
         if use_vfuse == 1 {
-            let em: u64 = cm_vfuse_step_gpu(u32(cur_tok), n_ptoks + gi - 1, gen_n - gi, ptr_of(vc_gtoks) + (gi << 2))
+            let em: u64 =
+                if use_turbo == 1 or use_jit == 1 {
+                    cm_vfuse_step_gpu_turbo(u32(cur_tok), n_ptoks + gi - 1, gen_n - gi, ptr_of(vc_gtoks) + (gi << 2))
+                } else {
+                    cm_vfuse_step_gpu(u32(cur_tok), n_ptoks + gi - 1, gen_n - gi, ptr_of(vc_gtoks) + (gi << 2))
+                }
             if em == 0 { break }
             gi = gi + em
             cur_tok = u64(vc_gtoks[gi - 1])
+        } else if use_persist == 1 {
+            cur_tok = cm_forward_token_persistent(cur_tok, n_ptoks + gi - 1)
+            if cur_tok == 0xFFFFFFFFFFFFFFFF { break }
+            vc_gtoks[gi] = u32(cur_tok)
+            gi = gi + 1
         } else if use_graph == 1 {
             cur_tok = cm_forward_token_graph(cur_tok, n_ptoks + gi - 1, g_mode)
             if cur_tok == 0xFFFFFFFFFFFFFFFF { break }
             vc_gtoks[gi] = u32(cur_tok)
             gi = gi + 1
         } else {
-            cur_tok = if use_turbo == 1 { cm_forward_token_turbo(cur_tok, n_ptoks + gi - 1) }
+            cur_tok = if use_jit == 1 { cm_forward_token_jit(cur_tok, n_ptoks + gi - 1) }
+                      else if use_turbo == 1 { cm_forward_token_turbo(cur_tok, n_ptoks + gi - 1) }
                       else if use_mega == 1 { cm_forward_token_mega(cur_tok, n_ptoks + gi - 1) }
                       else { cm_forward_token(cur_tok, n_ptoks + gi - 1) }
             if cur_tok == 0xFFFFFFFFFFFFFFFF { break }
@@ -862,6 +1034,8 @@ fn main() cap(io) -> i64 =
     _ = vc_puts("CUDA_LOAD cold_ms="); _ = vc_put_u64_2((t_load - t0) / 10000)
     _ = vc_puts(" sm="); _ = io_put_u64(u64(cm_device_sm_major()))
     _ = io_putc(46); _ = io_put_u64(u64(cm_device_sm_minor()))
+    _ = vc_puts(" jit="); _ = io_put_u64(use_jit)
+    _ = vc_puts(" persistent="); _ = io_put_u64(use_persist)
     _ = vc_puts(" turbo="); _ = io_put_u64(use_turbo)
     _ = vc_puts(" mega="); _ = io_put_u64(use_mega)
     _ = vc_puts(" vfuse="); _ = io_put_u64(use_vfuse)

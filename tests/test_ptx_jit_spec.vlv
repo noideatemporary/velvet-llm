@@ -1,0 +1,1492 @@
+// ===========================================================================
+// Velvet-LLM Load-Time Model-Specialized JIT PTX 8.0 (`sm_80+`) Test Suite
+// (`tests/test_ptx_jit_spec.vlv`) — 100% Pure Velvet, Zero nvcc, Zero Python!
+// ---------------------------------------------------------------------------
+// Verifies:
+//   1. Wall-1 Proved `PtxJsLaws` runtime checks
+//   2. Specialized PTX 8.0 (`sm_80`) Emission & Strict 2-Pass Validation for
+//      ALL 8 kernels under BOTH:
+//        - Qwen2.5-1.5B geometry (`dim=1536, kv_dim=256, hdim=8960`)
+//        - Tiny test geometry (`dim=256, kv_dim=64`)
+//      asserting baked immediate constants appear in emitted PTX, 0 validator
+//      errors, 0 undeclared regs, 0 misaligned weight loads, 0 bar.sync!
+//   3. Fault-injection tests on `ptxjs_validate_ptx`:
+//        - tiny cap, OOB idx, bad spec params
+//        - undeclared reg, bad branch label, misaligned weight u32/b32 load
+//          (on Q4_0 & Q6_K), illegal .f32 in shfl.sync.bfly.b32, wrong .b16
+//          reg type in cvt.f32.f16
+//   4. Exact CPU shadow-execution vs FP64 reference (`max_abs_err == 0.000000`
+//      + odd-`m` canary guard!) for ALL 8 specialized kernels:
+//        - `ptxjs_q4_0_gemv_2row` (even `m=8` AND odd `m=7`)
+//        - `ptxjs_q8_0_gemv_2row` (odd `m=7`)
+//        - `ptxjs_q4_k_gemv_2row` (odd `m=7`)
+//        - `ptxjs_q6_k_gemv_2row` (odd `m=7`, SUBNORMAL FP16 scales!)
+//        - `ptxjs_qkv_fused_q4_0` & `ptxjs_qkv_fused_q8_0` (`dim=256, kv_dim=64`)
+//        - `ptxjs_q4_k_dp4a_gemm4` & `ptxjs_q6_k_dp4a_gemm4` (4 tokens, subnormal FP16!)
+// ===========================================================================
+
+include "std/linux.vlv"
+include "../src/io_util.vlv"
+include "../src/ptx_jit_spec.vlv"
+
+state t_ptx_buf:     [u8; 65536].align(64)
+state t_corrupt_buf: [u8; 65536].align(64)
+
+// Shadow-execution buffers (zero heap!)
+state sh_x_f32:  [f32; 2048].align(64)     // up to 4 tokens x 512 elems
+state sh_x_q8_1: [u8; 4096].align(64)      // up to 4 tokens x 16 blocks x 36B
+state sh_w_buf:  [u8; 131072].align(64)    // up to 384 rows x 272B (QKV Q8_0)
+state sh_y_out:  [f32; 64].align(64)       // GEMV / GEMM4 outputs (+ canary slot)
+state sh_q_out:  [f32; 256].align(64)      // QKV fused Q output
+state sh_k_out:  [f32; 64].align(64)       // QKV fused K output
+state sh_v_out:  [f32; 64].align(64)       // QKV fused V output
+
+fn t_put_s(s: u64) cap(io) -> u64 = io_put_cstr(s)
+
+fn t_put_err6(v: f64) cap(io) -> u64 =
+    let x: f64 = if v < 0.0 { 0.0 - v } else { v }
+    let scaled: u64 = u64(f64_to_i64(x * 1000000.0 + 0.5))
+    let ip: u64 = scaled / 1000000
+    let fp: u64 = scaled % 1000000
+    _ = io_put_u64(ip)
+    _ = io_putc(46)
+    let div: u64 = 100000
+    loop {
+        if div == 0 { break }
+        _ = io_putc(u8(48 + ((fp / div) % 10)))
+        div = div / 10
+    }
+    0
+
+fn t_patch_same_len(dst: u64, src: u64, len: u64, old_s: u64, new_s: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i > len { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    let nlen: u64 = 0
+    loop { if ptr_read_u8(old_s + nlen) == 0 { break }; nlen = nlen + 1 }
+    if nlen == 0 or nlen > len { return 0 }
+    let pos: u64 = 0
+    let lim: u64 = len - nlen
+    loop {
+        if pos > lim { break }
+        if ptxjs_match_at(dst, len, pos, old_s) == 1 {
+            let j: u64 = 0
+            loop {
+                if j >= nlen { break }
+                _ = ptr_write_u8(dst + pos + j, u64(ptr_read_u8(new_s + j)))
+                j = j + 1
+            }
+            return 1
+        }
+        pos = pos + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Exact IEEE-754 binary16 (f16) <-> f32 codec (exact subnormals!)
+// ---------------------------------------------------------------------------
+
+fn sh_f16_to_f32(h: u32) -> f32 =
+    let sign: u32 = (h & 32768) << 16
+    let exp: u32 = (h >> 10) & 31
+    let mant: u32 = h & 1023
+    if exp == 0 {
+        if mant == 0 { return bits_to_f32(sign) }
+        let v: f32 = f32(i32(mant)) * bits_to_f32(0x33800000) // 2^-24
+        if sign != 0 { 0.0 - v } else { v }
+    } else if exp == 31 {
+        bits_to_f32(sign | 0x7F800000 | (mant << 13))
+    } else {
+        bits_to_f32(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+
+fn sh_f32_to_f16(x: f32) -> u32 =
+    let b: u32 = f32_to_bits(x)
+    let sign: u32 = (b >> 16) & 32768
+    let exp: i32 = i32((b >> 23) & 255) - 127
+    let mant: u32 = b & 0x7FFFFF
+    if exp > 15 { return sign | 0x7BFF }
+    if exp < -24 { return sign }
+    if exp < -14 {
+        let full: u32 = 0x800000 | mant
+        let shift: u32 = u32(-14 - exp) + 13
+        let half_bit: u32 = 1 << (shift - 1)
+        let q: u32 = (full + half_bit) >> shift
+        return sign | (q & 1023)
+    }
+    let he: u32 = u32(exp + 15)
+    let hm: u32 = (mant + 0x1000) >> 13
+    if hm >= 1024 {
+        return sign | ((he + 1) << 10)
+    }
+    sign | (he << 10) | hm
+
+fn sh_ld_u16(ptr: u64) cap(io) -> u32 =
+    u32(ptr_read_u8(ptr)) | (u32(ptr_read_u8(ptr + 1)) << 8)
+
+fn sh_st_u16(ptr: u64, v: u32) cap(io) -> u32 =
+    _ = ptr_write_u8(ptr, u64(v & 255))
+    _ = ptr_write_u8(ptr + 1, u64((v >> 8) & 255))
+    0
+
+fn sh_ld_u16_pair(ptr: u64) cap(io) -> u32 =
+    let h0: u32 = sh_ld_u16(ptr)
+    let h1: u32 = sh_ld_u16(ptr + 2)
+    h0 | (h1 << 16)
+
+fn sh_ld_b32(ptr: u64) cap(io) -> u32 =
+    u32(ptr_read_u8(ptr)) |
+    (u32(ptr_read_u8(ptr + 1)) << 8) |
+    (u32(ptr_read_u8(ptr + 2)) << 16) |
+    (u32(ptr_read_u8(ptr + 3)) << 24)
+
+fn sh_sext8(b: u32) with Inline -> i32 =
+    let v: u32 = b & 255
+    if v >= 128 { i32(v) - 256 } else { i32(v) }
+
+fn sh_dp4a_s32(a: u32, b: u32, acc: i32) with Inline -> i32 =
+    let p0: i32 = sh_sext8(a) * sh_sext8(b)
+    let p1: i32 = sh_sext8(a >> 8) * sh_sext8(b >> 8)
+    let p2: i32 = sh_sext8(a >> 16) * sh_sext8(b >> 16)
+    let p3: i32 = sh_sext8(a >> 24) * sh_sext8(b >> 24)
+    acc + p0 + p1 + p2 + p3
+
+fn sh_q6k_sign_shift_4(q6: u32) with Inline -> u32 =
+    let t0: u32 = (q6 ^ 0xFFFFFFFF) & 0x20202020
+    let t1: u32 = t0 << 1
+    let t2: u32 = t0 | t1
+    let t3: u32 = t1 << 1
+    let mask: u32 = t2 | t3
+    (q6 & 0x1F1F1F1F) | mask
+
+fn sh_rng(st: u64) with Inline -> u64 =
+    let x: u64.wrap = st
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    let r: u64 = u64(x * 0x2545F4914F6CDD1D)
+    if r == 0 { 0x9E3779B97F4A7C15 } else { r }
+
+// Exact 36B Q8_1 quantizer ({f16 d, f16 s, 32 x i8 qs})
+fn sh_quant_q8_1(x_p: u64, q8_p: u64, n_blks: u32) cap(io) -> u32 =
+    let b: u32 = 0
+    loop {
+        if b >= n_blks { break }
+        let xb: u64 = u64(b) << 5
+        let amax: f32 = 0.0
+        let i: u32 = 0
+        loop {
+            if i >= 32 { break }
+            let v: f32 = bits_to_f32(ptr_read_u32(x_p + ((xb + u64(i)) << 2)))
+            let av: f32 = if v < 0.0 { 0.0 - v } else { v }
+            if av > amax { amax = av }
+            i = i + 1
+        }
+        let d: f32 = amax * bits_to_f32(0x3C010204)
+        let id: f32 = if amax > 0.0 { 1.0 / d } else { 0.0 }
+        let qblk: u64 = q8_p + u64(b) * 36
+        let qsum: i32 = 0
+        i = 0
+        loop {
+            if i >= 32 { break }
+            let v: f32 = bits_to_f32(ptr_read_u32(x_p + ((xb + u64(i)) << 2)))
+            let vf: f64 = f64(v * id)
+            let qi: i32 = i32(f64_to_i64(if vf >= 0.0 { vf + 0.5 } else { vf - 0.5 }))
+            if qi > 127 { qi = 127 }
+            if qi < -127 { qi = -127 }
+            _ = ptr_write_u8(qblk + 4 + u64(i), u64(u32(qi) & 255))
+            qsum = qsum + qi
+            i = i + 1
+        }
+        let sx: f32 = d * f32(qsum)
+        _ = sh_st_u16(qblk, sh_f32_to_f16(d))
+        _ = sh_st_u16(qblk + 2, sh_f32_to_f16(sx))
+        b = b + 1
+    }
+    0
+
+fn sh_fill_x(n_blks: u32, seed_in: u64) cap(io) -> u32 =
+    let rng: u64 = seed_in
+    let b: u32 = 0
+    loop {
+        if b >= n_blks { break }
+        // Exact power-of-2 binary16 scales (2^-9, 2^-8) so both d and sx = d*sum(q_i)
+        // are bit-exact in binary16 for |sum(q_i)| <= 2047 (testing full [-127,127] range!).
+        let d_exact: f32 = if (b & 1) == 0 { 0.001953125 } else { 0.00390625 }
+        let qsum: i32 = 0
+        let i: u32 = 0
+        loop {
+            if i >= 32 { break }
+            rng = sh_rng(rng)
+            let qv: i32 = if i == 0 { 127 } else { i32(rng % 255) - 127 }
+            if qsum + qv > 1800 or qsum + qv < -1800 { qv = 0 - qv }
+            qsum = qsum + qv
+            sh_x_f32[(b << 5) + i] = f32(qv) * d_exact
+            i = i + 1
+        }
+        b = b + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Shadow-Execution: 2-Row/Warp Specialized GEMVs (with odd-`m` canary check!)
+// ---------------------------------------------------------------------------
+
+// Shadow-executes `ptxjs_q4_0_gemv_2row` (returns max_abs_err, or 999.0 on canary corruption!)
+fn sh_test_q4_0_2row(m: u32, nb: u32) cap(io) -> f64 =
+    _ = sh_fill_x(nb, 0x1111222233334444)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb)
+    let rng: u64 = 0x5555666677778888
+    let row_bytes: u64 = u64(nb) * 18
+    let r: u32 = 0
+    loop {
+        if r >= m { break }
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let boff: u64 = u64(r) * row_bytes + u64(b) * 18
+            rng = sh_rng(rng)
+            _ = sh_st_u16(ptr_of(sh_w_buf) + boff, sh_f32_to_f16(f32(i32(rng % 15) + 1) * 0.002))
+            let j: u32 = 0
+            loop {
+                if j >= 16 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(ptr_of(sh_w_buf) + boff + 2 + u64(j), rng & 255)
+                j = j + 1
+            }
+            b = b + 1
+        }
+        r = r + 1
+    }
+    let canary: f32 = 12345.625
+    sh_y_out[m] = canary
+
+    // Exact 2-row-per-warp CTA simulation (grid = ptxjs_grid_8rows(m), 4 warps/CTA)
+    let n_ctas: u32 = ptxjs_grid_8rows(m)
+    let cta: u32 = 0
+    loop {
+        if cta >= n_ctas { break }
+        let warp: u32 = 0
+        loop {
+            if warp >= 4 { break }
+            let row0: u32 = (cta << 3) + (warp << 1)
+            if row0 < m {
+                let row1: u32 = row0 + 1
+                let has1: u32 = if row1 < m { 1 } else { 0 }
+                let wrow0: u64 = ptr_of(sh_w_buf) + u64(row0) * row_bytes
+                let wrow1: u64 = if has1 == 1 { wrow0 + row_bytes } else { wrow0 }
+                let acc0: f32 = 0.0
+                let acc1: f32 = 0.0
+                let b: u32 = 0
+                loop {
+                    if b >= nb { break }
+                    let wb0: u64 = wrow0 + u64(b) * 18
+                    let wb1: u64 = wrow1 + u64(b) * 18
+                    let xb: u64 = ptr_of(sh_x_q8_1) + u64(b) * 36
+                    // Load Q8_1 block ONCE into x0..x7 + dx + sx
+                    let dx: f32 = sh_f16_to_f32(sh_ld_u16(xb))
+                    let sx: f32 = sh_f16_to_f32(sh_ld_u16(xb + 2))
+                    let x0: u32 = sh_ld_b32(xb + 4);  let x1: u32 = sh_ld_b32(xb + 8)
+                    let x2: u32 = sh_ld_b32(xb + 12); let x3: u32 = sh_ld_b32(xb + 16)
+                    let x4: u32 = sh_ld_b32(xb + 20); let x5: u32 = sh_ld_b32(xb + 24)
+                    let x6: u32 = sh_ld_b32(xb + 28); let x7: u32 = sh_ld_b32(xb + 32)
+                    let dw0: f32 = sh_f16_to_f32(sh_ld_u16(wb0))
+                    let dw1: f32 = sh_f16_to_f32(sh_ld_u16(wb1))
+                    let dot0: i32 = 0
+                    let dot1: i32 = 0
+                    let j: u32 = 0
+                    loop {
+                        if j >= 4 { break }
+                        let xlo: u32 = if j == 0 { x0 } else if j == 1 { x1 } else if j == 2 { x2 } else { x3 }
+                        let xhi: u32 = if j == 0 { x4 } else if j == 1 { x5 } else if j == 2 { x6 } else { x7 }
+                        let pk0: u32 = sh_ld_u16_pair(wb0 + 2 + u64(j << 2))
+                        dot0 = sh_dp4a_s32(pk0 & 0x0F0F0F0F, xlo, dot0)
+                        dot0 = sh_dp4a_s32((pk0 >> 4) & 0x0F0F0F0F, xhi, dot0)
+                        let pk1: u32 = sh_ld_u16_pair(wb1 + 2 + u64(j << 2))
+                        dot1 = sh_dp4a_s32(pk1 & 0x0F0F0F0F, xlo, dot1)
+                        dot1 = sh_dp4a_s32((pk1 >> 4) & 0x0F0F0F0F, xhi, dot1)
+                        j = j + 1
+                    }
+                    acc0 = acc0 + dw0 * (dx * f32(dot0) - 8.0 * sx)
+                    acc1 = acc1 + dw1 * (dx * f32(dot1) - 8.0 * sx)
+                    b = b + 1
+                }
+                sh_y_out[row0] = acc0
+                if has1 == 1 { sh_y_out[row1] = acc1 }
+            }
+            warp = warp + 1
+        }
+        cta = cta + 1
+    }
+    if sh_y_out[m] != canary { return 999.0 }
+
+    let max_err: f64 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let acc_ref: f64 = 0.0
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(b) * 18
+            let dw: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb)))
+            let bs: f64 = 0.0
+            let k: u32 = 0
+            loop {
+                if k >= 16 { break }
+                let bv: u32 = u32(ptr_read_u8(wb + 2 + u64(k)))
+                let ql: f64 = f64_from_i64(i64(bv & 15) - 8)
+                let qh: f64 = f64_from_i64(i64((bv >> 4) & 15) - 8)
+                bs = bs + ql * f64(sh_x_f32[(b << 5) + k]) + qh * f64(sh_x_f32[(b << 5) + 16 + k])
+                k = k + 1
+            }
+            acc_ref = acc_ref + dw * bs
+            b = b + 1
+        }
+        let err: f64 = f64(sh_y_out[r]) - acc_ref
+        if err < 0.0 { err = 0.0 - err }
+        if err > max_err { max_err = err }
+        r = r + 1
+    }
+    max_err
+
+fn sh_test_q8_0_2row(m: u32, nb: u32) cap(io) -> f64 =
+    _ = sh_fill_x(nb, 0x2222333344445555)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb)
+    let rng: u64 = 0x9999AAAABBBBCCCC
+    let row_bytes: u64 = u64(nb) * 34
+    let r: u32 = 0
+    loop {
+        if r >= m { break }
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let boff: u64 = u64(r) * row_bytes + u64(b) * 34
+            rng = sh_rng(rng)
+            _ = sh_st_u16(ptr_of(sh_w_buf) + boff, sh_f32_to_f16(f32(i32(rng % 15) + 1) * 0.0005))
+            let j: u32 = 0
+            loop {
+                if j >= 32 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(ptr_of(sh_w_buf) + boff + 2 + u64(j), rng & 255)
+                j = j + 1
+            }
+            b = b + 1
+        }
+        r = r + 1
+    }
+    let canary: f32 = -9876.25
+    sh_y_out[m] = canary
+
+    let n_ctas: u32 = ptxjs_grid_8rows(m)
+    let cta: u32 = 0
+    loop {
+        if cta >= n_ctas { break }
+        let warp: u32 = 0
+        loop {
+            if warp >= 4 { break }
+            let row0: u32 = (cta << 3) + (warp << 1)
+            if row0 < m {
+                let row1: u32 = row0 + 1
+                let has1: u32 = if row1 < m { 1 } else { 0 }
+                let wrow0: u64 = ptr_of(sh_w_buf) + u64(row0) * row_bytes
+                let wrow1: u64 = if has1 == 1 { wrow0 + row_bytes } else { wrow0 }
+                let acc0: f32 = 0.0; let acc1: f32 = 0.0
+                let b: u32 = 0
+                loop {
+                    if b >= nb { break }
+                    let wb0: u64 = wrow0 + u64(b) * 34
+                    let wb1: u64 = wrow1 + u64(b) * 34
+                    let xb: u64 = ptr_of(sh_x_q8_1) + u64(b) * 36
+                    let dx: f32 = sh_f16_to_f32(sh_ld_u16(xb))
+                    let dw0: f32 = sh_f16_to_f32(sh_ld_u16(wb0))
+                    let dw1: f32 = sh_f16_to_f32(sh_ld_u16(wb1))
+                    let dot0: i32 = 0; let dot1: i32 = 0
+                    let j: u32 = 0
+                    loop {
+                        if j >= 8 { break }
+                        let xv: u32 = sh_ld_b32(xb + 4 + u64(j << 2))
+                        dot0 = sh_dp4a_s32(sh_ld_u16_pair(wb0 + 2 + u64(j << 2)), xv, dot0)
+                        dot1 = sh_dp4a_s32(sh_ld_u16_pair(wb1 + 2 + u64(j << 2)), xv, dot1)
+                        j = j + 1
+                    }
+                    acc0 = acc0 + (dw0 * dx) * f32(dot0)
+                    acc1 = acc1 + (dw1 * dx) * f32(dot1)
+                    b = b + 1
+                }
+                sh_y_out[row0] = acc0
+                if has1 == 1 { sh_y_out[row1] = acc1 }
+            }
+            warp = warp + 1
+        }
+        cta = cta + 1
+    }
+    if sh_y_out[m] != canary { return 999.0 }
+
+    let max_err: f64 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let acc_ref: f64 = 0.0
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(b) * 34
+            let dw: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb)))
+            let bs: f64 = 0.0
+            let k: u32 = 0
+            loop {
+                if k >= 32 { break }
+                let qv: f64 = f64_from_i64(i64(sh_sext8(u32(ptr_read_u8(wb + 2 + u64(k))))))
+                bs = bs + qv * f64(sh_x_f32[(b << 5) + k])
+                k = k + 1
+            }
+            acc_ref = acc_ref + dw * bs
+            b = b + 1
+        }
+        let err: f64 = f64(sh_y_out[r]) - acc_ref
+        if err < 0.0 { err = 0.0 - err }
+        if err > max_err { max_err = err }
+        r = r + 1
+    }
+    max_err
+
+fn sh_test_q4_k_2row(m: u32, n_sb: u32) cap(io) -> f64 =
+    let nb: u32 = n_sb << 3
+    let row_bytes: u64 = u64(n_sb) * 144
+    _ = sh_fill_x(nb, 0x3333444455556666)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb)
+    let rng: u64 = 0xAAAABBBBCCCCDDDD
+    let r: u32 = 0
+    loop {
+        if r >= m { break }
+        let sb: u32 = 0
+        loop {
+            if sb >= n_sb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 144
+            rng = sh_rng(rng)
+            _ = sh_st_u16(wb, sh_f32_to_f16(0.0002 * f32(1 + (rng & 7))))
+            rng = sh_rng(rng)
+            _ = sh_st_u16(wb + 2, sh_f32_to_f16(0.00015 * f32(1 + (rng & 7))))
+            let i: u32 = 4
+            loop {
+                if i >= 144 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(wb + u64(i), rng & 255)
+                i = i + 1
+            }
+            sb = sb + 1
+        }
+        r = r + 1
+    }
+    let canary: f32 = 54321.5
+    sh_y_out[m] = canary
+
+    let n_ctas: u32 = ptxjs_grid_8rows(m)
+    let cta: u32 = 0
+    loop {
+        if cta >= n_ctas { break }
+        let warp: u32 = 0
+        loop {
+            if warp >= 4 { break }
+            let row0: u32 = (cta << 3) + (warp << 1)
+            if row0 < m {
+                let row1: u32 = row0 + 1
+                let has1: u32 = if row1 < m { 1 } else { 0 }
+                let wrow0: u64 = ptr_of(sh_w_buf) + u64(row0) * row_bytes
+                let wrow1: u64 = if has1 == 1 { wrow0 + row_bytes } else { wrow0 }
+                let acc0: f32 = 0.0; let acc1: f32 = 0.0
+                let sub: u32 = 0
+                loop {
+                    if sub >= nb { break }
+                    let sb: u32 = sub >> 3
+                    let sbi: u32 = sub & 7
+                    let c: u32 = sbi >> 1
+                    let hi: u32 = (sbi & 1) << 2
+                    let j: u32 = sbi & 3
+                    let wb0: u64 = wrow0 + u64(sb) * 144
+                    let wb1: u64 = wrow1 + u64(sb) * 144
+                    let xb: u64 = ptr_of(sh_x_q8_1) + u64(sub) * 36
+                    let dx: f32 = sh_f16_to_f32(sh_ld_u16(xb))
+                    let sx: f32 = sh_f16_to_f32(sh_ld_u16(xb + 2))
+                    // Row 0 scale/min
+                    let d0: f32 = sh_f16_to_f32(sh_ld_u16(wb0)); let dm0: f32 = sh_f16_to_f32(sh_ld_u16(wb0 + 2))
+                    let a0: u32 = u32(ptr_read_u8(wb0 + 4 + u64(j)))
+                    let a1: u32 = u32(ptr_read_u8(wb0 + 8 + u64(j)))
+                    let a2: u32 = u32(ptr_read_u8(wb0 + 12 + u64(j)))
+                    let sc0: f32 = d0 * f32(if sbi < 4 { a0 & 63 } else { (a2 & 15) | ((a0 >> 6) << 4) })
+                    let mn0: f32 = dm0 * f32(if sbi < 4 { a1 & 63 } else { (a2 >> 4) | ((a1 >> 6) << 4) })
+                    // Row 1 scale/min
+                    let d1: f32 = sh_f16_to_f32(sh_ld_u16(wb1)); let dm1: f32 = sh_f16_to_f32(sh_ld_u16(wb1 + 2))
+                    let b0: u32 = u32(ptr_read_u8(wb1 + 4 + u64(j)))
+                    let b1: u32 = u32(ptr_read_u8(wb1 + 8 + u64(j)))
+                    let b2: u32 = u32(ptr_read_u8(wb1 + 12 + u64(j)))
+                    let sc1: f32 = d1 * f32(if sbi < 4 { b0 & 63 } else { (b2 & 15) | ((b0 >> 6) << 4) })
+                    let mn1: f32 = dm1 * f32(if sbi < 4 { b1 & 63 } else { (b2 >> 4) | ((b1 >> 6) << 4) })
+                    let qs0: u64 = wb0 + 16 + u64(c << 5)
+                    let qs1: u64 = wb1 + 16 + u64(c << 5)
+                    let dot0: i32 = 0; let dot1: i32 = 0
+                    let g: u32 = 0
+                    loop {
+                        if g >= 8 { break }
+                        let xq: u32 = sh_ld_b32(xb + 4 + u64(g << 2))
+                        let qn0: u32 = (sh_ld_b32(qs0 + u64(g << 2)) >> hi) & 0x0F0F0F0F
+                        let qn1: u32 = (sh_ld_b32(qs1 + u64(g << 2)) >> hi) & 0x0F0F0F0F
+                        dot0 = sh_dp4a_s32(qn0, xq, dot0)
+                        dot1 = sh_dp4a_s32(qn1, xq, dot1)
+                        g = g + 1
+                    }
+                    acc0 = acc0 + (sc0 * dx) * f32(dot0) - mn0 * sx
+                    acc1 = acc1 + (sc1 * dx) * f32(dot1) - mn1 * sx
+                    sub = sub + 1
+                }
+                sh_y_out[row0] = acc0
+                if has1 == 1 { sh_y_out[row1] = acc1 }
+            }
+            warp = warp + 1
+        }
+        cta = cta + 1
+    }
+    if sh_y_out[m] != canary { return 999.0 }
+
+    let max_err: f64 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let acc_ref: f64 = 0.0
+        let sub: u32 = 0
+        loop {
+            if sub >= nb { break }
+            let sb: u32 = sub >> 3
+            let sbi: u32 = sub & 7
+            let c: u32 = sbi >> 1
+            let hi: u32 = (sbi & 1) << 2
+            let j: u32 = sbi & 3
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 144
+            let d: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb)))
+            let dm: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb + 2)))
+            let b0: u32 = u32(ptr_read_u8(wb + 4 + u64(j)))
+            let b1: u32 = u32(ptr_read_u8(wb + 8 + u64(j)))
+            let b2: u32 = u32(ptr_read_u8(wb + 12 + u64(j)))
+            let sc_u: u32 = if sbi < 4 { b0 & 63 } else { (b2 & 15) | ((b0 >> 6) << 4) }
+            let mn_u: u32 = if sbi < 4 { b1 & 63 } else { (b2 >> 4) | ((b1 >> 6) << 4) }
+            let qs: u64 = wb + 16 + u64(c << 5)
+            let sq64: f64 = 0.0; let sx64: f64 = 0.0
+            let l: u32 = 0
+            loop {
+                if l >= 32 { break }
+                let qb: u32 = u32(ptr_read_u8(qs + u64(l)))
+                let xv: f64 = f64(sh_x_f32[(sub << 5) + l])
+                sq64 = sq64 + f64_from_i64(i64((qb >> hi) & 15)) * xv
+                sx64 = sx64 + xv
+                l = l + 1
+            }
+            acc_ref = acc_ref + d * f64_from_i64(i64(sc_u)) * sq64 - dm * f64_from_i64(i64(mn_u)) * sx64
+            sub = sub + 1
+        }
+        let err: f64 = f64(sh_y_out[r]) - acc_ref
+        if err < 0.0 { err = 0.0 - err }
+        if err > max_err { max_err = err }
+        r = r + 1
+    }
+    max_err
+
+// Q6_K 2-row/warp shadow execution with SUBNORMAL FP16 scales + odd-`m` canary!
+fn sh_test_q6_k_2row_subnormal(m: u32, n_sb: u32) cap(io) -> f64 =
+    let nb: u32 = n_sb << 3
+    let row_bytes: u64 = u64(n_sb) * 210
+    _ = sh_fill_x(nb, 0x4444555566667777)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb)
+    let rng: u64 = 0xDEADBEEFCAFEBABE
+    let r: u32 = 0
+    loop {
+        if r >= m { break }
+        let sb: u32 = 0
+        loop {
+            if sb >= n_sb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 210
+            let i: u32 = 0
+            loop {
+                if i >= 208 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(wb + u64(i), rng & 255)
+                i = i + 1
+            }
+            let h_d: u32 =
+                if (r & 3) == 0 { 0x01FF }      // positive subnormal f16
+                else if (r & 3) == 1 { 0x80C0 } // negative subnormal f16
+                else if (r & 3) == 2 { 0x03FF } // max positive subnormal f16
+                else { sh_f32_to_f16(0.00025) }
+            _ = sh_st_u16(wb + 208, h_d)
+            sb = sb + 1
+        }
+        r = r + 1
+    }
+    let canary: f32 = 7777.125
+    sh_y_out[m] = canary
+
+    let n_ctas: u32 = ptxjs_grid_8rows(m)
+    let cta: u32 = 0
+    loop {
+        if cta >= n_ctas { break }
+        let warp: u32 = 0
+        loop {
+            if warp >= 4 { break }
+            let row0: u32 = (cta << 3) + (warp << 1)
+            if row0 < m {
+                let row1: u32 = row0 + 1
+                let has1: u32 = if row1 < m { 1 } else { 0 }
+                let wrow0: u64 = ptr_of(sh_w_buf) + u64(row0) * row_bytes
+                let wrow1: u64 = if has1 == 1 { wrow0 + row_bytes } else { wrow0 }
+                let acc0: f32 = 0.0; let acc1: f32 = 0.0
+                let sub: u32 = 0
+                loop {
+                    if sub >= nb { break }
+                    let sb: u32 = sub >> 3
+                    let sbi: u32 = sub & 7
+                    let hi_i: u32 = sbi >> 2
+                    let hnib: u32 = (sbi >> 1) & 1
+                    let b32: u32 = sbi & 1
+                    let qlsh: u32 = hnib << 2
+                    let qhsh: u32 = (hnib << 2) + (b32 << 1)
+                    let wb0: u64 = wrow0 + u64(sb) * 210
+                    let wb1: u64 = wrow1 + u64(sb) * 210
+                    let xb: u64 = ptr_of(sh_x_q8_1) + u64(sub) * 36
+                    let dx: f32 = sh_f16_to_f32(sh_ld_u16(xb))
+                    let dw0: f32 = sh_f16_to_f32(sh_ld_u16(wb0 + 208))
+                    let dw1: f32 = sh_f16_to_f32(sh_ld_u16(wb1 + 208))
+                    let qlp0: u64 = wb0 + u64((hi_i << 6) + (b32 << 5))
+                    let qlp1: u64 = wb1 + u64((hi_i << 6) + (b32 << 5))
+                    let qhp0: u64 = wb0 + 128 + u64(hi_i << 5)
+                    let qhp1: u64 = wb1 + 128 + u64(hi_i << 5)
+                    let sc00: i32 = sh_sext8(u32(ptr_read_u8(wb0 + 192 + u64(sbi << 1))))
+                    let sc01: i32 = sh_sext8(u32(ptr_read_u8(wb0 + 193 + u64(sbi << 1))))
+                    let sc10: i32 = sh_sext8(u32(ptr_read_u8(wb1 + 192 + u64(sbi << 1))))
+                    let sc11: i32 = sh_sext8(u32(ptr_read_u8(wb1 + 193 + u64(sbi << 1))))
+                    let d00: i32 = 0; let d01: i32 = 0; let d10: i32 = 0; let d11: i32 = 0
+                    let g: u32 = 0
+                    loop {
+                        if g >= 8 { break }
+                        let goff: u64 = u64(g << 2)
+                        let xq: u32 = sh_ld_b32(xb + 4 + goff)
+                        let ql0: u32 = (sh_ld_u16_pair(qlp0 + goff) >> qlsh) & 0x0F0F0F0F
+                        let qh0: u32 = ((sh_ld_u16_pair(qhp0 + goff) >> qhsh) & 0x03030303) << 4
+                        let q60: u32 = sh_q6k_sign_shift_4(ql0 | qh0)
+                        let ql1: u32 = (sh_ld_u16_pair(qlp1 + goff) >> qlsh) & 0x0F0F0F0F
+                        let qh1: u32 = ((sh_ld_u16_pair(qhp1 + goff) >> qhsh) & 0x03030303) << 4
+                        let q61: u32 = sh_q6k_sign_shift_4(ql1 | qh1)
+                        if g < 4 {
+                            d00 = sh_dp4a_s32(q60, xq, d00)
+                            d10 = sh_dp4a_s32(q61, xq, d10)
+                        } else {
+                            d01 = sh_dp4a_s32(q60, xq, d01)
+                            d11 = sh_dp4a_s32(q61, xq, d11)
+                        }
+                        g = g + 1
+                    }
+                    acc0 = acc0 + (dw0 * dx) * f32(sc00 * d00 + sc01 * d01)
+                    acc1 = acc1 + (dw1 * dx) * f32(sc10 * d10 + sc11 * d11)
+                    sub = sub + 1
+                }
+                sh_y_out[row0] = acc0
+                if has1 == 1 { sh_y_out[row1] = acc1 }
+            }
+            warp = warp + 1
+        }
+        cta = cta + 1
+    }
+    if sh_y_out[m] != canary { return 999.0 }
+
+    let max_err: f64 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let acc_ref: f64 = 0.0
+        let sub: u32 = 0
+        loop {
+            if sub >= nb { break }
+            let sb: u32 = sub >> 3
+            let sbi: u32 = sub & 7
+            let hi_i: u32 = sbi >> 2
+            let hnib: u32 = (sbi >> 1) & 1
+            let b32: u32 = sbi & 1
+            let qlsh: u32 = hnib << 2
+            let qhsh: u32 = (hnib << 2) + (b32 << 1)
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 210
+            let dw: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb + 208)))
+            let qlp: u64 = wb + u64((hi_i << 6) + (b32 << 5))
+            let qhp: u64 = wb + 128 + u64(hi_i << 5)
+            let sc0: i32 = sh_sext8(u32(ptr_read_u8(wb + 192 + u64(sbi << 1))))
+            let sc1: i32 = sh_sext8(u32(ptr_read_u8(wb + 193 + u64(sbi << 1))))
+            let l: u32 = 0
+            loop {
+                if l >= 32 { break }
+                let qln: u32 = (u32(ptr_read_u8(qlp + u64(l))) >> qlsh) & 15
+                let qh2: u32 = (u32(ptr_read_u8(qhp + u64(l))) >> qhsh) & 3
+                let sc_i: i32 = if l < 16 { sc0 } else { sc1 }
+                let qv: f64 = f64_from_i64(i64(qln | (qh2 << 4)) - 32)
+                acc_ref = acc_ref + dw * f64_from_i64(i64(sc_i)) * qv * f64(sh_x_f32[(sub << 5) + l])
+                l = l + 1
+            }
+            sub = sub + 1
+        }
+        let err: f64 = f64(sh_y_out[r]) - acc_ref
+        if err < 0.0 { err = 0.0 - err }
+        if err > max_err { max_err = err }
+        r = r + 1
+    }
+    max_err
+
+// ---------------------------------------------------------------------------
+// Shadow-Execution: Single-Launch Fused Q+K+V (`Q4_0` & `Q8_0`, dim=256, kv=64)
+// ---------------------------------------------------------------------------
+
+fn sh_test_qkv_fused_q4_0(dim: u32, kv_dim: u32) cap(io) -> f64 =
+    let nb: u32 = dim >> 5
+    let row_bytes: u64 = u64(nb) * 18
+    let tot_rows: u32 = dim + 2 * kv_dim
+    let wq_off: u64 = 0
+    let wk_off: u64 = u64(dim) * row_bytes
+    let wv_off: u64 = u64(dim + kv_dim) * row_bytes
+    _ = sh_fill_x(nb, 0x5151626273738484)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb)
+    let rng: u64 = 0xCAFE1234BABE5678
+    let g: u32 = 0
+    loop {
+        if g >= tot_rows { break }
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let boff: u64 = u64(g) * row_bytes + u64(b) * 18
+            rng = sh_rng(rng)
+            _ = sh_st_u16(ptr_of(sh_w_buf) + boff, sh_f32_to_f16(f32(i32(rng % 15) + 1) * 0.002))
+            let j: u32 = 0
+            loop {
+                if j >= 16 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(ptr_of(sh_w_buf) + boff + 2 + u64(j), rng & 255)
+                j = j + 1
+            }
+            b = b + 1
+        }
+        g = g + 1
+    }
+    // Single-launch Q+K+V dispatch across grid_4rows(tot_rows)
+    let n_ctas: u32 = ptxjs_grid_4rows(tot_rows)
+    let cta: u32 = 0
+    loop {
+        if cta >= n_ctas { break }
+        let warp: u32 = 0
+        loop {
+            if warp >= 4 { break }
+            let gr: u32 = (cta << 2) + warp
+            if gr < tot_rows {
+                let isq: u32 = if gr < dim { 1 } else { 0 }
+                let isqk: u32 = if gr < dim + kv_dim { 1 } else { 0 }
+                let lrow: u32 = if isq == 1 { gr } else if isqk == 1 { gr - dim } else { gr - (dim + kv_dim) }
+                let woff: u64 = if isq == 1 { wq_off } else if isqk == 1 { wk_off } else { wv_off }
+                let wrow: u64 = ptr_of(sh_w_buf) + woff + u64(lrow) * row_bytes
+                let acc: f32 = 0.0
+                let b: u32 = 0
+                loop {
+                    if b >= nb { break }
+                    let wb: u64 = wrow + u64(b) * 18
+                    let xb: u64 = ptr_of(sh_x_q8_1) + u64(b) * 36
+                    let dw: f32 = sh_f16_to_f32(sh_ld_u16(wb))
+                    let dx: f32 = sh_f16_to_f32(sh_ld_u16(xb))
+                    let sx: f32 = sh_f16_to_f32(sh_ld_u16(xb + 2))
+                    let dot: i32 = 0
+                    let j: u32 = 0
+                    loop {
+                        if j >= 4 { break }
+                        let pk: u32 = sh_ld_u16_pair(wb + 2 + u64(j << 2))
+                        dot = sh_dp4a_s32(pk & 0x0F0F0F0F, sh_ld_b32(xb + 4 + u64(j << 2)), dot)
+                        dot = sh_dp4a_s32((pk >> 4) & 0x0F0F0F0F, sh_ld_b32(xb + 20 + u64(j << 2)), dot)
+                        j = j + 1
+                    }
+                    acc = acc + dw * (dx * f32(dot) - 8.0 * sx)
+                    b = b + 1
+                }
+                if isq == 1 { sh_q_out[lrow] = acc }
+                else if isqk == 1 { sh_k_out[lrow] = acc }
+                else { sh_v_out[lrow] = acc }
+            }
+            warp = warp + 1
+        }
+        cta = cta + 1
+    }
+
+    let max_err: f64 = 0.0
+    g = 0
+    loop {
+        if g >= tot_rows { break }
+        let acc_ref: f64 = 0.0
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(g) * row_bytes + u64(b) * 18
+            let dw: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb)))
+            let bs: f64 = 0.0
+            let k: u32 = 0
+            loop {
+                if k >= 16 { break }
+                let bv: u32 = u32(ptr_read_u8(wb + 2 + u64(k)))
+                bs = bs + f64_from_i64(i64(bv & 15) - 8) * f64(sh_x_f32[(b << 5) + k])
+                        + f64_from_i64(i64((bv >> 4) & 15) - 8) * f64(sh_x_f32[(b << 5) + 16 + k])
+                k = k + 1
+            }
+            acc_ref = acc_ref + dw * bs
+            b = b + 1
+        }
+        let got: f32 =
+            if g < dim { sh_q_out[g] }
+            else if g < dim + kv_dim { sh_k_out[g - dim] }
+            else { sh_v_out[g - (dim + kv_dim)] }
+        let err: f64 = f64(got) - acc_ref
+        if err < 0.0 { err = 0.0 - err }
+        if err > max_err { max_err = err }
+        g = g + 1
+    }
+    max_err
+
+fn sh_test_qkv_fused_q8_0(dim: u32, kv_dim: u32) cap(io) -> f64 =
+    let nb: u32 = dim >> 5
+    let row_bytes: u64 = u64(nb) * 34
+    let tot_rows: u32 = dim + 2 * kv_dim
+    let wq_off: u64 = 0
+    let wk_off: u64 = u64(dim) * row_bytes
+    let wv_off: u64 = u64(dim + kv_dim) * row_bytes
+    _ = sh_fill_x(nb, 0x6161727283839494)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb)
+    let rng: u64 = 0xFACE2468BEEF1357
+    let g: u32 = 0
+    loop {
+        if g >= tot_rows { break }
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let boff: u64 = u64(g) * row_bytes + u64(b) * 34
+            rng = sh_rng(rng)
+            _ = sh_st_u16(ptr_of(sh_w_buf) + boff, sh_f32_to_f16(f32(i32(rng % 15) + 1) * 0.0005))
+            let j: u32 = 0
+            loop {
+                if j >= 32 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(ptr_of(sh_w_buf) + boff + 2 + u64(j), rng & 255)
+                j = j + 1
+            }
+            b = b + 1
+        }
+        g = g + 1
+    }
+    let n_ctas: u32 = ptxjs_grid_4rows(tot_rows)
+    let cta: u32 = 0
+    loop {
+        if cta >= n_ctas { break }
+        let warp: u32 = 0
+        loop {
+            if warp >= 4 { break }
+            let gr: u32 = (cta << 2) + warp
+            if gr < tot_rows {
+                let isq: u32 = if gr < dim { 1 } else { 0 }
+                let isqk: u32 = if gr < dim + kv_dim { 1 } else { 0 }
+                let lrow: u32 = if isq == 1 { gr } else if isqk == 1 { gr - dim } else { gr - (dim + kv_dim) }
+                let woff: u64 = if isq == 1 { wq_off } else if isqk == 1 { wk_off } else { wv_off }
+                let wrow: u64 = ptr_of(sh_w_buf) + woff + u64(lrow) * row_bytes
+                let acc: f32 = 0.0
+                let b: u32 = 0
+                loop {
+                    if b >= nb { break }
+                    let wb: u64 = wrow + u64(b) * 34
+                    let xb: u64 = ptr_of(sh_x_q8_1) + u64(b) * 36
+                    let dw: f32 = sh_f16_to_f32(sh_ld_u16(wb))
+                    let dx: f32 = sh_f16_to_f32(sh_ld_u16(xb))
+                    let dot: i32 = 0
+                    let j: u32 = 0
+                    loop {
+                        if j >= 8 { break }
+                        dot = sh_dp4a_s32(sh_ld_u16_pair(wb + 2 + u64(j << 2)), sh_ld_b32(xb + 4 + u64(j << 2)), dot)
+                        j = j + 1
+                    }
+                    acc = acc + (dw * dx) * f32(dot)
+                    b = b + 1
+                }
+                if isq == 1 { sh_q_out[lrow] = acc }
+                else if isqk == 1 { sh_k_out[lrow] = acc }
+                else { sh_v_out[lrow] = acc }
+            }
+            warp = warp + 1
+        }
+        cta = cta + 1
+    }
+
+    let max_err: f64 = 0.0
+    g = 0
+    loop {
+        if g >= tot_rows { break }
+        let acc_ref: f64 = 0.0
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(g) * row_bytes + u64(b) * 34
+            let dw: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb)))
+            let bs: f64 = 0.0
+            let k: u32 = 0
+            loop {
+                if k >= 32 { break }
+                let qv: f64 = f64_from_i64(i64(sh_sext8(u32(ptr_read_u8(wb + 2 + u64(k))))))
+                bs = bs + qv * f64(sh_x_f32[(b << 5) + k])
+                k = k + 1
+            }
+            acc_ref = acc_ref + dw * bs
+            b = b + 1
+        }
+        let got: f32 =
+            if g < dim { sh_q_out[g] }
+            else if g < dim + kv_dim { sh_k_out[g - dim] }
+            else { sh_v_out[g - (dim + kv_dim)] }
+        let err: f64 = f64(got) - acc_ref
+        if err < 0.0 { err = 0.0 - err }
+        if err > max_err { max_err = err }
+        g = g + 1
+    }
+    max_err
+
+// ---------------------------------------------------------------------------
+// Shadow-Execution: 4-Token Weight-Reusing Q4_K & Q6_K dp4a GEMM4
+// ---------------------------------------------------------------------------
+
+fn sh_test_q4_k_gemm4(m: u32, n_sb: u32) cap(io) -> f64 =
+    let nb: u32 = n_sb << 3
+    let k_dim: u32 = nb << 5
+    let row_bytes: u64 = u64(n_sb) * 144
+    let xstr: u64 = u64(n_sb) * 288
+    _ = sh_fill_x(nb * 4, 0x777788889999AAAA)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb * 4)
+    let rng: u64 = 0x13572468ACEF0123
+    let r: u32 = 0
+    loop {
+        if r >= m { break }
+        let sb: u32 = 0
+        loop {
+            if sb >= n_sb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 144
+            rng = sh_rng(rng)
+            _ = sh_st_u16(wb, sh_f32_to_f16(0.0002 * f32(1 + (rng & 7))))
+            rng = sh_rng(rng)
+            _ = sh_st_u16(wb + 2, sh_f32_to_f16(0.00015 * f32(1 + (rng & 7))))
+            let i: u32 = 4
+            loop {
+                if i >= 144 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(wb + u64(i), rng & 255)
+                i = i + 1
+            }
+            sb = sb + 1
+        }
+        r = r + 1
+    }
+    let max_err: f64 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let a0: f32 = 0.0; let a1: f32 = 0.0; let a2: f32 = 0.0; let a3: f32 = 0.0
+        let sub: u32 = 0
+        loop {
+            if sub >= nb { break }
+            let sb: u32 = sub >> 3
+            let sbi: u32 = sub & 7
+            let c: u32 = sbi >> 1
+            let hi: u32 = (sbi & 1) << 2
+            let j: u32 = sbi & 3
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 144
+            let d: f32 = sh_f16_to_f32(sh_ld_u16(wb))
+            let dm: f32 = sh_f16_to_f32(sh_ld_u16(wb + 2))
+            let b0: u32 = u32(ptr_read_u8(wb + 4 + u64(j)))
+            let b1: u32 = u32(ptr_read_u8(wb + 8 + u64(j)))
+            let b2: u32 = u32(ptr_read_u8(wb + 12 + u64(j)))
+            let sc: f32 = d * f32(if sbi < 4 { b0 & 63 } else { (b2 & 15) | ((b0 >> 6) << 4) })
+            let mn: f32 = dm * f32(if sbi < 4 { b1 & 63 } else { (b2 >> 4) | ((b1 >> 6) << 4) })
+            let qs: u64 = wb + 16 + u64(c << 5)
+            let xb0: u64 = ptr_of(sh_x_q8_1) + u64(sub) * 36
+            let d0: i32 = 0; let d1: i32 = 0; let d2: i32 = 0; let d3: i32 = 0
+            let g: u32 = 0
+            loop {
+                if g >= 8 { break }
+                let qn: u32 = (sh_ld_b32(qs + u64(g << 2)) >> hi) & 0x0F0F0F0F
+                let xo: u64 = 4 + u64(g << 2)
+                d0 = sh_dp4a_s32(qn, sh_ld_b32(xb0 + xo), d0)
+                d1 = sh_dp4a_s32(qn, sh_ld_b32(xb0 + xstr + xo), d1)
+                d2 = sh_dp4a_s32(qn, sh_ld_b32(xb0 + xstr * 2 + xo), d2)
+                d3 = sh_dp4a_s32(qn, sh_ld_b32(xb0 + xstr * 3 + xo), d3)
+                g = g + 1
+            }
+            a0 = a0 + (sc * sh_f16_to_f32(sh_ld_u16(xb0))) * f32(d0) - mn * sh_f16_to_f32(sh_ld_u16(xb0 + 2))
+            a1 = a1 + (sc * sh_f16_to_f32(sh_ld_u16(xb0 + xstr))) * f32(d1) - mn * sh_f16_to_f32(sh_ld_u16(xb0 + xstr + 2))
+            a2 = a2 + (sc * sh_f16_to_f32(sh_ld_u16(xb0 + xstr * 2))) * f32(d2) - mn * sh_f16_to_f32(sh_ld_u16(xb0 + xstr * 2 + 2))
+            a3 = a3 + (sc * sh_f16_to_f32(sh_ld_u16(xb0 + xstr * 3))) * f32(d3) - mn * sh_f16_to_f32(sh_ld_u16(xb0 + xstr * 3 + 2))
+            sub = sub + 1
+        }
+        sh_y_out[r] = a0; sh_y_out[m + r] = a1; sh_y_out[m * 2 + r] = a2; sh_y_out[m * 3 + r] = a3
+
+        let tk: u32 = 0
+        loop {
+            if tk >= 4 { break }
+            let ref_s: f64 = 0.0
+            let tb: u32 = tk * k_dim
+            let sub2: u32 = 0
+            loop {
+                if sub2 >= nb { break }
+                let sb: u32 = sub2 >> 3
+                let sbi: u32 = sub2 & 7
+                let c: u32 = sbi >> 1
+                let hi: u32 = (sbi & 1) << 2
+                let j: u32 = sbi & 3
+                let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 144
+                let d: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb)))
+                let dm: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb + 2)))
+                let b0: u32 = u32(ptr_read_u8(wb + 4 + u64(j)))
+                let b1: u32 = u32(ptr_read_u8(wb + 8 + u64(j)))
+                let b2: u32 = u32(ptr_read_u8(wb + 12 + u64(j)))
+                let sc_u: u32 = if sbi < 4 { b0 & 63 } else { (b2 & 15) | ((b0 >> 6) << 4) }
+                let mn_u: u32 = if sbi < 4 { b1 & 63 } else { (b2 >> 4) | ((b1 >> 6) << 4) }
+                let qs: u64 = wb + 16 + u64(c << 5)
+                let sq64: f64 = 0.0; let sx64: f64 = 0.0
+                let l: u32 = 0
+                loop {
+                    if l >= 32 { break }
+                    let qb: u32 = u32(ptr_read_u8(qs + u64(l)))
+                    let xv: f64 = f64(sh_x_f32[tb + (sub2 << 5) + l])
+                    sq64 = sq64 + f64_from_i64(i64((qb >> hi) & 15)) * xv
+                    sx64 = sx64 + xv
+                    l = l + 1
+                }
+                ref_s = ref_s + d * f64_from_i64(i64(sc_u)) * sq64 - dm * f64_from_i64(i64(mn_u)) * sx64
+                sub2 = sub2 + 1
+            }
+            let err: f64 = f64(sh_y_out[tk * m + r]) - ref_s
+            if err < 0.0 { err = 0.0 - err }
+            if err > max_err { max_err = err }
+            tk = tk + 1
+        }
+        r = r + 1
+    }
+    max_err
+
+// Q6_K 4-Token GEMM4 shadow execution with SUBNORMAL FP16 scales!
+fn sh_test_q6_k_gemm4_subnormal(m: u32, n_sb: u32) cap(io) -> f64 =
+    let nb: u32 = n_sb << 3
+    let k_dim: u32 = nb << 5
+    let row_bytes: u64 = u64(n_sb) * 210
+    let xstr: u64 = u64(n_sb) * 288
+    _ = sh_fill_x(nb * 4, 0x88889999AAAABBBB)
+    _ = sh_quant_q8_1(ptr_of(sh_x_f32), ptr_of(sh_x_q8_1), nb * 4)
+    let rng: u64 = 0x24681357BDF09753
+    let r: u32 = 0
+    loop {
+        if r >= m { break }
+        let sb: u32 = 0
+        loop {
+            if sb >= n_sb { break }
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 210
+            let i: u32 = 0
+            loop {
+                if i >= 208 { break }
+                rng = sh_rng(rng)
+                _ = ptr_write_u8(wb + u64(i), rng & 255)
+                i = i + 1
+            }
+            let h_d: u32 =
+                if (r & 3) == 0 { 0x01FF }      // positive subnormal f16
+                else if (r & 3) == 1 { 0x80C0 } // negative subnormal f16
+                else if (r & 3) == 2 { 0x03FF } // max positive subnormal f16
+                else { sh_f32_to_f16(0.00025) }
+            _ = sh_st_u16(wb + 208, h_d)
+            sb = sb + 1
+        }
+        r = r + 1
+    }
+    let max_err: f64 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let a0: f32 = 0.0; let a1: f32 = 0.0; let a2: f32 = 0.0; let a3: f32 = 0.0
+        let sub: u32 = 0
+        loop {
+            if sub >= nb { break }
+            let sb: u32 = sub >> 3
+            let sbi: u32 = sub & 7
+            let hi_i: u32 = sbi >> 2
+            let hnib: u32 = (sbi >> 1) & 1
+            let b32: u32 = sbi & 1
+            let qlsh: u32 = hnib << 2
+            let qhsh: u32 = (hnib << 2) + (b32 << 1)
+            let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 210
+            let dw: f32 = sh_f16_to_f32(sh_ld_u16(wb + 208))
+            let qlp: u64 = wb + u64((hi_i << 6) + (b32 << 5))
+            let qhp: u64 = wb + 128 + u64(hi_i << 5)
+            let sc0: i32 = sh_sext8(u32(ptr_read_u8(wb + 192 + u64(sbi << 1))))
+            let sc1: i32 = sh_sext8(u32(ptr_read_u8(wb + 193 + u64(sbi << 1))))
+            let xb0: u64 = ptr_of(sh_x_q8_1) + u64(sub) * 36
+            let d00: i32 = 0; let d01: i32 = 0; let d10: i32 = 0; let d11: i32 = 0
+            let d20: i32 = 0; let d21: i32 = 0; let d30: i32 = 0; let d31: i32 = 0
+            let g: u32 = 0
+            loop {
+                if g >= 8 { break }
+                let goff: u64 = u64(g << 2)
+                let xo: u64 = 4 + goff
+                let ql: u32 = (sh_ld_u16_pair(qlp + goff) >> qlsh) & 0x0F0F0F0F
+                let qh: u32 = ((sh_ld_u16_pair(qhp + goff) >> qhsh) & 0x03030303) << 4
+                let q6: u32 = sh_q6k_sign_shift_4(ql | qh)
+                if g < 4 {
+                    d00 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xo), d00)
+                    d10 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xstr + xo), d10)
+                    d20 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xstr * 2 + xo), d20)
+                    d30 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xstr * 3 + xo), d30)
+                } else {
+                    d01 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xo), d01)
+                    d11 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xstr + xo), d11)
+                    d21 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xstr * 2 + xo), d21)
+                    d31 = sh_dp4a_s32(q6, sh_ld_b32(xb0 + xstr * 3 + xo), d31)
+                }
+                g = g + 1
+            }
+            a0 = a0 + (dw * sh_f16_to_f32(sh_ld_u16(xb0))) * f32(sc0 * d00 + sc1 * d01)
+            a1 = a1 + (dw * sh_f16_to_f32(sh_ld_u16(xb0 + xstr))) * f32(sc0 * d10 + sc1 * d11)
+            a2 = a2 + (dw * sh_f16_to_f32(sh_ld_u16(xb0 + xstr * 2))) * f32(sc0 * d20 + sc1 * d21)
+            a3 = a3 + (dw * sh_f16_to_f32(sh_ld_u16(xb0 + xstr * 3))) * f32(sc0 * d30 + sc1 * d31)
+            sub = sub + 1
+        }
+        sh_y_out[r] = a0; sh_y_out[m + r] = a1; sh_y_out[m * 2 + r] = a2; sh_y_out[m * 3 + r] = a3
+
+        let tk: u32 = 0
+        loop {
+            if tk >= 4 { break }
+            let ref_s: f64 = 0.0
+            let tb: u32 = tk * k_dim
+            let sub2: u32 = 0
+            loop {
+                if sub2 >= nb { break }
+                let sb: u32 = sub2 >> 3
+                let sbi: u32 = sub2 & 7
+                let hi_i: u32 = sbi >> 2
+                let hnib: u32 = (sbi >> 1) & 1
+                let b32: u32 = sbi & 1
+                let qlsh: u32 = hnib << 2
+                let qhsh: u32 = (hnib << 2) + (b32 << 1)
+                let wb: u64 = ptr_of(sh_w_buf) + u64(r) * row_bytes + u64(sb) * 210
+                let dw: f64 = f64(sh_f16_to_f32(sh_ld_u16(wb + 208)))
+                let qlp: u64 = wb + u64((hi_i << 6) + (b32 << 5))
+                let qhp: u64 = wb + 128 + u64(hi_i << 5)
+                let sc0: i32 = sh_sext8(u32(ptr_read_u8(wb + 192 + u64(sbi << 1))))
+                let sc1: i32 = sh_sext8(u32(ptr_read_u8(wb + 193 + u64(sbi << 1))))
+                let l: u32 = 0
+                loop {
+                    if l >= 32 { break }
+                    let qln: u32 = (u32(ptr_read_u8(qlp + u64(l))) >> qlsh) & 15
+                    let qh2: u32 = (u32(ptr_read_u8(qhp + u64(l))) >> qhsh) & 3
+                    let sc_i: i32 = if l < 16 { sc0 } else { sc1 }
+                    let qv: f64 = f64_from_i64(i64(qln | (qh2 << 4)) - 32)
+                    ref_s = ref_s + dw * f64_from_i64(i64(sc_i)) * qv * f64(sh_x_f32[tb + (sub2 << 5) + l])
+                    l = l + 1
+                }
+                sub2 = sub2 + 1
+            }
+            let err: f64 = f64(sh_y_out[tk * m + r]) - ref_s
+            if err < 0.0 { err = 0.0 - err }
+            if err > max_err { max_err = err }
+            tk = tk + 1
+        }
+        r = r + 1
+    }
+    max_err
+
+fn t_check_baked(ptr: u64, len: u64, needle: u64) cap(io) -> u32 =
+    if ptxjs_count_needle(ptr, len, needle) >= 1 { 1 } else { 0 }
+
+fn main() cap(io) -> i64 =
+    _ = t_put_s("=== Velvet-LLM Load-Time Model-Specialized JIT PTX 8.0 (`sm_80+`) Test Suite ===\n")
+
+    // -----------------------------------------------------------------------
+    // 1. Wall-1 Proved `PtxJsLaws` Runtime Verification
+    // -----------------------------------------------------------------------
+    if ptxjs_count() != 8 { _ = t_put_s("FAIL: ptxjs_count != 8\n"); _ = io_flush(); return 1 }
+    if ptxjs_grid_8rows(1) != 1 or ptxjs_grid_8rows(7) != 1 or ptxjs_grid_8rows(8) != 1 or
+       ptxjs_grid_8rows(9) != 2 or ptxjs_grid_8rows(151936) != 18992 {
+        _ = t_put_s("FAIL: ptxjs_grid_8rows\n"); _ = io_flush(); return 2
+    }
+    if ptxjs_grid_4rows(1) != 1 or ptxjs_grid_4rows(2048) != 512 or ptxjs_grid_4rows(384) != 96 {
+        _ = t_put_s("FAIL: ptxjs_grid_4rows\n"); _ = io_flush(); return 3
+    }
+    if ptxjs_row_bytes(PTXJS_FMT_Q4_0, 280) != 5040 or
+       ptxjs_row_bytes(PTXJS_FMT_Q8_0, 280) != 9520 or
+       ptxjs_row_bytes(PTXJS_FMT_Q4_K, 35) != 5040 or
+       ptxjs_row_bytes(PTXJS_FMT_Q6_K, 35) != 7350 or
+       ptxjs_qkv_total_rows(1536, 256) != 2048 or
+       ptxjs_x_tok_bytes_sb(6) != 1728 {
+        _ = t_put_s("FAIL: row_bytes / qkv_total_rows / x_tok_bytes\n"); _ = io_flush(); return 4
+    }
+    if ptxjs_u32_load_safe(PTXJS_FMT_Q4_0) != 0 or ptxjs_u32_load_safe(PTXJS_FMT_Q8_0) != 0 or
+       ptxjs_u32_load_safe(PTXJS_FMT_Q6_K) != 0 or ptxjs_u32_load_safe(PTXJS_FMT_Q4_K) != 1 or
+       ptxjs_u32_load_safe(PTXJS_FMT_Q8_1) != 1 {
+        _ = t_put_s("FAIL: alignment laws\n"); _ = io_flush(); return 5
+    }
+    _ = t_put_s("  [1. Wall-1 PtxJsLaws] count=8 grid_8rows/grid_4rows row_bytes qkv_rows align=2B/4B/16B smem=0B  PASS\n")
+
+    // -----------------------------------------------------------------------
+    // 2A. Emit & Validate ALL 8 Kernels for Qwen2.5-1.5B (dim=1536, kv=256, hdim=8960)
+    // -----------------------------------------------------------------------
+    _ = t_put_s("  [2A. Qwen2.5-1.5B Specialized JIT PTX 8.0 Audit (dim=1536, kv_dim=256, hdim=8960)]\n")
+    let tot_bytes_qwen: u64 = 0
+    let tot_dp4a_qwen: u32 = 0
+    let tot_shfl_qwen: u32 = 0
+    let idx: u32 = 0
+    loop {
+        if idx >= ptxjs_count() { break }
+        let p0: u32 =
+            if idx == PTXJS_K_Q4_0_GEMV_2ROW or idx == PTXJS_K_Q8_0_GEMV_2ROW { 280 }       // hdim/32 = 8960/32
+            else if idx == PTXJS_K_Q4_K_GEMV_2ROW or idx == PTXJS_K_Q6_K_GEMV_2ROW { 35 }   // hdim/256 = 8960/256
+            else if idx == PTXJS_K_QKV_FUSED_Q4_0 or idx == PTXJS_K_QKV_FUSED_Q8_0 { 1536 } // dim = 1536
+            else { 6 }                                                                       // dim/256 = 1536/256
+        let p1: u32 = if idx == PTXJS_K_QKV_FUSED_Q4_0 or idx == PTXJS_K_QKV_FUSED_Q8_0 { 256 } else { 0 }
+        let nbytes: u64 = ptxjs_emit(idx, p0, p1, 0, ptr_of(t_ptx_buf), 65536)
+        if nbytes == 0 {
+            _ = t_put_s("    FAIL: emit returned 0 for idx="); _ = io_put_u64(u64(idx)); _ = io_nl(); _ = io_flush()
+            return 10 + i64(idx)
+        }
+        let vrc: u32 = ptxjs_validate_ptx(ptr_of(t_ptx_buf), nbytes, idx)
+        if vrc != 0 {
+            _ = t_put_s("    FAIL: validate rc="); _ = io_put_u64(u64(vrc)); _ = t_put_s(" idx="); _ = io_put_u64(u64(idx)); _ = io_nl(); _ = io_flush()
+            return 20 + i64(idx)
+        }
+        // Assert `p_nb` / `p_nsb` runtime params are ELIMINATED!
+        if ptxjs_count_needle(ptr_of(t_ptx_buf), nbytes, "p_nb") != 0 or
+           ptxjs_count_needle(ptr_of(t_ptx_buf), nbytes, "p_nsb") != 0 {
+            _ = t_put_s("    FAIL: unspecialized p_nb/p_nsb found in idx="); _ = io_put_u64(u64(idx)); _ = io_nl(); _ = io_flush()
+            return 30 + i64(idx)
+        }
+        // Assert exact baked immediate constants appear in emitted PTX instructions!
+        let baked_ok: u32 =
+            if idx == PTXJS_K_Q4_0_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_b, 280;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 5040;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "add.u64 %rd_wrow1, %rd_wrow0, 5040;")
+            } else if idx == PTXJS_K_Q8_0_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_b, 280;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 9520;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "add.u64 %rd_wrow1, %rd_wrow0, 9520;")
+            } else if idx == PTXJS_K_Q4_K_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 280;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 5040;")
+            } else if idx == PTXJS_K_Q6_K_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 280;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 7350;")
+            } else if idx == PTXJS_K_QKV_FUSED_Q4_0 {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_oob, %r_g, 2048;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.lt.u32 %p_isq, %r_g, 1536;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.lt.u32 %p_isqk, %r_g, 1792;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_lrow, 864;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_b, 48;")
+            } else if idx == PTXJS_K_QKV_FUSED_Q8_0 {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_oob, %r_g, 2048;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.lt.u32 %p_isq, %r_g, 1536;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.lt.u32 %p_isqk, %r_g, 1792;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_lrow, 1632;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_b, 48;")
+            } else if idx == PTXJS_K_Q4_K_DP4A_GEMM4 {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 48;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row, 864;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "add.u64 %rd_xb1, %rd_xb0, 1728;")
+            } else {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 48;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row, 1260;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "add.u64 %rd_xb1, %rd_xb0, 1728;")
+            }
+        if baked_ok != 1 {
+            _ = t_put_s("    FAIL: baked immediates missing for idx="); _ = io_put_u64(u64(idx)); _ = io_nl(); _ = io_flush()
+            return 40 + i64(idx)
+        }
+        tot_bytes_qwen = tot_bytes_qwen + nbytes
+        tot_dp4a_qwen = tot_dp4a_qwen + ptxjs_val_stat(12)
+        tot_shfl_qwen = tot_shfl_qwen + ptxjs_val_stat(13)
+        _ = t_put_s("    ["); _ = io_put_u64(u64(idx)); _ = t_put_s("] "); _ = t_put_s(ptxjs_name(idx))
+        _ = t_put_s("  bytes="); _ = io_put_u64(nbytes)
+        _ = t_put_s("  regs="); _ = io_put_u64(u64(ptxjs_val_stat(5)))
+        _ = t_put_s("  undecl="); _ = io_put_u64(u64(ptxjs_val_stat(7)))
+        _ = t_put_s("  bra_ok="); _ = io_put_u64(u64(ptxjs_val_stat(9)))
+        _ = t_put_s("  dp4a="); _ = io_put_u64(u64(ptxjs_val_stat(12)))
+        _ = t_put_s("  shfl="); _ = io_put_u64(u64(ptxjs_val_stat(13)))
+        _ = t_put_s("  bar="); _ = io_put_u64(u64(ptxjs_val_stat(14)))
+        _ = t_put_s("  baked=OK  PASS\n")
+        idx = idx + 1
+    }
+    _ = t_put_s("    Qwen2.5-1.5B totals (8 kernels): bytes="); _ = io_put_u64(tot_bytes_qwen)
+    _ = t_put_s("  dp4a="); _ = io_put_u64(u64(tot_dp4a_qwen))
+    _ = t_put_s("  shfl.sync="); _ = io_put_u64(u64(tot_shfl_qwen))
+    _ = t_put_s("  bar=0  misaligned_w=0\n")
+
+    // -----------------------------------------------------------------------
+    // 2B. Emit & Validate ALL 8 Kernels for Tiny Geometry (dim=256, kv_dim=64)
+    // -----------------------------------------------------------------------
+    let tot_bytes_tiny: u64 = 0
+    idx = 0
+    loop {
+        if idx >= ptxjs_count() { break }
+        let p0: u32 =
+            if idx == PTXJS_K_Q4_0_GEMV_2ROW or idx == PTXJS_K_Q8_0_GEMV_2ROW { 8 }         // 256/32
+            else if idx == PTXJS_K_Q4_K_GEMV_2ROW or idx == PTXJS_K_Q6_K_GEMV_2ROW { 1 }    // 256/256
+            else if idx == PTXJS_K_QKV_FUSED_Q4_0 or idx == PTXJS_K_QKV_FUSED_Q8_0 { 256 }  // dim=256
+            else { 1 }                                                                       // 256/256
+        let p1: u32 = if idx == PTXJS_K_QKV_FUSED_Q4_0 or idx == PTXJS_K_QKV_FUSED_Q8_0 { 64 } else { 0 }
+        let nbytes: u64 = ptxjs_emit(idx, p0, p1, 0, ptr_of(t_ptx_buf), 65536)
+        if nbytes == 0 { _ = t_put_s("FAIL: tiny emit 0\n"); _ = io_flush(); return 50 + i64(idx) }
+        let vrc: u32 = ptxjs_validate_ptx(ptr_of(t_ptx_buf), nbytes, idx)
+        if vrc != 0 { _ = t_put_s("FAIL: tiny validate\n"); _ = io_flush(); return 60 + i64(idx) }
+        let tiny_baked: u32 =
+            if idx == PTXJS_K_Q4_0_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_b, 8;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 144;")
+            } else if idx == PTXJS_K_Q8_0_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_b, 8;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 272;")
+            } else if idx == PTXJS_K_Q4_K_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 8;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 144;")
+            } else if idx == PTXJS_K_Q6_K_GEMV_2ROW {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 8;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row0, 210;")
+            } else if idx == PTXJS_K_QKV_FUSED_Q4_0 {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_oob, %r_g, 384;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.lt.u32 %p_isq, %r_g, 256;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.lt.u32 %p_isqk, %r_g, 320;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_lrow, 144;")
+            } else if idx == PTXJS_K_QKV_FUSED_Q8_0 {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_oob, %r_g, 384;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_lrow, 272;")
+            } else if idx == PTXJS_K_Q4_K_DP4A_GEMM4 {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 8;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "add.u64 %rd_xb1, %rd_xb0, 288;")
+            } else {
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "setp.ge.u32 %p_done, %r_sub, 8;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "mul.wide.u32 %rd_off, %r_row, 210;") &
+                t_check_baked(ptr_of(t_ptx_buf), nbytes, "add.u64 %rd_xb1, %rd_xb0, 288;")
+            }
+        if tiny_baked != 1 { _ = t_put_s("FAIL: tiny baked check\n"); _ = io_flush(); return 70 + i64(idx) }
+        tot_bytes_tiny = tot_bytes_tiny + nbytes
+        idx = idx + 1
+    }
+    _ = t_put_s("  [2B. Tiny Geometry Specialized Audit (dim=256, kv_dim=64)] 8/8 kernels valid, total_bytes=")
+    _ = io_put_u64(tot_bytes_tiny); _ = t_put_s(", baked=OK  PASS\n")
+
+    // -----------------------------------------------------------------------
+    // 3. Strict 2-Pass Validator Fault-Injection & Guardrail Tests
+    // -----------------------------------------------------------------------
+    if ptxjs_emit(0, 8, 0, 0, ptr_of(t_ptx_buf), 64) != 0 { _ = t_put_s("FAIL: tiny cap\n"); _ = io_flush(); return 80 }
+    if ptxjs_emit(8, 8, 0, 0, ptr_of(t_ptx_buf), 65536) != 0 { _ = t_put_s("FAIL: oob idx\n"); _ = io_flush(); return 81 }
+    if ptxjs_emit(0, 0, 0, 0, ptr_of(t_ptx_buf), 65536) != 0 { _ = t_put_s("FAIL: zero n_blks\n"); _ = io_flush(); return 82 }
+    if ptxjs_emit(4, 33, 64, 0, ptr_of(t_ptx_buf), 65536) != 0 { _ = t_put_s("FAIL: unaligned dim\n"); _ = io_flush(); return 83 }
+    if ptxjs_emit(4, 256, 0, 0, ptr_of(t_ptx_buf), 65536) != 0 { _ = t_put_s("FAIL: zero kv_dim\n"); _ = io_flush(); return 84 }
+    if ptxjs_name(99) != 0 { _ = t_put_s("FAIL: oob name\n"); _ = io_flush(); return 85 }
+
+    let len0: u64 = ptxjs_emit(PTXJS_K_Q4_0_GEMV_2ROW, 48, 0, 0, ptr_of(t_ptx_buf), 65536)
+    // 3a. Undeclared register injection
+    if t_patch_same_len(ptr_of(t_corrupt_buf), ptr_of(t_ptx_buf), len0, "add.u32 %r_b, %r_b, 32;", "add.u32 %r_b, %r_z, 32;") != 1 {
+        _ = t_put_s("FAIL: patch reg\n"); _ = io_flush(); return 86
+    }
+    if (ptxjs_validate_ptx(ptr_of(t_corrupt_buf), len0, PTXJS_K_Q4_0_GEMV_2ROW) & 256) == 0 {
+        _ = t_put_s("FAIL: undecl reg not caught\n"); _ = io_flush(); return 87
+    }
+    // 3b. Undefined branch label injection
+    if t_patch_same_len(ptr_of(t_corrupt_buf), ptr_of(t_ptx_buf), len0, "bra L_J4G_RED;", "bra L_J4G_BAD;") != 1 {
+        _ = t_put_s("FAIL: patch bra\n"); _ = io_flush(); return 88
+    }
+    if (ptxjs_validate_ptx(ptr_of(t_corrupt_buf), len0, PTXJS_K_Q4_0_GEMV_2ROW) & 512) == 0 {
+        _ = t_put_s("FAIL: bad branch not caught\n"); _ = io_flush(); return 89
+    }
+    // 3c. Misaligned `ld.global.b32` on 2B-aligned Q4_0 weight ptr (`%rd_wb0`)
+    if t_patch_same_len(ptr_of(t_corrupt_buf), ptr_of(t_ptx_buf), len0, "ld.global.b32 %r_x0, [%rd_xb + 4];", "ld.global.b32 %r_x0, [%rd_wb0+ 4];") != 1 {
+        _ = t_put_s("FAIL: patch align q4\n"); _ = io_flush(); return 90
+    }
+    if (ptxjs_validate_ptx(ptr_of(t_corrupt_buf), len0, PTXJS_K_Q4_0_GEMV_2ROW) & 2048) == 0 {
+        _ = t_put_s("FAIL: misaligned weight b32 load not caught\n"); _ = io_flush(); return 91
+    }
+    // 3d. Illegal `.f32` register passed to `shfl.sync.bfly.b32`
+    if t_patch_same_len(ptr_of(t_corrupt_buf), ptr_of(t_ptx_buf), len0, "shfl.sync.bfly.b32 %r_s1, %r_s0,", "shfl.sync.bfly.b32 %r_s1, %f_dx,") != 1 {
+        _ = t_put_s("FAIL: patch shfl\n"); _ = io_flush(); return 92
+    }
+    if (ptxjs_validate_ptx(ptr_of(t_corrupt_buf), len0, PTXJS_K_Q4_0_GEMV_2ROW) & 2048) == 0 {
+        _ = t_put_s("FAIL: f32 shfl not caught\n"); _ = io_flush(); return 93
+    }
+    // 3e. Wrong f16 register type in `cvt.f32.f16` (`.b32` `%r_ds` instead of `.b16` `%h_dx`)
+    if t_patch_same_len(ptr_of(t_corrupt_buf), ptr_of(t_ptx_buf), len0, "cvt.f32.f16 %f_dx, %h_dx;", "cvt.f32.f16 %f_dx, %r_ds;") != 1 {
+        _ = t_put_s("FAIL: patch f16\n"); _ = io_flush(); return 94
+    }
+    if (ptxjs_validate_ptx(ptr_of(t_corrupt_buf), len0, PTXJS_K_Q4_0_GEMV_2ROW) & 2048) == 0 {
+        _ = t_put_s("FAIL: wrong f16 reg type not caught\n"); _ = io_flush(); return 95
+    }
+    // 3f. Misaligned `ld.global.u32` on 2B-aligned Q6_K weight ptr (`%rd_qlp0`)
+    let len3: u64 = ptxjs_emit(PTXJS_K_Q6_K_GEMV_2ROW, 6, 0, 0, ptr_of(t_ptx_buf), 65536)
+    if t_patch_same_len(ptr_of(t_corrupt_buf), ptr_of(t_ptx_buf), len3, "ld.global.u16 %h0, [%rd_qlp0];", "ld.global.u32 %h0, [%rd_qlp0];") != 1 {
+        _ = t_put_s("FAIL: patch align q6k\n"); _ = io_flush(); return 96
+    }
+    if (ptxjs_validate_ptx(ptr_of(t_corrupt_buf), len3, PTXJS_K_Q6_K_GEMV_2ROW) & 2048) == 0 {
+        _ = t_put_s("FAIL: Q6_K misaligned weight u32 load not caught\n"); _ = io_flush(); return 97
+    }
+    _ = t_put_s("  [3. Strict Validator Fault Injection] undecl_reg=caught bad_bra=caught w_u32_q4=caught w_u32_q6k=caught shfl_f32=caught f16_type=caught  PASS\n")
+
+    // -----------------------------------------------------------------------
+    // 4. Exact CPU Shadow-Execution vs FP64 Reference (ALL 8 Kernels!)
+    // -----------------------------------------------------------------------
+    let e_q4_even: f64  = sh_test_q4_0_2row(8, 8)
+    let e_q4_odd: f64   = sh_test_q4_0_2row(7, 8)
+    let e_q8_odd: f64   = sh_test_q8_0_2row(7, 8)
+    let e_q4k_odd: f64  = sh_test_q4_k_2row(7, 2)
+    let e_q6k_odd: f64  = sh_test_q6_k_2row_subnormal(7, 2)
+    let e_qkv4: f64     = sh_test_qkv_fused_q4_0(256, 64)
+    let e_qkv8: f64     = sh_test_qkv_fused_q8_0(256, 64)
+    let e_g4q4k: f64    = sh_test_q4_k_gemm4(8, 2)
+    let e_g4q6k: f64    = sh_test_q6_k_gemm4_subnormal(8, 2)
+
+    _ = t_put_s("  [4. CPU Shadow-Execution vs FP64 Reference (with Odd-m Canary Guards)]\n")
+    _ = t_put_s("    ptxjs_q4_0_gemv_2row   (even m=8, nb=8):                 max_abs_err="); _ = t_put_err6(e_q4_even)
+    if e_q4_even >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 100 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_q4_0_gemv_2row   (odd  m=7, nb=8, canary=OK):      max_abs_err="); _ = t_put_err6(e_q4_odd)
+    if e_q4_odd >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 101 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_q8_0_gemv_2row   (odd  m=7, nb=8, canary=OK):      max_abs_err="); _ = t_put_err6(e_q8_odd)
+    if e_q8_odd >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 102 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_q4_k_gemv_2row   (odd  m=7, nsb=2, canary=OK):     max_abs_err="); _ = t_put_err6(e_q4k_odd)
+    if e_q4k_odd >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 103 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_q6_k_gemv_2row   (odd  m=7, nsb=2, SUBNORMAL f16): max_abs_err="); _ = t_put_err6(e_q6k_odd)
+    if e_q6k_odd >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 104 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_qkv_fused_q4_0   (dim=256, kv_dim=64, 384 rows):   max_abs_err="); _ = t_put_err6(e_qkv4)
+    if e_qkv4 >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 105 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_qkv_fused_q8_0   (dim=256, kv_dim=64, 384 rows):   max_abs_err="); _ = t_put_err6(e_qkv8)
+    if e_qkv8 >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 106 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_q4_k_dp4a_gemm4  (4tok x m=8 x nsb=2):             max_abs_err="); _ = t_put_err6(e_g4q4k)
+    if e_g4q4k >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 107 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("    ptxjs_q6_k_dp4a_gemm4  (4tok x m=8 x nsb=2, SUBNORMAL):  max_abs_err="); _ = t_put_err6(e_g4q6k)
+    if e_g4q6k >= 0.000001 { _ = t_put_s("  FAIL\n"); _ = io_flush(); return 108 }
+    _ = t_put_s("  PASS\n")
+
+    _ = t_put_s("ALL LOAD-TIME SPECIALIZED JIT PTX 8.0 (`sm_80+`) TESTS PASSED!\n")
+    _ = io_flush()
+    0

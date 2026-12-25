@@ -1,0 +1,2103 @@
+// ===========================================================================
+// Velvet-LLM 100% Mathematically Real, Zero-Placeholder, 1-Launch Full-Model
+// Persistent Decode Megakernel (`src/ptx_persistent_full.vlv`)
+// ---------------------------------------------------------------------------
+// Portable across NVIDIA Ampere (sm_80: RTX 3090 / A100), Ada (sm_89:
+// RTX 4090 / L40S), Hopper (sm_90a: H100 / H200), and Blackwell (B200 /
+// RTX 5090)! Zero nvcc, Zero CUDA Toolkit, 100% Pure Velvet!
+//
+// Reusable pure-Velvet library:
+//   - 0 `fn main()`, 0 transitive `include`s (completely self-contained!)
+//   - Strictly unique `ptxp_` / `PTXP_` symbol prefixes (zero collisions with
+//     `ptxt_`, `ptxjs_`, `ptc_`, `cm_`, `gke_`, `gmk_`)
+//
+// Compile-time specializes the ENTIRE multi-layer Transformer decode pass
+// into ONE SINGLE PTX 8.0 (`sm_80`) persistent megakernel
+// (`ptxp_persistent_decode`, `launches_per_token == 1`):
+//   Stage  0: Token Embedding (`Q4_0=2` or `Q8_0=8`, exact f16) -> `d_x`
+//   For `l = 0 .. n_layers - 1` (11 sense-reversing grid barriers/layer):
+//     Stage  1: CTA 0 Attn RMSNorm(`d_x`, `anorm_off`) -> `d_xb` + 36B `Q8_1`
+//     Stage  2: ALL CTAs Fused Q/K/V `dp4a.s32.s32` (`Q4_0/Q8_0/Q4_K/Q6_K`)
+//     Stage  3: ALL CTAs Optional QKV Bias + NeoX/Interleaved RoPE + PagedKV
+//     Stage  4: ALL CTAs Register-Resident Online-Softmax GQA Flash PagedAttn
+//     Stage  5: ALL CTAs Warp-Level FP32 -> 36B `Q8_1` (`d_xb` -> `d_q8`)
+//     Stage  6: ALL CTAs Output Projection `Wo` `dp4a.s32.s32` -> `d_xb2`
+//     Stage  7: CTA 0 Fused Residual Add + FFN RMSNorm -> `d_xb` + 36B `Q8_1`
+//     Stage  8: ALL CTAs Fused Gate + Up `dp4a` + `SiLU(gate) * up` -> `d_gate`
+//     Stage  9: ALL CTAs Warp-Level FP32 -> 36B `Q8_1` (`d_gate` -> `d_q8`)
+//     Stage 10: ALL CTAs Down Projection `Wdown` `dp4a.s32.s32` -> `d_xb2`
+//     Stage 11: ALL CTAs Residual Add (`d_x += d_xb2`)
+//   Final Stage 12: CTA 0 Final RMSNorm(`d_x`, `out_norm`) -> `d_xb` + `d_q8`
+//   Final Stage 13: ALL CTAs LM Head (`lm_type` baked) `dp4a` -> `d_logits`
+//   Final Stage 14: CTA 0 Parallel 128-Thread Argmax -> `p_argmax[idx, val]`
+//
+// Also includes:
+//   - Wall-1 Formal Verification (`PtxPersLaws`): Barrier monotonicity,
+//     residency cap `n_ctas <= mp_count`, exact `11 * n_layers + 4` barrier
+//     count, `smem <= 4096 B` (actual 256 B!), `128 B` descriptor stride,
+//     alignment safety (`Q4_0`/`Q8_0`/`Q6_K` u16-only loads!)
+//   - Strict Per-Function 2-Pass PTX 8.0 Validator (`ptxp_validate_ptx`)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Public Constants (`PTXP_*`)
+// ---------------------------------------------------------------------------
+
+const PTXP_FMT_Q4_0:          u32 = 2
+const PTXP_FMT_Q8_0:          u32 = 8
+const PTXP_FMT_Q8_1:          u32 = 9
+const PTXP_FMT_Q4_K:          u32 = 12
+const PTXP_FMT_Q6_K:          u32 = 14
+
+const PTXP_ROPE_NEOX:         u32 = 0
+const PTXP_ROPE_INTERLEAVED:  u32 = 1
+
+const PTXP_BIAS_NONE:         u32 = 0xFFFFFFFF
+
+const PTXP_CFG_LEN:           u32 = 18
+const PTXP_DESC_STRIDE:       u32 = 128
+const PTXP_BUFS_LEN:          u32 = 16
+const PTXP_BLOCK_THREADS:     u32 = 128
+const PTXP_MAX_CTAS:          u32 = 64
+const PTXP_SMEM_BYTES:        u32 = 256
+const PTXP_STAGES_PER_LAYER:  u32 = 11
+const PTXP_STATIC_BAR_SITES:  u32 = 15
+
+const PTXP_KERNEL_NAME: [u8] = "ptxp_persistent_decode\u0000"
+const PTXP_HELPER_NAME: [u8] = "ptxp_dp4a_dot\u0000"
+
+// ===========================================================================
+// 1. Wall-1 Formal Verification (`PtxPersLaws`) — Pure Functions & Laws
+//    Zero state, zero cap(io), zero loops, zero syscalls -> 0 unknown!
+// ===========================================================================
+
+fn ptxp_launches_per_token() with Inline -> u32
+    ensures result == 1
+=
+    1
+
+fn ptxp_smem_bytes() with Inline -> u32
+    ensures result == 256
+    ensures result <= 2560
+    ensures result <= 4096
+=
+    PTXP_SMEM_BYTES
+
+fn ptxp_desc_stride() with Inline -> u32
+    ensures result == 128
+    ensures (result % 16) == 0
+=
+    PTXP_DESC_STRIDE
+
+fn ptxp_desc_offset(layer: u32 in 0..=63) with Inline -> u32
+    ensures result == layer * 128
+    ensures (result % 128) == 0
+=
+    layer * 128
+
+// Residency-safe CTA count: always in [1, min(mp_count, 64)] so ALL CTAs
+// fit simultaneously resident on SMs and the grid barrier can NEVER deadlock!
+fn ptxp_choose_n_ctas(mp_count: u32 in 1..=1024) with Inline -> u32
+    ensures result >= 1
+    ensures result <= mp_count
+    ensures result <= 64
+=
+    if mp_count > 64 { 64 } else { mp_count }
+
+// Exact total sense-reversing global grid barriers executed per token:
+//   1 (Stage 0 Embed) + 11 * n_layers (Stages 1..11) + 3 (Stages 12..14)
+fn ptxp_total_barriers(n_layers: u32 in 1..=64) with Inline -> u32
+    ensures result == 11 * n_layers + 4
+    ensures result >= 15
+    ensures result <= 708
+=
+    11 * n_layers + 4
+
+fn ptxp_embed_epoch() with Inline -> u32
+    ensures result == 1
+=
+    1
+
+fn ptxp_layer_epoch(layer: u32 in 0..=63, stage: u32 in 0..=10) with Inline -> u32
+    ensures result == 11 * layer + stage + 2
+    ensures result >= 2
+    ensures result <= 705
+=
+    11 * layer + stage + 2
+
+fn ptxp_final_epoch(n_layers: u32 in 1..=64, fstage: u32 in 0..=2) with Inline -> u32
+    ensures result == 11 * n_layers + fstage + 2
+    ensures result >= 13
+    ensures result <= 708
+=
+    11 * n_layers + fstage + 2
+
+// Self-resetting sense-reversing grid barrier state transition
+fn ptxp_bar_next_arrive(arr_before: u32 in 0..=63, n_ctas: u32 in 1..=64) with Inline -> u32
+    requires arr_before < n_ctas
+    ensures result < n_ctas
+    ensures arr_before + 1 == n_ctas implies result == 0
+    ensures arr_before + 1 < n_ctas implies result == arr_before + 1
+=
+    if arr_before + 1 == n_ctas { 0 } else { arr_before + 1 }
+
+fn ptxp_bar_next_epoch(cur_ep: u32 in 0..=1000000, arr_before: u32 in 0..=63, n_ctas: u32 in 1..=64) with Inline -> u32
+    requires arr_before < n_ctas
+    ensures arr_before + 1 == n_ctas implies result == cur_ep + 1
+    ensures arr_before + 1 < n_ctas implies result == cur_ep
+=
+    if arr_before + 1 == n_ctas { cur_ep + 1 } else { cur_ep }
+
+fn ptxp_block_bytes(fmt: u32) with Inline -> u32
+    ensures fmt == 2 implies result == 18
+    ensures fmt == 8 implies result == 34
+    ensures fmt == 9 implies result == 36
+    ensures fmt == 12 implies result == 144
+    ensures fmt == 14 implies result == 210
+=
+    if fmt == 2 { 18 }
+    else if fmt == 8 { 34 }
+    else if fmt == 9 { 36 }
+    else if fmt == 12 { 144 }
+    else if fmt == 14 { 210 }
+    else { 0 }
+
+fn ptxp_u32_load_safe(fmt: u32) with Inline -> u32
+    ensures result <= 1
+    ensures fmt == 2 implies result == 0
+    ensures fmt == 8 implies result == 0
+    ensures fmt == 14 implies result == 0
+    ensures fmt == 9 implies result == 1
+    ensures fmt == 12 implies result == 1
+=
+    if fmt == 9 or fmt == 12 { 1 } else { 0 }
+
+fn ptxp_wtype_valid(t: u32) with Inline -> u32
+    ensures result <= 1
+=
+    if t == 2 or t == 8 or t == 12 or t == 14 { 1 } else { 0 }
+
+fn ptxp_emb_type_valid(t: u32) with Inline -> u32
+    ensures result <= 1
+=
+    if t == 2 or t == 8 { 1 } else { 0 }
+
+// --- Wall-1 Formal Laws (`PtxPersLaws`) ---
+
+law ptxp_law_embed_before_layer0():
+    ptxp_embed_epoch() < ptxp_layer_epoch(0, 0)
+
+law ptxp_law_layer_stage_monotonic(layer: u32 in 0..=63, stage: u32 in 0..=9):
+    ptxp_layer_epoch(layer, stage) < ptxp_layer_epoch(layer, stage + 1)
+
+law ptxp_law_layer_boundary_monotonic(layer: u32 in 0..=62):
+    ptxp_layer_epoch(layer, 10) < ptxp_layer_epoch(layer + 1, 0)
+
+law ptxp_law_final_after_layers(n_layers: u32 in 1..=64):
+    ptxp_layer_epoch(n_layers - 1, 10) < ptxp_final_epoch(n_layers, 0)
+
+law ptxp_law_final_stage_monotonic(n_layers: u32 in 1..=64, fstage: u32 in 0..=1):
+    ptxp_final_epoch(n_layers, fstage) < ptxp_final_epoch(n_layers, fstage + 1)
+
+law ptxp_law_final_equals_total_barriers(n_layers: u32 in 1..=64):
+    ptxp_final_epoch(n_layers, 2) == ptxp_total_barriers(n_layers) and
+    ptxp_total_barriers(n_layers) == 11 * n_layers + 4
+
+law ptxp_law_n_ctas_residency_cap(mp_count: u32 in 1..=1024):
+    ptxp_choose_n_ctas(mp_count) >= 1 and
+    ptxp_choose_n_ctas(mp_count) <= mp_count and
+    ptxp_choose_n_ctas(mp_count) <= 64
+
+law ptxp_law_barrier_self_reset(arr_before: u32 in 0..=63, n_ctas: u32 in 1..=64)
+    requires arr_before < n_ctas
+    : ptxp_bar_next_arrive(arr_before, n_ctas) == 0 iff arr_before + 1 == n_ctas
+
+law ptxp_law_barrier_epoch_advances_on_last(
+    cur_ep: u32 in 0..=1000000,
+    arr_before: u32 in 0..=63,
+    n_ctas: u32 in 1..=64
+)
+    requires arr_before < n_ctas
+    : ptxp_bar_next_epoch(cur_ep, arr_before, n_ctas) == cur_ep + 1 iff arr_before + 1 == n_ctas
+
+law ptxp_law_smem_within_limit():
+    ptxp_smem_bytes() <= 2560 and ptxp_smem_bytes() <= 4096
+
+law ptxp_law_desc_stride_128(layer: u32 in 0..=63):
+    ptxp_desc_stride() == 128 and ptxp_desc_offset(layer) == layer * 128
+
+law ptxp_law_single_launch_beats_multikernel(n_layers: u32 in 1..=64):
+    ptxp_launches_per_token() == 1 and ptxp_launches_per_token() < ptxp_total_barriers(n_layers)
+
+law ptxp_law_alignment_safety():
+    ptxp_u32_load_safe(2) == 0 and ptxp_u32_load_safe(8) == 0 and
+    ptxp_u32_load_safe(14) == 0 and ptxp_u32_load_safe(9) == 1 and
+    ptxp_u32_load_safe(12) == 1
+
+// ===========================================================================
+// 2. Static Zero-Heap Emitter & Validator State (`ptxp_*`)
+// ===========================================================================
+
+// Emitter cursor: [0]=dst, [1]=cap, [2]=pos, [3]=overflow
+state ptxp_emit_st:   [u64; 4].align(64)
+
+// Validator telemetry (`ptxp_val_stats[0..16]`):
+//   0=bytes, 1=entries, 2=funcs, 3=brace_pairs, 4=decl_regs, 5=used_regs,
+//   6=undecl_regs, 7=labels_def, 8=branches_ok, 9=branches_bad,
+//   10=bad_type_align_semi, 11=dp4a_ops, 12=shfl_ops, 13=bar_sync_ops,
+//   14=grid_bar_atom_ops, 15=err_mask
+state ptxp_val_stats: [u32; 16].align(64)
+
+// Per-function validator symbol tables (256 regs + 128 labels per function)
+state ptxp_reg_hash:  [u64; 256].align(64)
+state ptxp_reg_kind:  [u32; 256].align(64) // 1=pred, 2=b16, 3=b32/u32/s32, 4=b64/u64, 5=f32
+state ptxp_lbl_hash:  [u64; 128].align(64)
+state ptxp_sym_cnt:   [u32; 4].align(64)   // [0]=n_regs, [1]=n_lbls
+
+// ===========================================================================
+// 3. Descriptor Packing Helpers (Host-side Builder for `d_desc`)
+// ===========================================================================
+
+fn ptxp_kernel_name() cap(io) -> u64 = ptr_of(PTXP_KERNEL_NAME)
+
+fn ptxp_val_stat(slot: u32) cap(io) -> u32 =
+    if slot < 16 { ptxp_val_stats[slot] } else { 0 }
+
+fn ptxp_desc_set_offs(
+    desc: u64, layer: u32,
+    wq: u64, wk: u64, wv: u64, wo: u64,
+    wgate: u64, wup: u64, wdown: u64
+) cap(io) -> u32 =
+    let base: u64 = desc + u64(layer) * 128
+    _ = ptr_write_u64(base + 0, wq)
+    _ = ptr_write_u64(base + 8, wk)
+    _ = ptr_write_u64(base + 16, wv)
+    _ = ptr_write_u64(base + 24, wo)
+    _ = ptr_write_u64(base + 32, wgate)
+    _ = ptr_write_u64(base + 40, wup)
+    _ = ptr_write_u64(base + 48, wdown)
+    _ = ptr_write_u64(base + 104, 0)
+    _ = ptr_write_u64(base + 112, 0)
+    _ = ptr_write_u64(base + 120, 0)
+    0
+
+fn ptxp_desc_set_meta(
+    desc: u64, layer: u32,
+    anorm_off: u32, fnorm_off: u32,
+    bq_off: u32, bk_off: u32, bv_off: u32
+) cap(io) -> u32 =
+    let base: u64 = desc + u64(layer) * 128
+    _ = ptr_write_u32(base + 56, u64(anorm_off))
+    _ = ptr_write_u32(base + 60, u64(fnorm_off))
+    _ = ptr_write_u32(base + 64, u64(bq_off))
+    _ = ptr_write_u32(base + 68, u64(bk_off))
+    _ = ptr_write_u32(base + 72, u64(bv_off))
+    0
+
+fn ptxp_desc_set_types(
+    desc: u64, layer: u32,
+    wq_t: u32, wk_t: u32, wv_t: u32, wo_t: u32,
+    wgate_t: u32, wup_t: u32, wdown_t: u32
+) cap(io) -> u32 =
+    let base: u64 = desc + u64(layer) * 128
+    _ = ptr_write_u32(base + 76, u64(wq_t))
+    _ = ptr_write_u32(base + 80, u64(wk_t))
+    _ = ptr_write_u32(base + 84, u64(wv_t))
+    _ = ptr_write_u32(base + 88, u64(wo_t))
+    _ = ptr_write_u32(base + 92, u64(wgate_t))
+    _ = ptr_write_u32(base + 96, u64(wup_t))
+    _ = ptr_write_u32(base + 100, u64(wdown_t))
+    0
+
+// ===========================================================================
+// 4. Low-Level PTX 8.0 Stream Emitter Primitives
+// ===========================================================================
+
+fn ptxp_out_begin(dst: u64, capacity: u64) cap(io) -> u32 =
+    ptxp_emit_st[0] = dst
+    ptxp_emit_st[1] = capacity
+    ptxp_emit_st[2] = 0
+    ptxp_emit_st[3] = 0
+    if dst == 0 or capacity == 0 {
+        ptxp_emit_st[3] = 1
+        return 1
+    }
+    _ = ptr_write_u8(dst, 0)
+    0
+
+fn ptxp_put(s: u64) cap(io) -> u32 =
+    if ptxp_emit_st[3] != 0 { return 1 }
+    let dst: u64 = ptxp_emit_st[0]
+    let capacity: u64 = ptxp_emit_st[1]
+    let pos: u64 = ptxp_emit_st[2]
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        if pos + 1 >= capacity {
+            ptxp_emit_st[3] = 1
+            return 1
+        }
+        _ = ptr_write_u8(dst + pos, u64(ch))
+        pos = pos + 1
+        i = i + 1
+    }
+    ptxp_emit_st[2] = pos
+    _ = ptr_write_u8(dst + pos, 0)
+    0
+
+fn ptxp_ln(s: u64) cap(io) -> u32 =
+    _ = ptxp_put(s)
+    ptxp_put("\n")
+
+fn ptxp_emit_u64_dec(v: u64) cap(io) -> u32 =
+    let buf: [u8; 24]
+    let n: u32 = 0
+    let x: u64 = v
+    if x == 0 {
+        buf[0] = 48
+        n = 1
+    } else {
+        loop {
+            if x == 0 { break }
+            buf[n] = u8(48 + (x % 10))
+            x = x / 10
+            n = n + 1
+        }
+    }
+    let out: [u8; 24]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        out[i] = buf[n - 1 - i]
+        i = i + 1
+    }
+    out[n] = 0
+    ptxp_put(ptr_of(out))
+
+fn ptxp_emit_u32_dec(v: u32) cap(io) -> u32 =
+    ptxp_emit_u64_dec(u64(v))
+
+fn ptxp_emit_f32_hex(bits: u32) cap(io) -> u32 =
+    let out: [u8; 12]
+    out[0] = 48  // '0'
+    out[1] = 102 // 'f'
+    let i: u32 = 0
+    loop {
+        if i >= 8 { break }
+        let sh: u32 = (7 - i) << 2
+        let nib: u32 = (bits >> sh) & 15
+        out[2 + i] = if nib < 10 { u8(48 + nib) } else { u8(55 + nib) }
+        i = i + 1
+    }
+    out[10] = 0
+    ptxp_put(ptr_of(out))
+
+// ===========================================================================
+// 5. Compact Shared PTX 8.0 Codegen Primitives
+// ===========================================================================
+
+fn ptxp_emit_warp_sum_f32(f_acc: u64, f_tmp: u64, r_a: u64, r_b: u64) cap(io) -> u32 =
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        _ = ptxp_put("    mov.b32 "); _ = ptxp_put(r_a); _ = ptxp_put(", "); _ = ptxp_put(f_acc); _ = ptxp_ln(";")
+        _ = ptxp_put("    shfl.sync.bfly.b32 "); _ = ptxp_put(r_b); _ = ptxp_put(", "); _ = ptxp_put(r_a)
+        _ = ptxp_put(", "); _ = ptxp_emit_u32_dec(d); _ = ptxp_ln(", 31, 0xffffffff;")
+        _ = ptxp_put("    mov.b32 "); _ = ptxp_put(f_tmp); _ = ptxp_put(", "); _ = ptxp_put(r_b); _ = ptxp_ln(";")
+        _ = ptxp_put("    add.f32 "); _ = ptxp_put(f_acc); _ = ptxp_put(", "); _ = ptxp_put(f_acc); _ = ptxp_put(", "); _ = ptxp_put(f_tmp); _ = ptxp_ln(";")
+        d = d >> 1
+    }
+    0
+
+fn ptxp_emit_warp_max_f32(f_val: u64, f_tmp: u64, r_a: u64, r_b: u64) cap(io) -> u32 =
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        _ = ptxp_put("    mov.b32 "); _ = ptxp_put(r_a); _ = ptxp_put(", "); _ = ptxp_put(f_val); _ = ptxp_ln(";")
+        _ = ptxp_put("    shfl.sync.bfly.b32 "); _ = ptxp_put(r_b); _ = ptxp_put(", "); _ = ptxp_put(r_a)
+        _ = ptxp_put(", "); _ = ptxp_emit_u32_dec(d); _ = ptxp_ln(", 31, 0xffffffff;")
+        _ = ptxp_put("    mov.b32 "); _ = ptxp_put(f_tmp); _ = ptxp_put(", "); _ = ptxp_put(r_b); _ = ptxp_ln(";")
+        _ = ptxp_put("    max.f32 "); _ = ptxp_put(f_val); _ = ptxp_put(", "); _ = ptxp_put(f_val); _ = ptxp_put(", "); _ = ptxp_put(f_tmp); _ = ptxp_ln(";")
+        d = d >> 1
+    }
+    0
+
+fn ptxp_emit_warp_sum_s32(r_acc: u64, r_tmp: u64) cap(io) -> u32 =
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        _ = ptxp_put("    shfl.sync.bfly.b32 "); _ = ptxp_put(r_tmp); _ = ptxp_put(", "); _ = ptxp_put(r_acc)
+        _ = ptxp_put(", "); _ = ptxp_emit_u32_dec(d); _ = ptxp_ln(", 31, 0xffffffff;")
+        _ = ptxp_put("    add.s32 "); _ = ptxp_put(r_acc); _ = ptxp_put(", "); _ = ptxp_put(r_acc); _ = ptxp_put(", "); _ = ptxp_put(r_tmp); _ = ptxp_ln(";")
+        d = d >> 1
+    }
+    0
+
+// Alignment-safe 2x u16 -> b32 load (mandatory on 2B-aligned Q4_0/Q8_0/Q6_K!)
+fn ptxp_emit_ld_u16_pair(r_dst: u64, h0: u64, h1: u64, rd_base: u64, off: u32) cap(io) -> u32 =
+    _ = ptxp_put("    ld.global.u16 "); _ = ptxp_put(h0); _ = ptxp_put(", ["); _ = ptxp_put(rd_base)
+    if off != 0 { _ = ptxp_put(" + "); _ = ptxp_emit_u32_dec(off) }
+    _ = ptxp_ln("];")
+    _ = ptxp_put("    ld.global.u16 "); _ = ptxp_put(h1); _ = ptxp_put(", ["); _ = ptxp_put(rd_base)
+    _ = ptxp_put(" + "); _ = ptxp_emit_u32_dec(off + 2); _ = ptxp_ln("];")
+    _ = ptxp_put("    mov.b32 "); _ = ptxp_put(r_dst); _ = ptxp_put(", {"); _ = ptxp_put(h0); _ = ptxp_put(", "); _ = ptxp_put(h1); _ = ptxp_ln("};")
+    0
+
+// Deadlock-free self-resetting sense-reversing global grid barrier!
+// Uses `fence.acq_rel.gpu` + `atom.global.add.u32` + `ld/st.volatile.global.u32`
+// (100% PTX 8.0 sm_80 valid with zero modifier-order ambiguity!).
+fn ptxp_emit_grid_barrier(bid: u32) cap(io) -> u32 =
+    _ = ptxp_ln("    bar.sync 0;")
+    _ = ptxp_ln("    fence.acq_rel.gpu;")
+    _ = ptxp_put("    @!%p_t0 bra L_GBW"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    atom.global.add.u32 %r_arr, [%rd_bar], 1;")
+    _ = ptxp_ln("    add.u32 %r_arr, %r_arr, 1;")
+    _ = ptxp_ln("    add.u32 %r_ep, %r_ep, 1;")
+    _ = ptxp_ln("    setp.eq.u32 %p_last, %r_arr, %r_nctas;")
+    _ = ptxp_put("    @!%p_last bra L_GBS"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    st.global.u32 [%rd_bar], 0;")
+    _ = ptxp_ln("    fence.acq_rel.gpu;")
+    _ = ptxp_ln("    st.volatile.global.u32 [%rd_bar + 4], %r_ep;")
+    _ = ptxp_put("    bra L_GBW"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(";")
+    _ = ptxp_put("L_GBS"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(":")
+    _ = ptxp_ln("    ld.volatile.global.u32 %r_cur, [%rd_bar + 4];")
+    _ = ptxp_ln("    setp.ne.u32 %p_spin, %r_cur, %r_ep;")
+    _ = ptxp_put("    @%p_spin bra L_GBS"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(";")
+    _ = ptxp_put("L_GBW"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(":")
+    _ = ptxp_ln("    fence.acq_rel.gpu;")
+    ptxp_ln("    bar.sync 0;")
+
+// Emit scoped `call.uni` to `ptxp_dp4a_dot`
+fn ptxp_emit_call_dot(
+    f_out: u64, rd_woff: u64, r_row: u64, nb_imm: u32, r_wt: u64
+) cap(io) -> u32 =
+    _ = ptxp_ln("    {")
+    _ = ptxp_ln("        .param .u64 fp0; .param .u64 fp1; .param .u64 fp2;")
+    _ = ptxp_ln("        .param .u32 fp3; .param .u32 fp4; .param .u32 fp5; .param .u32 fp6;")
+    _ = ptxp_ln("        .param .f32 fret;")
+    _ = ptxp_ln("        st.param.u64 [fp0], %rd_w;")
+    _ = ptxp_put("        st.param.u64 [fp1], "); _ = ptxp_put(rd_woff); _ = ptxp_ln(";")
+    _ = ptxp_ln("        st.param.u64 [fp2], %rd_q8;")
+    _ = ptxp_put("        st.param.u32 [fp3], "); _ = ptxp_put(r_row); _ = ptxp_ln(";")
+    _ = ptxp_put("        mov.b32 %r_t0, "); _ = ptxp_emit_u32_dec(nb_imm); _ = ptxp_ln(";")
+    _ = ptxp_ln("        st.param.u32 [fp4], %r_t0;")
+    _ = ptxp_put("        st.param.u32 [fp5], "); _ = ptxp_put(r_wt); _ = ptxp_ln(";")
+    _ = ptxp_ln("        st.param.u32 [fp6], %r_lane;")
+    _ = ptxp_ln("        call.uni (fret), ptxp_dp4a_dot, (fp0, fp1, fp2, fp3, fp4, fp5, fp6);")
+    _ = ptxp_put("        ld.param.f32 "); _ = ptxp_put(f_out); _ = ptxp_ln(", [fret];")
+    ptxp_ln("    }")
+
+// Emit scoped `call.uni` to `ptxp_quant_q8_1_warp`
+fn ptxp_emit_call_quant() cap(io) -> u32 =
+    _ = ptxp_ln("    {")
+    _ = ptxp_ln("        .param .u64 qp0; .param .f32 qp1; .param .u32 qp2;")
+    _ = ptxp_ln("        st.param.u64 [qp0], %rd_qblk;")
+    _ = ptxp_ln("        st.param.f32 [qp1], %f_y;")
+    _ = ptxp_ln("        st.param.u32 [qp2], %r_lane;")
+    _ = ptxp_ln("        call.uni ptxp_quant_q8_1_warp, (qp0, qp1, qp2);")
+    ptxp_ln("    }")
+
+// Emit CTA-0 RMSNorm (+ optional fused residual add `d_x += d_xb2`) -> `d_xb` + 36B `Q8_1`
+fn ptxp_emit_cta0_rmsnorm(
+    sid: u32, dim: u32, eps_bits: u32, inv_dim_bits: u32,
+    fused_res: u32, static_noff: u32, has_static_noff: u32
+) cap(io) -> u32 =
+    let nb: u32 = dim >> 5
+    _ = ptxp_put("    @!%p_cta0 bra L_RNE"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    if has_static_noff == 1 {
+        _ = ptxp_put("    mov.b32 %r_noff, "); _ = ptxp_emit_u32_dec(static_noff); _ = ptxp_ln(";")
+    }
+    _ = ptxp_ln("    mov.f32 %f_ss, 0f00000000;")
+    _ = ptxp_ln("    mov.b32 %r_j, %r_tid;")
+    _ = ptxp_put("L_RNP1_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_j, "); _ = ptxp_emit_u32_dec(dim); _ = ptxp_ln(";")
+    _ = ptxp_put("    @%p_done bra L_RNR1_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_j, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxp_ln("    ld.global.f32 %f_v, [%rd_p];")
+    if fused_res == 1 {
+        _ = ptxp_ln("    add.u64 %rd_p2, %rd_xb2, %rd_off;")
+        _ = ptxp_ln("    ld.global.f32 %f_t0, [%rd_p2];")
+        _ = ptxp_ln("    add.f32 %f_v, %f_v, %f_t0;")
+        _ = ptxp_ln("    st.global.f32 [%rd_p], %f_v;")
+    }
+    _ = ptxp_ln("    fma.rn.f32 %f_ss, %f_v, %f_v, %f_ss;")
+    _ = ptxp_ln("    add.u32 %r_j, %r_j, 128;")
+    _ = ptxp_put("    bra L_RNP1_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_put("L_RNR1_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    _ = ptxp_emit_warp_sum_f32("%f_ss", "%f_t0", "%r_s0", "%r_s1")
+    _ = ptxp_put("    @!%p_l0 bra L_RNB1_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_warp, 4;")
+    _ = ptxp_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxp_ln("    st.shared.f32 [%rd_sp], %f_ss;")
+    _ = ptxp_put("L_RNB1_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    _ = ptxp_ln("    bar.sync 0;")
+    _ = ptxp_put("    @!%p_t0 bra L_RNB2_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    ld.shared.f32 %f_ss, [%rd_sm];")
+    _ = ptxp_ln("    ld.shared.f32 %f_t0, [%rd_sm + 4];")
+    _ = ptxp_ln("    add.f32 %f_ss, %f_ss, %f_t0;")
+    _ = ptxp_ln("    ld.shared.f32 %f_t0, [%rd_sm + 8];")
+    _ = ptxp_ln("    add.f32 %f_ss, %f_ss, %f_t0;")
+    _ = ptxp_ln("    ld.shared.f32 %f_t0, [%rd_sm + 12];")
+    _ = ptxp_ln("    add.f32 %f_ss, %f_ss, %f_t0;")
+    _ = ptxp_put("    fma.rn.f32 %f_ss, %f_ss, "); _ = ptxp_emit_f32_hex(inv_dim_bits); _ = ptxp_put(", "); _ = ptxp_emit_f32_hex(eps_bits); _ = ptxp_ln(";")
+    _ = ptxp_ln("    rsqrt.approx.f32 %f_inv, %f_ss;")
+    _ = ptxp_ln("    st.shared.f32 [%rd_sm], %f_inv;")
+    _ = ptxp_put("L_RNB2_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    _ = ptxp_ln("    bar.sync 0;")
+    _ = ptxp_ln("    ld.shared.f32 %f_inv, [%rd_sm];")
+    _ = ptxp_ln("    mov.b32 %r_b, %r_warp;")
+    _ = ptxp_put("L_RNP2_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_b, "); _ = ptxp_emit_u32_dec(nb); _ = ptxp_ln(";")
+    _ = ptxp_put("    @%p_done bra L_RNE"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    shl.b32 %r_j, %r_b, 5;")
+    _ = ptxp_ln("    add.u32 %r_j, %r_j, %r_lane;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_j, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxp_ln("    ld.global.f32 %f_v, [%rd_p];")
+    _ = ptxp_ln("    add.u32 %r_t0, %r_noff, %r_j;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_p2, %r_t0, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p2, %rd_w, %rd_p2;")
+    _ = ptxp_ln("    ld.global.f32 %f_t1, [%rd_p2];")
+    _ = ptxp_ln("    mul.f32 %f_y, %f_v, %f_inv;")
+    _ = ptxp_ln("    mul.f32 %f_y, %f_y, %f_t1;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_xb, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_y;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxp_ln("    add.u64 %rd_qblk, %rd_q8, %rd_off;")
+    _ = ptxp_emit_call_quant()
+    _ = ptxp_ln("    add.u32 %r_b, %r_b, 4;")
+    _ = ptxp_put("    bra L_RNP2_"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_put("L_RNE"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    0
+
+// Emit warp-strided FP32 -> 36B Q8_1 quantization over `nb` blocks
+fn ptxp_emit_quant_stage(sid: u32, rd_src: u64, nb: u32) cap(io) -> u32 =
+    _ = ptxp_ln("    mov.b32 %r_b, %r_gwarp;")
+    _ = ptxp_put("L_QQ"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_b, "); _ = ptxp_emit_u32_dec(nb); _ = ptxp_ln(";")
+    _ = ptxp_put("    @%p_done bra L_QQE"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    shl.b32 %r_j, %r_b, 5;")
+    _ = ptxp_ln("    add.u32 %r_j, %r_j, %r_lane;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_j, 4;")
+    _ = ptxp_put("    add.u64 %rd_p, "); _ = ptxp_put(rd_src); _ = ptxp_ln(", %rd_off;")
+    _ = ptxp_ln("    ld.global.f32 %f_y, [%rd_p];")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxp_ln("    add.u64 %rd_qblk, %rd_q8, %rd_off;")
+    _ = ptxp_emit_call_quant()
+    _ = ptxp_ln("    add.u32 %r_b, %r_b, %r_ngwarps;")
+    _ = ptxp_put("    bra L_QQ"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(";")
+    _ = ptxp_put("L_QQE"); _ = ptxp_emit_u32_dec(sid); _ = ptxp_ln(":")
+    0
+
+// Emit Argmax warp butterfly loop (`d = init_d; d > 0; d >>= 1`)
+fn ptxp_emit_argmax_butterfly(bid: u32, init_d: u32) cap(io) -> u32 =
+    _ = ptxp_put("    mov.b32 %r_d, "); _ = ptxp_emit_u32_dec(init_d); _ = ptxp_ln(";")
+    _ = ptxp_put("L_AMB"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(":")
+    _ = ptxp_ln("    setp.eq.u32 %p_done, %r_d, 0;")
+    _ = ptxp_put("    @%p_done bra L_AME"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mov.b32 %r_s0, %f_bv;")
+    _ = ptxp_ln("    shfl.sync.bfly.b32 %r_s1, %r_s0, %r_d, 31, 0xffffffff;")
+    _ = ptxp_ln("    shfl.sync.bfly.b32 %r_oi, %r_bi, %r_d, 31, 0xffffffff;")
+    _ = ptxp_ln("    mov.b32 %f_ov, %r_s1;")
+    _ = ptxp_ln("    setp.ne.u32 %p_vld, %r_oi, 0xffffffff;")
+    _ = ptxp_ln("    setp.gt.f32 %p_gt, %f_ov, %f_bv;")
+    _ = ptxp_ln("    setp.eq.f32 %p_eq, %f_ov, %f_bv;")
+    _ = ptxp_ln("    setp.lt.and.u32 %p_tie, %r_oi, %r_bi, %p_eq;")
+    _ = ptxp_ln("    setp.eq.u32 %p_emp, %r_bi, 0xffffffff;")
+    _ = ptxp_ln("    or.pred %p_tk, %p_gt, %p_tie;")
+    _ = ptxp_ln("    or.pred %p_tk, %p_tk, %p_emp;")
+    _ = ptxp_ln("    and.pred %p_tk, %p_tk, %p_vld;")
+    _ = ptxp_ln("    selp.f32 %f_bv, %f_ov, %f_bv, %p_tk;")
+    _ = ptxp_ln("    selp.b32 %r_bi, %r_oi, %r_bi, %p_tk;")
+    _ = ptxp_ln("    shr.u32 %r_d, %r_d, 1;")
+    _ = ptxp_put("    bra L_AMB"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(";")
+    _ = ptxp_put("L_AME"); _ = ptxp_emit_u32_dec(bid); _ = ptxp_ln(":")
+    0
+
+// ===========================================================================
+// 6. Device Helpers: `ptxp_quant_q8_1_warp` & `ptxp_dp4a_dot`
+//    Zero `bar.sync`, zero `.shared` — purely warp-local helpers!
+// ===========================================================================
+
+fn ptxp_emit_helper_quant_q8_1() cap(io) -> u32 =
+    _ = ptxp_ln(".func ptxp_quant_q8_1_warp(")
+    _ = ptxp_ln("    .param .u64 q_blk,")
+    _ = ptxp_ln("    .param .f32 q_y,")
+    _ = ptxp_ln("    .param .u32 q_lane")
+    _ = ptxp_ln(")")
+    _ = ptxp_ln("{")
+    _ = ptxp_ln("    .reg .pred %p_nz, %p_l0;")
+    _ = ptxp_ln("    .reg .b16 %h_d, %h_s;")
+    _ = ptxp_ln("    .reg .b32 %r_lane, %r_s0, %r_s1, %r_qi, %r_qs;")
+    _ = ptxp_ln("    .reg .b64 %rd_qblk, %rd_ql;")
+    _ = ptxp_ln("    .reg .f32 %f_y, %f_am, %f_t0, %f_d, %f_id, %f_sx;")
+    _ = ptxp_ln("    ld.param.u64 %rd_qblk, [q_blk];")
+    _ = ptxp_ln("    ld.param.f32 %f_y, [q_y];")
+    _ = ptxp_ln("    ld.param.u32 %r_lane, [q_lane];")
+    _ = ptxp_ln("    abs.f32 %f_am, %f_y;")
+    _ = ptxp_emit_warp_max_f32("%f_am", "%f_t0", "%r_s0", "%r_s1")
+    _ = ptxp_ln("    mul.f32 %f_d, %f_am, 0f3C010204;")
+    _ = ptxp_ln("    setp.gt.f32 %p_nz, %f_am, 0f00000000;")
+    _ = ptxp_ln("    rcp.approx.f32 %f_id, %f_d;")
+    _ = ptxp_ln("    selp.f32 %f_id, %f_id, 0f00000000, %p_nz;")
+    _ = ptxp_ln("    mul.f32 %f_t0, %f_y, %f_id;")
+    _ = ptxp_ln("    cvt.rni.s32.f32 %r_qi, %f_t0;")
+    _ = ptxp_ln("    min.s32 %r_qi, %r_qi, 127;")
+    _ = ptxp_ln("    max.s32 %r_qi, %r_qi, -127;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_ql, %r_lane;")
+    _ = ptxp_ln("    add.u64 %rd_ql, %rd_qblk, %rd_ql;")
+    _ = ptxp_ln("    st.global.u8 [%rd_ql + 4], %r_qi;")
+    _ = ptxp_ln("    mov.b32 %r_qs, %r_qi;")
+    _ = ptxp_emit_warp_sum_s32("%r_qs", "%r_s0")
+    _ = ptxp_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxp_ln("    @%p_l0 cvt.rn.f32.s32 %f_t0, %r_qs;")
+    _ = ptxp_ln("    @%p_l0 mul.f32 %f_sx, %f_d, %f_t0;")
+    _ = ptxp_ln("    @%p_l0 cvt.rn.f16.f32 %h_d, %f_d;")
+    _ = ptxp_ln("    @%p_l0 cvt.rn.f16.f32 %h_s, %f_sx;")
+    _ = ptxp_ln("    @%p_l0 mov.b32 %r_s1, {%h_d, %h_s};")
+    _ = ptxp_ln("    @%p_l0 st.global.b32 [%rd_qblk], %r_s1;")
+    _ = ptxp_ln("    ret;")
+    ptxp_ln("}\n")
+
+fn ptxp_emit_helper_dp4a_dot() cap(io) -> u32 =
+    _ = ptxp_ln(".func (.param .f32 f_ret) ptxp_dp4a_dot(")
+    _ = ptxp_ln("    .param .u64 f_w,")
+    _ = ptxp_ln("    .param .u64 f_woff,")
+    _ = ptxp_ln("    .param .u64 f_x,")
+    _ = ptxp_ln("    .param .u32 f_row,")
+    _ = ptxp_ln("    .param .u32 f_nb,")
+    _ = ptxp_ln("    .param .u32 f_wt,")
+    _ = ptxp_ln("    .param .u32 f_lane")
+    _ = ptxp_ln(")")
+    _ = ptxp_ln("{")
+    _ = ptxp_ln("    .reg .pred %p_is, %p_done, %p_hi4, %p_gdone, %p_lo4;")
+    _ = ptxp_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dm, %h_dx, %h_sx;")
+    _ = ptxp_ln("    .reg .b32 %r_row, %r_nb, %r_wt, %r_lane, %r_b, %r_nsb, %r_g;")
+    _ = ptxp_ln("    .reg .b32 %r_sb, %r_sbi, %r_c, %r_hi, %r_j, %r_b0, %r_b1, %r_b2, %r_sc, %r_mn;")
+    _ = ptxp_ln("    .reg .b32 %r_hi_i, %r_hnib, %r_b32, %r_qlsh, %r_qhsh, %r_t0, %r_t1;")
+    _ = ptxp_ln("    .reg .b32 %r_ds, %r_pk, %r_ql, %r_qh, %r_q6, %r_x0, %r_x1, %r_dot, %r_dot1, %r_sum, %r_s0, %r_s1;")
+    _ = ptxp_ln("    .reg .s32 %rs_sc0, %rs_sc1;")
+    _ = ptxp_ln("    .reg .b64 %rd_w, %rd_woff, %rd_x, %rd_wrow, %rd_wb, %rd_q4kb, %rd_q4kqs, %rd_qlp, %rd_qhp, %rd_scp;")
+    _ = ptxp_ln("    .reg .b64 %rd_qlg, %rd_qhg, %rd_xb, %rd_xg, %rd_off, %rd_p;")
+    _ = ptxp_ln("    .reg .f32 %f_acc, %f_dw, %f_dm, %f_sc, %f_mn, %f_dx, %f_sx, %f_dot, %f_blk, %f_tmp;")
+    _ = ptxp_ln("    ld.param.u64 %rd_w, [f_w];")
+    _ = ptxp_ln("    ld.param.u64 %rd_woff, [f_woff];")
+    _ = ptxp_ln("    ld.param.u64 %rd_x, [f_x];")
+    _ = ptxp_ln("    ld.param.u32 %r_row, [f_row];")
+    _ = ptxp_ln("    ld.param.u32 %r_nb, [f_nb];")
+    _ = ptxp_ln("    ld.param.u32 %r_wt, [f_wt];")
+    _ = ptxp_ln("    ld.param.u32 %r_lane, [f_lane];")
+    _ = ptxp_ln("    mov.f32 %f_acc, 0f00000000;")
+    _ = ptxp_ln("    setp.eq.u32 %p_is, %r_wt, 2;")
+    _ = ptxp_ln("    @%p_is bra L_D_Q4;")
+    _ = ptxp_ln("    setp.eq.u32 %p_is, %r_wt, 8;")
+    _ = ptxp_ln("    @%p_is bra L_D_Q8;")
+    _ = ptxp_ln("    setp.eq.u32 %p_is, %r_wt, 12;")
+    _ = ptxp_ln("    @%p_is bra L_D_Q4K;")
+    _ = ptxp_ln("    bra L_D_Q6K;")
+
+    // --- Q4_0 (18B / 32 weights, 2B-aligned u16 loads, 8x unrolled dp4a) ---
+    _ = ptxp_ln("L_D_Q4:")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxp_ln("    mul.lo.u64 %rd_off, %rd_off, 18;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxp_ln("L_D_Q4_LP:")
+    _ = ptxp_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxp_ln("    @%p_done bra L_D_RED;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 18;")
+    _ = ptxp_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxp_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxp_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxp_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxp_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxp_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    _ = ptxp_ln("    mov.b32 %r_dot, 0;")
+    let j4: u32 = 0
+    loop {
+        if j4 >= 4 { break }
+        let woff: u32 = 2 + (j4 << 2)
+        let xlo: u32 = 4 + (j4 << 2)
+        let xhi: u32 = 20 + (j4 << 2)
+        _ = ptxp_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb", woff)
+        _ = ptxp_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxp_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxp_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        _ = ptxp_put("    ld.global.b32 %r_x0, [%rd_xb + "); _ = ptxp_emit_u32_dec(xlo); _ = ptxp_ln("];")
+        _ = ptxp_put("    ld.global.b32 %r_x1, [%rd_xb + "); _ = ptxp_emit_u32_dec(xhi); _ = ptxp_ln("];")
+        _ = ptxp_ln("    dp4a.s32.s32 %r_dot, %r_ql, %r_x0, %r_dot;")
+        _ = ptxp_ln("    dp4a.s32.s32 %r_dot, %r_qh, %r_x1, %r_dot;")
+        j4 = j4 + 1
+    }
+    _ = ptxp_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxp_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+    _ = ptxp_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+    _ = ptxp_ln("    fma.rn.f32 %f_acc, %f_dw, %f_blk, %f_acc;")
+    _ = ptxp_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxp_ln("    bra L_D_Q4_LP;")
+
+    // --- Q8_0 (34B / 32 weights, 2B-aligned u16 loads, 8x unrolled dp4a) ---
+    _ = ptxp_ln("L_D_Q8:")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, %r_nb;")
+    _ = ptxp_ln("    mul.lo.u64 %rd_off, %rd_off, 34;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxp_ln("L_D_Q8_LP:")
+    _ = ptxp_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxp_ln("    @%p_done bra L_D_RED;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 34;")
+    _ = ptxp_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxp_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxp_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxp_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxp_ln("    mov.b32 %r_dot, 0;")
+    let j8: u32 = 0
+    loop {
+        if j8 >= 8 { break }
+        let woff: u32 = 2 + (j8 << 2)
+        let xoff: u32 = 4 + (j8 << 2)
+        _ = ptxp_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb", woff)
+        _ = ptxp_put("    ld.global.b32 %r_x0, [%rd_xb + "); _ = ptxp_emit_u32_dec(xoff); _ = ptxp_ln("];")
+        _ = ptxp_ln("    dp4a.s32.s32 %r_dot, %r_pk, %r_x0, %r_dot;")
+        j8 = j8 + 1
+    }
+    _ = ptxp_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxp_ln("    mul.f32 %f_sc, %f_dw, %f_dx;")
+    _ = ptxp_ln("    fma.rn.f32 %f_acc, %f_sc, %f_dot, %f_acc;")
+    _ = ptxp_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxp_ln("    bra L_D_Q8_LP;")
+
+    // --- Q4_K (144B / 256 weights, 16B-aligned b32 loads, 8x dp4a/sub) ---
+    _ = ptxp_ln("L_D_Q4K:")
+    _ = ptxp_ln("    shr.u32 %r_nsb, %r_nb, 3;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, %r_nsb;")
+    _ = ptxp_ln("    mul.lo.u64 %rd_off, %rd_off, 144;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxp_ln("L_D_Q4K_LP:")
+    _ = ptxp_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxp_ln("    @%p_done bra L_D_RED;")
+    _ = ptxp_ln("    shr.u32 %r_sb, %r_b, 3;")
+    _ = ptxp_ln("    and.b32 %r_sbi, %r_b, 7;")
+    _ = ptxp_ln("    shr.u32 %r_c, %r_sbi, 1;")
+    _ = ptxp_ln("    and.b32 %r_hi, %r_sbi, 1;")
+    _ = ptxp_ln("    shl.b32 %r_hi, %r_hi, 2;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_sb, 144;")
+    _ = ptxp_ln("    add.u64 %rd_q4kb, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    ld.global.b32 %r_ds, [%rd_q4kb];")
+    _ = ptxp_ln("    mov.b32 {%h_dw, %h_dm}, %r_ds;")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dm, %h_dm;")
+    _ = ptxp_ln("    and.b32 %r_j, %r_sbi, 3;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_j;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_q4kb, %rd_off;")
+    _ = ptxp_ln("    ld.global.u8 %r_b0, [%rd_p + 4];")
+    _ = ptxp_ln("    ld.global.u8 %r_b1, [%rd_p + 8];")
+    _ = ptxp_ln("    ld.global.u8 %r_b2, [%rd_p + 12];")
+    _ = ptxp_ln("    setp.ge.u32 %p_hi4, %r_sbi, 4;")
+    _ = ptxp_ln("    and.b32 %r_sc, %r_b0, 63;")
+    _ = ptxp_ln("    and.b32 %r_mn, %r_b1, 63;")
+    _ = ptxp_ln("    @!%p_hi4 bra L_D_Q4K_SC;")
+    _ = ptxp_ln("    and.b32 %r_t0, %r_b2, 15;")
+    _ = ptxp_ln("    shr.u32 %r_t1, %r_b0, 6;")
+    _ = ptxp_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxp_ln("    or.b32 %r_sc, %r_t0, %r_t1;")
+    _ = ptxp_ln("    shr.u32 %r_t0, %r_b2, 4;")
+    _ = ptxp_ln("    shr.u32 %r_t1, %r_b1, 6;")
+    _ = ptxp_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxp_ln("    or.b32 %r_mn, %r_t0, %r_t1;")
+    _ = ptxp_ln("L_D_Q4K_SC:")
+    _ = ptxp_ln("    cvt.rn.f32.u32 %f_sc, %r_sc;")
+    _ = ptxp_ln("    cvt.rn.f32.u32 %f_mn, %r_mn;")
+    _ = ptxp_ln("    mul.f32 %f_sc, %f_dw, %f_sc;")
+    _ = ptxp_ln("    mul.f32 %f_mn, %f_dm, %f_mn;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxp_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxp_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxp_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxp_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    _ = ptxp_ln("    shl.b32 %r_t0, %r_c, 5;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxp_ln("    add.u64 %rd_q4kqs, %rd_q4kb, %rd_off;")
+    _ = ptxp_ln("    mov.b32 %r_dot, 0;")
+    _ = ptxp_ln("    mov.b32 %r_g, 0;")
+    _ = ptxp_ln("L_D_Q4K_G:")
+    _ = ptxp_ln("    setp.ge.u32 %p_gdone, %r_g, 32;")
+    _ = ptxp_ln("    @%p_gdone bra L_D_Q4K_GD;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_g;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_q4kqs, %rd_off;")
+    _ = ptxp_ln("    ld.global.b32 %r_pk, [%rd_p + 16];")
+    _ = ptxp_ln("    shr.u32 %r_ql, %r_pk, %r_hi;")
+    _ = ptxp_ln("    and.b32 %r_ql, %r_ql, 0x0f0f0f0f;")
+    _ = ptxp_ln("    add.u64 %rd_xg, %rd_xb, %rd_off;")
+    _ = ptxp_ln("    ld.global.b32 %r_x0, [%rd_xg + 4];")
+    _ = ptxp_ln("    dp4a.s32.s32 %r_dot, %r_ql, %r_x0, %r_dot;")
+    _ = ptxp_ln("    add.u32 %r_g, %r_g, 4;")
+    _ = ptxp_ln("    bra L_D_Q4K_G;")
+    _ = ptxp_ln("L_D_Q4K_GD:")
+    _ = ptxp_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxp_ln("    mul.f32 %f_tmp, %f_sc, %f_dx;")
+    _ = ptxp_ln("    fma.rn.f32 %f_acc, %f_tmp, %f_dot, %f_acc;")
+    _ = ptxp_ln("    neg.f32 %f_mn, %f_mn;")
+    _ = ptxp_ln("    fma.rn.f32 %f_acc, %f_mn, %f_sx, %f_acc;")
+    _ = ptxp_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxp_ln("    bra L_D_Q4K_LP;")
+
+    // --- Q6_K (210B / 256 weights, 2B-aligned u16 loads, exact f16, 8x dp4a) ---
+    _ = ptxp_ln("L_D_Q6K:")
+    _ = ptxp_ln("    shr.u32 %r_nsb, %r_nb, 3;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, %r_nsb;")
+    _ = ptxp_ln("    mul.lo.u64 %rd_off, %rd_off, 210;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxp_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxp_ln("L_D_Q6K_LP:")
+    _ = ptxp_ln("    setp.ge.u32 %p_done, %r_b, %r_nb;")
+    _ = ptxp_ln("    @%p_done bra L_D_RED;")
+    _ = ptxp_ln("    shr.u32 %r_sb, %r_b, 3;")
+    _ = ptxp_ln("    and.b32 %r_sbi, %r_b, 7;")
+    _ = ptxp_ln("    shr.u32 %r_hi_i, %r_sbi, 2;")
+    _ = ptxp_ln("    shr.u32 %r_hnib, %r_sbi, 1;")
+    _ = ptxp_ln("    and.b32 %r_hnib, %r_hnib, 1;")
+    _ = ptxp_ln("    and.b32 %r_b32, %r_sbi, 1;")
+    _ = ptxp_ln("    shl.b32 %r_qlsh, %r_hnib, 2;")
+    _ = ptxp_ln("    shl.b32 %r_qhsh, %r_b32, 1;")
+    _ = ptxp_ln("    add.u32 %r_qhsh, %r_qhsh, %r_qlsh;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_sb, 210;")
+    _ = ptxp_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxp_ln("    ld.global.u16 %h_dw, [%rd_wb + 208];")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxp_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxp_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxp_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxp_ln("    shl.b32 %r_t0, %r_hi_i, 6;")
+    _ = ptxp_ln("    shl.b32 %r_t1, %r_b32, 5;")
+    _ = ptxp_ln("    add.u32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxp_ln("    add.u64 %rd_qlp, %rd_wb, %rd_off;")
+    _ = ptxp_ln("    shl.b32 %r_t0, %r_hi_i, 5;")
+    _ = ptxp_ln("    add.u32 %r_t0, %r_t0, 128;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxp_ln("    add.u64 %rd_qhp, %rd_wb, %rd_off;")
+    _ = ptxp_ln("    shl.b32 %r_t0, %r_sbi, 1;")
+    _ = ptxp_ln("    add.u32 %r_t0, %r_t0, 192;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxp_ln("    add.u64 %rd_scp, %rd_wb, %rd_off;")
+    _ = ptxp_ln("    ld.global.s8 %rs_sc0, [%rd_scp];")
+    _ = ptxp_ln("    ld.global.s8 %rs_sc1, [%rd_scp + 1];")
+    _ = ptxp_ln("    mov.b32 %r_dot, 0;")
+    _ = ptxp_ln("    mov.b32 %r_dot1, 0;")
+    _ = ptxp_ln("    mov.b32 %r_g, 0;")
+    _ = ptxp_ln("L_D_Q6K_G:")
+    _ = ptxp_ln("    setp.ge.u32 %p_gdone, %r_g, 32;")
+    _ = ptxp_ln("    @%p_gdone bra L_D_Q6K_GD;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_g;")
+    _ = ptxp_ln("    add.u64 %rd_qlg, %rd_qlp, %rd_off;")
+    _ = ptxp_emit_ld_u16_pair("%r_ql", "%h0", "%h1", "%rd_qlg", 0)
+    _ = ptxp_ln("    shr.u32 %r_ql, %r_ql, %r_qlsh;")
+    _ = ptxp_ln("    and.b32 %r_ql, %r_ql, 0x0f0f0f0f;")
+    _ = ptxp_ln("    add.u64 %rd_qhg, %rd_qhp, %rd_off;")
+    _ = ptxp_emit_ld_u16_pair("%r_qh", "%h0", "%h1", "%rd_qhg", 0)
+    _ = ptxp_ln("    shr.u32 %r_qh, %r_qh, %r_qhsh;")
+    _ = ptxp_ln("    and.b32 %r_qh, %r_qh, 0x03030303;")
+    _ = ptxp_ln("    shl.b32 %r_qh, %r_qh, 4;")
+    _ = ptxp_ln("    or.b32 %r_q6, %r_ql, %r_qh;")
+    _ = ptxp_ln("    not.b32 %r_t0, %r_q6;")
+    _ = ptxp_ln("    and.b32 %r_t0, %r_t0, 0x20202020;")
+    _ = ptxp_ln("    shl.b32 %r_t1, %r_t0, 1;")
+    _ = ptxp_ln("    or.b32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxp_ln("    shl.b32 %r_t1, %r_t1, 1;")
+    _ = ptxp_ln("    or.b32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxp_ln("    and.b32 %r_q6, %r_q6, 0x1f1f1f1f;")
+    _ = ptxp_ln("    or.b32 %r_q6, %r_q6, %r_t0;")
+    _ = ptxp_ln("    add.u64 %rd_xg, %rd_xb, %rd_off;")
+    _ = ptxp_ln("    ld.global.b32 %r_x0, [%rd_xg + 4];")
+    _ = ptxp_ln("    setp.lt.u32 %p_lo4, %r_g, 16;")
+    _ = ptxp_ln("    @%p_lo4 dp4a.s32.s32 %r_dot, %r_q6, %r_x0, %r_dot;")
+    _ = ptxp_ln("    @!%p_lo4 dp4a.s32.s32 %r_dot1, %r_q6, %r_x0, %r_dot1;")
+    _ = ptxp_ln("    add.u32 %r_g, %r_g, 4;")
+    _ = ptxp_ln("    bra L_D_Q6K_G;")
+    _ = ptxp_ln("L_D_Q6K_GD:")
+    _ = ptxp_ln("    mul.lo.s32 %r_sum, %rs_sc0, %r_dot;")
+    _ = ptxp_ln("    mad.lo.s32 %r_sum, %rs_sc1, %r_dot1, %r_sum;")
+    _ = ptxp_ln("    cvt.rn.f32.s32 %f_dot, %r_sum;")
+    _ = ptxp_ln("    mul.f32 %f_sc, %f_dw, %f_dx;")
+    _ = ptxp_ln("    fma.rn.f32 %f_acc, %f_sc, %f_dot, %f_acc;")
+    _ = ptxp_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxp_ln("    bra L_D_Q6K_LP;")
+
+    // --- 5-Shuffle Warp Reduction & Return ---
+    _ = ptxp_ln("L_D_RED:")
+    _ = ptxp_emit_warp_sum_f32("%f_acc", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxp_ln("    st.param.f32 [f_ret], %f_acc;")
+    _ = ptxp_ln("    ret;")
+    ptxp_ln("}\n")
+
+// ===========================================================================
+// 7. Main Compile-Time Specialized Persistent Decode Megakernel Emitter
+//    `ptxp_emit_persistent(cfg_ptr: u64, dst: u64, cap: u64) -> u64`
+// ===========================================================================
+
+fn ptxp_emit_qreg_name(c: u32) cap(io) -> u32 =
+    _ = ptxp_put("%f_q"); ptxp_emit_u32_dec(c)
+
+fn ptxp_emit_oreg_name(c: u32) cap(io) -> u32 =
+    _ = ptxp_put("%f_o"); ptxp_emit_u32_dec(c)
+
+fn ptxp_emit_persistent(cfg_ptr: u64, dst: u64, capacity: u64) cap(io) -> u64 =
+    if cfg_ptr == 0 or dst == 0 or capacity == 0 { return 0 }
+    let dim: u32             = u32(ptr_read_u64(cfg_ptr + 0))
+    let hdim: u32            = u32(ptr_read_u64(cfg_ptr + 8))
+    let n_layers: u32        = u32(ptr_read_u64(cfg_ptr + 16))
+    let n_heads: u32         = u32(ptr_read_u64(cfg_ptr + 24))
+    let n_kv_heads: u32      = u32(ptr_read_u64(cfg_ptr + 32))
+    let head_dim: u32        = u32(ptr_read_u64(cfg_ptr + 40))
+    let vocab: u32           = u32(ptr_read_u64(cfg_ptr + 48))
+    let rope_mode: u32       = u32(ptr_read_u64(cfg_ptr + 56))
+    let eps_bits: u32        = u32(ptr_read_u64(cfg_ptr + 64))
+    let inv_sqrt_d_bits: u32 = u32(ptr_read_u64(cfg_ptr + 72))
+    let emb_type: u32        = u32(ptr_read_u64(cfg_ptr + 80))
+    let lm_type: u32         = u32(ptr_read_u64(cfg_ptr + 88))
+    let max_ctx: u32         = u32(ptr_read_u64(cfg_ptr + 96))
+    let layer_kv_elems: u64  = ptr_read_u64(cfg_ptr + 104)
+    let emb_byte_off: u64    = ptr_read_u64(cfg_ptr + 112)
+    let out_norm_off: u32    = u32(ptr_read_u64(cfg_ptr + 120))
+    let lm_head_off: u64     = ptr_read_u64(cfg_ptr + 128)
+    let has_qkv_bias: u32    = u32(ptr_read_u64(cfg_ptr + 136))
+
+    // Strict compile-time geometry & format validation
+    if dim < 32 or dim > 8192 or (dim & 31) != 0 { return 0 }
+    if hdim < 32 or hdim > 32768 or (hdim & 31) != 0 { return 0 }
+    if n_layers < 1 or n_layers > 64 { return 0 }
+    if n_heads < 1 or n_heads > 128 { return 0 }
+    if n_kv_heads < 1 or n_kv_heads > n_heads or (n_heads % n_kv_heads) != 0 { return 0 }
+    if head_dim < 32 or head_dim > 256 or (head_dim & 31) != 0 { return 0 }
+    if n_heads * head_dim != dim { return 0 }
+    if vocab < 1 or vocab > 262144 { return 0 }
+    if rope_mode > 1 or has_qkv_bias > 1 { return 0 }
+    if ptxp_emb_type_valid(emb_type) == 0 or ptxp_wtype_valid(lm_type) == 0 { return 0 }
+    if (lm_type == 12 or lm_type == 14) and (dim & 255) != 0 { return 0 }
+    if max_ctx < 1 or max_ctx > 1048576 or layer_kv_elems == 0 { return 0 }
+
+    let kv_dim: u32       = n_kv_heads * head_dim
+    let qkv_rows: u32     = dim + (kv_dim << 1)
+    let dim_nb: u32       = dim >> 5
+    let hdim_nb: u32      = hdim >> 5
+    let half_hd: u32      = head_dim >> 1
+    let n_chunks: u32     = head_dim >> 5
+    let gqa_grp: u32      = n_heads / n_kv_heads
+    let sin_base: u32     = max_ctx * half_hd
+    let inv_dim_bits: u32 = f32_to_bits(1.0 / f32(i32(dim)))
+
+    if ptxp_out_begin(dst, capacity) != 0 { return 0 }
+
+    // --- PTX 8.0 Header ---
+    _ = ptxp_ln("// Velvet-LLM 1-Launch Full-Model Persistent Decode Megakernel (PTX 8.0 sm_80)")
+    _ = ptxp_ln(".version 8.0")
+    _ = ptxp_ln(".target sm_80")
+    _ = ptxp_ln(".address_size 64")
+    _ = ptxp_ln("")
+
+    // --- Shared Warp-Local Device Helpers (zero bar.sync, zero smem) ---
+    _ = ptxp_emit_helper_quant_q8_1()
+    _ = ptxp_emit_helper_dp4a_dot()
+
+    // --- Main Persistent Entry Point (5 clean .params!) ---
+    _ = ptxp_ln(".visible .entry ptxp_persistent_decode(")
+    _ = ptxp_ln("    .param .u64 p_bufs,")
+    _ = ptxp_ln("    .param .u64 p_tok,")
+    _ = ptxp_ln("    .param .u64 p_argmax,")
+    _ = ptxp_ln("    .param .u64 p_bar,")
+    _ = ptxp_ln("    .param .u32 p_pos")
+    _ = ptxp_ln(")")
+    _ = ptxp_ln("{")
+    _ = ptxp_ln("    .shared .align 16 .b8 smem[256];")
+    _ = ptxp_ln("    .reg .pred %p_cta0, %p_t0, %p_l0, %p_last, %p_spin, %p_done, %p_hi;")
+    _ = ptxp_ln("    .reg .pred %p_lt, %p_kv, %p_bq, %p_bk, %p_bv, %p_lim, %p_slot;")
+    _ = ptxp_ln("    .reg .pred %p_vld, %p_gt, %p_eq, %p_tie, %p_emp, %p_tk, %p_nw0, %p_lt4;")
+    _ = ptxp_ln("    .reg .b16 %h_d;")
+    _ = ptxp_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_nctas, %r_gwarp, %r_ngwarps, %r_gtid, %r_ngtid;")
+    _ = ptxp_ln("    .reg .b32 %r_pos, %r_ep, %r_arr, %r_cur, %r_tok, %r_l, %r_i, %r_j, %r_b, %r_blk, %r_el, %r_bv, %r_nib;")
+    _ = ptxp_ln("    .reg .b32 %r_noff, %r_g, %r_row, %r_wt, %r_wqt, %r_wkt, %r_wvt, %r_wgt, %r_wut;")
+    _ = ptxp_ln("    .reg .b32 %r_bq, %r_bk, %r_bv_off, %r_h, %r_kvh, %r_d, %r_d0, %r_d1, %r_i0, %r_i1, %r_tidx;")
+    _ = ptxp_ln("    .reg .b32 %r_lblk, %r_slot, %r_pblk, %r_seq, %r_npg, %r_pg, %r_lim;")
+    _ = ptxp_ln("    .reg .b32 %r_t0, %r_t1, %r_s0, %r_s1, %r_bi, %r_oi;")
+    _ = ptxp_ln("    .reg .s32 %rs_qb;")
+    _ = ptxp_ln("    .reg .b64 %rd_bufs, %rd_tok, %rd_arg, %rd_bar, %rd_sm, %rd_sp;")
+    _ = ptxp_ln("    .reg .b64 %rd_w, %rd_desc, %rd_x, %rd_xb, %rd_xb2, %rd_q, %rd_k, %rd_v;")
+    _ = ptxp_ln("    .reg .b64 %rd_gate, %rd_up, %rd_logits, %rd_q8, %rd_kc, %rd_vc, %rd_bt, %rd_rope;")
+    _ = ptxp_ln("    .reg .b64 %rd_ld, %rd_layoff, %rd_wq, %rd_wk, %rd_wv, %rd_wg, %rd_wu, %rd_woff, %rd_out;")
+    _ = ptxp_ln("    .reg .b64 %rd_kvb, %rd_qblk, %rd_off, %rd_o0, %rd_o1, %rd_p, %rd_p2, %rd_bidx;")
+    _ = ptxp_ln("    .reg .f32 %f_d, %f_q, %f_y, %f_v, %f_ss, %f_inv, %f_t0, %f_t1;")
+    _ = ptxp_ln("    .reg .f32 %f_dot, %f_g, %f_u, %f_cs, %f_sn, %f_x0, %f_x1, %f_b0, %f_b1, %f_r0, %f_r1;")
+    _ = ptxp_ln("    .reg .f32 %f_mi, %f_li, %f_sc, %f_mnew, %f_al, %f_be, %f_invl, %f_kv, %f_vv, %f_bv, %f_ov;")
+    _ = ptxp_ln("    .reg .f32 %f_q0, %f_q1, %f_q2, %f_q3, %f_q4, %f_q5, %f_q6, %f_q7;")
+    _ = ptxp_ln("    .reg .f32 %f_o0, %f_o1, %f_o2, %f_o3, %f_o4, %f_o5, %f_o6, %f_o7;")
+
+    // Load runtime params & unpack 16 device buffer pointers
+    _ = ptxp_ln("    ld.param.u64 %rd_bufs, [p_bufs];")
+    _ = ptxp_ln("    ld.param.u64 %rd_tok, [p_tok];")
+    _ = ptxp_ln("    ld.param.u64 %rd_arg, [p_argmax];")
+    _ = ptxp_ln("    ld.param.u64 %rd_bar, [p_bar];")
+    _ = ptxp_ln("    ld.param.u32 %r_pos, [p_pos];")
+    _ = ptxp_ln("    ld.global.u64 %rd_w, [%rd_bufs];")
+    _ = ptxp_ln("    ld.global.u64 %rd_desc, [%rd_bufs + 8];")
+    _ = ptxp_ln("    ld.global.u64 %rd_x, [%rd_bufs + 16];")
+    _ = ptxp_ln("    ld.global.u64 %rd_xb, [%rd_bufs + 24];")
+    _ = ptxp_ln("    ld.global.u64 %rd_xb2, [%rd_bufs + 32];")
+    _ = ptxp_ln("    ld.global.u64 %rd_q, [%rd_bufs + 40];")
+    _ = ptxp_ln("    ld.global.u64 %rd_k, [%rd_bufs + 48];")
+    _ = ptxp_ln("    ld.global.u64 %rd_v, [%rd_bufs + 56];")
+    _ = ptxp_ln("    ld.global.u64 %rd_gate, [%rd_bufs + 64];")
+    _ = ptxp_ln("    ld.global.u64 %rd_up, [%rd_bufs + 72];")
+    _ = ptxp_ln("    ld.global.u64 %rd_logits, [%rd_bufs + 80];")
+    _ = ptxp_ln("    ld.global.u64 %rd_q8, [%rd_bufs + 88];")
+    _ = ptxp_ln("    ld.global.u64 %rd_kc, [%rd_bufs + 96];")
+    _ = ptxp_ln("    ld.global.u64 %rd_vc, [%rd_bufs + 104];")
+    _ = ptxp_ln("    ld.global.u64 %rd_bt, [%rd_bufs + 112];")
+    _ = ptxp_ln("    ld.global.u64 %rd_rope, [%rd_bufs + 120];")
+
+    // Thread, warp, CTA, and grid geometry
+    _ = ptxp_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxp_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxp_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxp_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxp_ln("    mov.u32 %r_nctas, %nctaid.x;")
+    _ = ptxp_ln("    shl.b32 %r_gwarp, %r_cta, 2;")
+    _ = ptxp_ln("    add.u32 %r_gwarp, %r_gwarp, %r_warp;")
+    _ = ptxp_ln("    shl.b32 %r_ngwarps, %r_nctas, 2;")
+    _ = ptxp_ln("    shl.b32 %r_gtid, %r_cta, 7;")
+    _ = ptxp_ln("    add.u32 %r_gtid, %r_gtid, %r_tid;")
+    _ = ptxp_ln("    shl.b32 %r_ngtid, %r_nctas, 7;")
+    _ = ptxp_ln("    setp.eq.u32 %p_cta0, %r_cta, 0;")
+    _ = ptxp_ln("    setp.eq.u32 %p_t0, %r_tid, 0;")
+    _ = ptxp_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxp_ln("    mov.u64 %rd_sm, smem;")
+    _ = ptxp_ln("    ld.volatile.global.u32 %r_ep, [%rd_bar + 4];")
+
+    // =======================================================================
+    // Stage 0: Token Embedding (ALL CTAs, grid-strided over 0..dim-1)
+    // =======================================================================
+    _ = ptxp_ln("    // Stage 0: Token Embedding")
+    _ = ptxp_ln("    ld.global.u32 %r_tok, [%rd_tok];")
+    _ = ptxp_put("    mov.u64 %rd_woff, "); _ = ptxp_emit_u64_dec(emb_byte_off); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mov.b32 %r_i, %r_gtid;")
+    _ = ptxp_ln("L_S0_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_i, "); _ = ptxp_emit_u32_dec(dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S0_END;")
+    _ = ptxp_ln("    shr.u32 %r_blk, %r_i, 5;")
+    _ = ptxp_ln("    and.b32 %r_el, %r_i, 31;")
+    _ = ptxp_put("    mul.wide.u32 %rd_bidx, %r_tok, "); _ = ptxp_emit_u32_dec(dim_nb); _ = ptxp_ln(";")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_blk;")
+    _ = ptxp_ln("    add.u64 %rd_bidx, %rd_bidx, %rd_off;")
+    if emb_type == PTXP_FMT_Q8_0 {
+        _ = ptxp_ln("    mul.lo.u64 %rd_off, %rd_bidx, 34;")
+        _ = ptxp_ln("    add.u64 %rd_p, %rd_w, %rd_woff;")
+        _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+        _ = ptxp_ln("    ld.global.u16 %h_d, [%rd_p];")
+        _ = ptxp_ln("    cvt.f32.f16 %f_d, %h_d;")
+        _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_el;")
+        _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+        _ = ptxp_ln("    ld.global.s8 %rs_qb, [%rd_p + 2];")
+        _ = ptxp_ln("    cvt.rn.f32.s32 %f_q, %rs_qb;")
+        _ = ptxp_ln("    mul.f32 %f_y, %f_q, %f_d;")
+    } else {
+        _ = ptxp_ln("    mul.lo.u64 %rd_off, %rd_bidx, 18;")
+        _ = ptxp_ln("    add.u64 %rd_p, %rd_w, %rd_woff;")
+        _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+        _ = ptxp_ln("    ld.global.u16 %h_d, [%rd_p];")
+        _ = ptxp_ln("    cvt.f32.f16 %f_d, %h_d;")
+        _ = ptxp_ln("    and.b32 %r_t0, %r_el, 15;")
+        _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+        _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+        _ = ptxp_ln("    ld.global.u8 %r_bv, [%rd_p + 2];")
+        _ = ptxp_ln("    and.b32 %r_t0, %r_el, 16;")
+        _ = ptxp_ln("    setp.ne.u32 %p_hi, %r_t0, 0;")
+        _ = ptxp_ln("    @%p_hi shr.u32 %r_bv, %r_bv, 4;")
+        _ = ptxp_ln("    and.b32 %r_nib, %r_bv, 15;")
+        _ = ptxp_ln("    sub.s32 %r_nib, %r_nib, 8;")
+        _ = ptxp_ln("    cvt.rn.f32.s32 %f_q, %r_nib;")
+        _ = ptxp_ln("    mul.f32 %f_y, %f_q, %f_d;")
+    }
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_i, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_y;")
+    _ = ptxp_ln("    add.u32 %r_i, %r_i, %r_ngtid;")
+    _ = ptxp_ln("    bra L_S0_LP;")
+    _ = ptxp_ln("L_S0_END:")
+    _ = ptxp_emit_grid_barrier(0)
+
+    // =======================================================================
+    // Multi-Layer Transformer Loop (`l = 0 .. n_layers - 1`)
+    // =======================================================================
+    _ = ptxp_ln("    mov.b32 %r_l, 0;")
+    _ = ptxp_ln("L_LAYER_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_l, "); _ = ptxp_emit_u32_dec(n_layers); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_FINAL;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_l;")
+    _ = ptxp_ln("    shl.b64 %rd_off, %rd_off, 7;")
+    _ = ptxp_ln("    add.u64 %rd_ld, %rd_desc, %rd_off;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_l;")
+    _ = ptxp_put("    mul.lo.u64 %rd_layoff, %rd_off, "); _ = ptxp_emit_u64_dec(layer_kv_elems); _ = ptxp_ln(";")
+
+    // --- Stage 1: CTA 0 Attn RMSNorm(d_x, anorm_off) -> d_xb + 36B Q8_1 ---
+    _ = ptxp_ln("    // Stage 1: Attn RMSNorm + Q8_1")
+    _ = ptxp_ln("    ld.global.u32 %r_noff, [%rd_ld + 56];")
+    _ = ptxp_emit_cta0_rmsnorm(1, dim, eps_bits, inv_dim_bits, 0, 0, 0)
+    _ = ptxp_emit_grid_barrier(1)
+
+    // --- Stage 2: ALL CTAs Fused Q/K/V dp4a (Q4_0/Q8_0/Q4_K/Q6_K) ---
+    _ = ptxp_ln("    // Stage 2: Fused Q/K/V dp4a")
+    _ = ptxp_ln("    ld.global.u64 %rd_wq, [%rd_ld];")
+    _ = ptxp_ln("    ld.global.u64 %rd_wk, [%rd_ld + 8];")
+    _ = ptxp_ln("    ld.global.u64 %rd_wv, [%rd_ld + 16];")
+    _ = ptxp_ln("    ld.global.u32 %r_wqt, [%rd_ld + 76];")
+    _ = ptxp_ln("    ld.global.u32 %r_wkt, [%rd_ld + 80];")
+    _ = ptxp_ln("    ld.global.u32 %r_wvt, [%rd_ld + 84];")
+    _ = ptxp_ln("    mov.b32 %r_g, %r_gwarp;")
+    _ = ptxp_ln("L_S2_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_g, "); _ = ptxp_emit_u32_dec(qkv_rows); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S2_END;")
+    _ = ptxp_put("    setp.lt.u32 %p_lt, %r_g, "); _ = ptxp_emit_u32_dec(dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @!%p_lt bra L_S2_CHK_K;")
+    _ = ptxp_ln("    mov.b64 %rd_out, %rd_q;")
+    _ = ptxp_ln("    mov.b32 %r_row, %r_g;")
+    _ = ptxp_ln("    mov.b64 %rd_woff, %rd_wq;")
+    _ = ptxp_ln("    mov.b32 %r_wt, %r_wqt;")
+    _ = ptxp_ln("    bra L_S2_RUN;")
+    _ = ptxp_ln("L_S2_CHK_K:")
+    _ = ptxp_put("    setp.lt.u32 %p_lt, %r_g, "); _ = ptxp_emit_u32_dec(dim + kv_dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @!%p_lt bra L_S2_IS_V;")
+    _ = ptxp_ln("    mov.b64 %rd_out, %rd_k;")
+    _ = ptxp_put("    sub.u32 %r_row, %r_g, "); _ = ptxp_emit_u32_dec(dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mov.b64 %rd_woff, %rd_wk;")
+    _ = ptxp_ln("    mov.b32 %r_wt, %r_wkt;")
+    _ = ptxp_ln("    bra L_S2_RUN;")
+    _ = ptxp_ln("L_S2_IS_V:")
+    _ = ptxp_ln("    mov.b64 %rd_out, %rd_v;")
+    _ = ptxp_put("    sub.u32 %r_row, %r_g, "); _ = ptxp_emit_u32_dec(dim + kv_dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mov.b64 %rd_woff, %rd_wv;")
+    _ = ptxp_ln("    mov.b32 %r_wt, %r_wvt;")
+    _ = ptxp_ln("L_S2_RUN:")
+    _ = ptxp_emit_call_dot("%f_dot", "%rd_woff", "%r_row", dim_nb, "%r_wt")
+    _ = ptxp_ln("    @!%p_l0 bra L_S2_NXT;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_out, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_dot;")
+    _ = ptxp_ln("L_S2_NXT:")
+    _ = ptxp_ln("    add.u32 %r_g, %r_g, %r_ngwarps;")
+    _ = ptxp_ln("    bra L_S2_LP;")
+    _ = ptxp_ln("L_S2_END:")
+    _ = ptxp_emit_grid_barrier(2)
+
+    // --- Stage 3: Optional QKV Bias + RoPE + PagedKV Scatter ---
+    _ = ptxp_ln("    // Stage 3: QKV Bias + RoPE + PagedKV Scatter")
+    _ = ptxp_ln("    shr.u32 %r_lblk, %r_pos, 4;")
+    _ = ptxp_ln("    and.b32 %r_slot, %r_pos, 15;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_lblk, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_bt, %rd_off;")
+    _ = ptxp_ln("    ld.global.u32 %r_pblk, [%rd_p];")
+    if has_qkv_bias != 0 {
+        _ = ptxp_ln("    ld.global.u32 %r_bq, [%rd_ld + 64];")
+        _ = ptxp_ln("    ld.global.u32 %r_bk, [%rd_ld + 68];")
+        _ = ptxp_ln("    ld.global.u32 %r_bv_off, [%rd_ld + 72];")
+        _ = ptxp_ln("    setp.ne.u32 %p_bq, %r_bq, 0xffffffff;")
+        _ = ptxp_ln("    setp.ne.u32 %p_bk, %r_bk, 0xffffffff;")
+        _ = ptxp_ln("    setp.ne.u32 %p_bv, %r_bv_off, 0xffffffff;")
+    }
+    _ = ptxp_ln("    mov.b32 %r_h, %r_gwarp;")
+    _ = ptxp_ln("L_S3_H:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_h, "); _ = ptxp_emit_u32_dec(n_heads); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S3_END;")
+    _ = ptxp_put("    setp.lt.u32 %p_kv, %r_h, "); _ = ptxp_emit_u32_dec(n_kv_heads); _ = ptxp_ln(";")
+    _ = ptxp_put("    mad.lo.u32 %r_t0, %r_pblk, "); _ = ptxp_emit_u32_dec(n_kv_heads); _ = ptxp_ln(", %r_h;")
+    _ = ptxp_ln("    shl.b32 %r_t0, %r_t0, 4;")
+    _ = ptxp_ln("    add.u32 %r_t0, %r_t0, %r_slot;")
+    _ = ptxp_put("    mul.wide.u32 %rd_kvb, %r_t0, "); _ = ptxp_emit_u32_dec(head_dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    add.u64 %rd_kvb, %rd_layoff, %rd_kvb;")
+    _ = ptxp_ln("    shl.b64 %rd_kvb, %rd_kvb, 2;")
+    _ = ptxp_ln("    mov.b32 %r_d, %r_lane;")
+    _ = ptxp_ln("L_S3_D:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_d, "); _ = ptxp_emit_u32_dec(half_hd); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S3_NH;")
+    _ = ptxp_put("    mad.lo.u32 %r_tidx, %r_pos, "); _ = ptxp_emit_u32_dec(half_hd); _ = ptxp_ln(", %r_d;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_tidx, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_rope, %rd_off;")
+    _ = ptxp_ln("    ld.global.f32 %f_cs, [%rd_p];")
+    _ = ptxp_put("    add.u32 %r_t0, %r_tidx, "); _ = ptxp_emit_u32_dec(sin_base); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_t0, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_rope, %rd_off;")
+    _ = ptxp_ln("    ld.global.f32 %f_sn, [%rd_p];")
+    if rope_mode == PTXP_ROPE_NEOX {
+        _ = ptxp_ln("    mov.b32 %r_d0, %r_d;")
+        _ = ptxp_put("    add.u32 %r_d1, %r_d, "); _ = ptxp_emit_u32_dec(half_hd); _ = ptxp_ln(";")
+    } else {
+        _ = ptxp_ln("    shl.b32 %r_d0, %r_d, 1;")
+        _ = ptxp_ln("    add.u32 %r_d1, %r_d0, 1;")
+    }
+    _ = ptxp_put("    mad.lo.u32 %r_i0, %r_h, "); _ = ptxp_emit_u32_dec(head_dim); _ = ptxp_ln(", %r_d0;")
+    _ = ptxp_put("    mad.lo.u32 %r_i1, %r_h, "); _ = ptxp_emit_u32_dec(head_dim); _ = ptxp_ln(", %r_d1;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_o0, %r_i0, 4;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_o1, %r_i1, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_q, %rd_o0;")
+    _ = ptxp_ln("    ld.global.f32 %f_x0, [%rd_p];")
+    _ = ptxp_ln("    add.u64 %rd_p2, %rd_q, %rd_o1;")
+    _ = ptxp_ln("    ld.global.f32 %f_x1, [%rd_p2];")
+    if has_qkv_bias != 0 {
+        _ = ptxp_ln("    @!%p_bq bra L_S3_QR;")
+        _ = ptxp_ln("    add.u32 %r_t0, %r_bq, %r_i0;")
+        _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_t0, 4;")
+        _ = ptxp_ln("    add.u64 %rd_off, %rd_w, %rd_off;")
+        _ = ptxp_ln("    ld.global.f32 %f_b0, [%rd_off];")
+        _ = ptxp_ln("    add.f32 %f_x0, %f_x0, %f_b0;")
+        _ = ptxp_ln("    add.u32 %r_t0, %r_bq, %r_i1;")
+        _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_t0, 4;")
+        _ = ptxp_ln("    add.u64 %rd_off, %rd_w, %rd_off;")
+        _ = ptxp_ln("    ld.global.f32 %f_b1, [%rd_off];")
+        _ = ptxp_ln("    add.f32 %f_x1, %f_x1, %f_b1;")
+        _ = ptxp_ln("L_S3_QR:")
+    }
+    _ = ptxp_ln("    mul.f32 %f_r0, %f_x0, %f_cs;")
+    _ = ptxp_ln("    neg.f32 %f_b0, %f_x1;")
+    _ = ptxp_ln("    fma.rn.f32 %f_r0, %f_b0, %f_sn, %f_r0;")
+    _ = ptxp_ln("    mul.f32 %f_r1, %f_x0, %f_sn;")
+    _ = ptxp_ln("    fma.rn.f32 %f_r1, %f_x1, %f_cs, %f_r1;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_r0;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p2], %f_r1;")
+    _ = ptxp_ln("    @!%p_kv bra L_S3_ND;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_k, %rd_o0;")
+    _ = ptxp_ln("    ld.global.f32 %f_x0, [%rd_p];")
+    _ = ptxp_ln("    add.u64 %rd_p2, %rd_k, %rd_o1;")
+    _ = ptxp_ln("    ld.global.f32 %f_x1, [%rd_p2];")
+    if has_qkv_bias != 0 {
+        _ = ptxp_ln("    @!%p_bk bra L_S3_KR;")
+        _ = ptxp_ln("    add.u32 %r_t0, %r_bk, %r_i0;")
+        _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_t0, 4;")
+        _ = ptxp_ln("    add.u64 %rd_off, %rd_w, %rd_off;")
+        _ = ptxp_ln("    ld.global.f32 %f_b0, [%rd_off];")
+        _ = ptxp_ln("    add.f32 %f_x0, %f_x0, %f_b0;")
+        _ = ptxp_ln("    add.u32 %r_t0, %r_bk, %r_i1;")
+        _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_t0, 4;")
+        _ = ptxp_ln("    add.u64 %rd_off, %rd_w, %rd_off;")
+        _ = ptxp_ln("    ld.global.f32 %f_b1, [%rd_off];")
+        _ = ptxp_ln("    add.f32 %f_x1, %f_x1, %f_b1;")
+        _ = ptxp_ln("L_S3_KR:")
+    }
+    _ = ptxp_ln("    mul.f32 %f_r0, %f_x0, %f_cs;")
+    _ = ptxp_ln("    neg.f32 %f_b0, %f_x1;")
+    _ = ptxp_ln("    fma.rn.f32 %f_r0, %f_b0, %f_sn, %f_r0;")
+    _ = ptxp_ln("    mul.f32 %f_r1, %f_x0, %f_sn;")
+    _ = ptxp_ln("    fma.rn.f32 %f_r1, %f_x1, %f_cs, %f_r1;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_d0, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_kc, %rd_kvb;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_r0;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_d1, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_kc, %rd_kvb;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_r1;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_v, %rd_o0;")
+    _ = ptxp_ln("    ld.global.f32 %f_x0, [%rd_p];")
+    _ = ptxp_ln("    add.u64 %rd_p2, %rd_v, %rd_o1;")
+    _ = ptxp_ln("    ld.global.f32 %f_x1, [%rd_p2];")
+    if has_qkv_bias != 0 {
+        _ = ptxp_ln("    @!%p_bv bra L_S3_VS;")
+        _ = ptxp_ln("    add.u32 %r_t0, %r_bv_off, %r_i0;")
+        _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_t0, 4;")
+        _ = ptxp_ln("    add.u64 %rd_off, %rd_w, %rd_off;")
+        _ = ptxp_ln("    ld.global.f32 %f_b0, [%rd_off];")
+        _ = ptxp_ln("    add.f32 %f_x0, %f_x0, %f_b0;")
+        _ = ptxp_ln("    add.u32 %r_t0, %r_bv_off, %r_i1;")
+        _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_t0, 4;")
+        _ = ptxp_ln("    add.u64 %rd_off, %rd_w, %rd_off;")
+        _ = ptxp_ln("    ld.global.f32 %f_b1, [%rd_off];")
+        _ = ptxp_ln("    add.f32 %f_x1, %f_x1, %f_b1;")
+        _ = ptxp_ln("L_S3_VS:")
+    }
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_d0, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_vc, %rd_kvb;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_x0;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_d1, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_vc, %rd_kvb;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_p, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_x1;")
+    _ = ptxp_ln("L_S3_ND:")
+    _ = ptxp_ln("    add.u32 %r_d, %r_d, 32;")
+    _ = ptxp_ln("    bra L_S3_D;")
+    _ = ptxp_ln("L_S3_NH:")
+    _ = ptxp_ln("    add.u32 %r_h, %r_h, %r_ngwarps;")
+    _ = ptxp_ln("    bra L_S3_H;")
+    _ = ptxp_ln("L_S3_END:")
+    _ = ptxp_emit_grid_barrier(3)
+
+    // --- Stage 4: Register-Resident Online-Softmax GQA Flash PagedAttn ---
+    _ = ptxp_ln("    // Stage 4: Register-Resident Online-Softmax GQA Flash PagedAttention")
+    _ = ptxp_ln("    add.u32 %r_seq, %r_pos, 1;")
+    _ = ptxp_ln("    add.u32 %r_npg, %r_seq, 15;")
+    _ = ptxp_ln("    shr.u32 %r_npg, %r_npg, 4;")
+    _ = ptxp_ln("    mov.b32 %r_h, %r_gwarp;")
+    _ = ptxp_ln("L_S4_H:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_h, "); _ = ptxp_emit_u32_dec(n_heads); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S4_END;")
+    _ = ptxp_put("    div.u32 %r_kvh, %r_h, "); _ = ptxp_emit_u32_dec(gqa_grp); _ = ptxp_ln(";")
+    _ = ptxp_put("    mul.wide.u32 %rd_o0, %r_h, "); _ = ptxp_emit_u32_dec(head_dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_lane;")
+    _ = ptxp_ln("    add.u64 %rd_o0, %rd_o0, %rd_off;")
+    _ = ptxp_ln("    shl.b64 %rd_o0, %rd_o0, 2;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_q, %rd_o0;")
+    let c0: u32 = 0
+    loop {
+        if c0 >= n_chunks { break }
+        _ = ptxp_put("    ld.global.f32 "); _ = ptxp_emit_qreg_name(c0); _ = ptxp_put(", [%rd_p + "); _ = ptxp_emit_u32_dec(c0 << 7); _ = ptxp_ln("];")
+        _ = ptxp_put("    mov.f32 "); _ = ptxp_emit_oreg_name(c0); _ = ptxp_ln(", 0f00000000;")
+        c0 = c0 + 1
+    }
+    _ = ptxp_ln("    mov.f32 %f_mi, 0fF1800000;")
+    _ = ptxp_ln("    mov.f32 %f_li, 0f00000000;")
+    _ = ptxp_ln("    mov.b32 %r_pg, 0;")
+    _ = ptxp_ln("L_S4_PG:")
+    _ = ptxp_ln("    setp.ge.u32 %p_done, %r_pg, %r_npg;")
+    _ = ptxp_ln("    @%p_done bra L_S4_NORM;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_pg, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_bt, %rd_off;")
+    _ = ptxp_ln("    ld.global.u32 %r_pblk, [%rd_p];")
+    _ = ptxp_ln("    shl.b32 %r_t0, %r_pg, 4;")
+    _ = ptxp_ln("    sub.u32 %r_lim, %r_seq, %r_t0;")
+    _ = ptxp_ln("    setp.gt.u32 %p_lim, %r_lim, 16;")
+    _ = ptxp_ln("    @%p_lim mov.b32 %r_lim, 16;")
+    _ = ptxp_ln("    mov.b32 %r_slot, 0;")
+    _ = ptxp_ln("L_S4_SL:")
+    _ = ptxp_ln("    setp.ge.u32 %p_slot, %r_slot, %r_lim;")
+    _ = ptxp_ln("    @%p_slot bra L_S4_NPG;")
+    _ = ptxp_put("    mad.lo.u32 %r_t1, %r_pblk, "); _ = ptxp_emit_u32_dec(n_kv_heads); _ = ptxp_ln(", %r_kvh;")
+    _ = ptxp_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxp_ln("    add.u32 %r_t1, %r_t1, %r_slot;")
+    _ = ptxp_put("    mul.wide.u32 %rd_kvb, %r_t1, "); _ = ptxp_emit_u32_dec(head_dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    add.u64 %rd_kvb, %rd_layoff, %rd_kvb;")
+    _ = ptxp_ln("    cvt.u64.u32 %rd_off, %r_lane;")
+    _ = ptxp_ln("    add.u64 %rd_kvb, %rd_kvb, %rd_off;")
+    _ = ptxp_ln("    shl.b64 %rd_kvb, %rd_kvb, 2;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_kc, %rd_kvb;")
+    _ = ptxp_ln("    mov.f32 %f_dot, 0f00000000;")
+    let c1: u32 = 0
+    loop {
+        if c1 >= n_chunks { break }
+        _ = ptxp_put("    ld.global.f32 %f_kv, [%rd_p + "); _ = ptxp_emit_u32_dec(c1 << 7); _ = ptxp_ln("];")
+        _ = ptxp_put("    fma.rn.f32 %f_dot, "); _ = ptxp_emit_qreg_name(c1); _ = ptxp_ln(", %f_kv, %f_dot;")
+        c1 = c1 + 1
+    }
+    _ = ptxp_emit_warp_sum_f32("%f_dot", "%f_t0", "%r_s0", "%r_s1")
+    _ = ptxp_put("    mul.f32 %f_sc, %f_dot, "); _ = ptxp_emit_f32_hex(inv_sqrt_d_bits); _ = ptxp_ln(";")
+    _ = ptxp_ln("    max.f32 %f_mnew, %f_mi, %f_sc;")
+    _ = ptxp_ln("    sub.f32 %f_t0, %f_mi, %f_mnew;")
+    _ = ptxp_ln("    mul.f32 %f_t0, %f_t0, 0f3FB8AA3B;")
+    _ = ptxp_ln("    ex2.approx.f32 %f_al, %f_t0;")
+    _ = ptxp_ln("    sub.f32 %f_t1, %f_sc, %f_mnew;")
+    _ = ptxp_ln("    mul.f32 %f_t1, %f_t1, 0f3FB8AA3B;")
+    _ = ptxp_ln("    ex2.approx.f32 %f_be, %f_t1;")
+    _ = ptxp_ln("    fma.rn.f32 %f_li, %f_li, %f_al, %f_be;")
+    _ = ptxp_ln("    mov.f32 %f_mi, %f_mnew;")
+    _ = ptxp_ln("    add.u64 %rd_p2, %rd_vc, %rd_kvb;")
+    let c2: u32 = 0
+    loop {
+        if c2 >= n_chunks { break }
+        _ = ptxp_put("    ld.global.f32 %f_vv, [%rd_p2 + "); _ = ptxp_emit_u32_dec(c2 << 7); _ = ptxp_ln("];")
+        _ = ptxp_put("    mul.f32 "); _ = ptxp_emit_oreg_name(c2); _ = ptxp_put(", "); _ = ptxp_emit_oreg_name(c2); _ = ptxp_ln(", %f_al;")
+        _ = ptxp_put("    fma.rn.f32 "); _ = ptxp_emit_oreg_name(c2); _ = ptxp_put(", %f_be, %f_vv, "); _ = ptxp_emit_oreg_name(c2); _ = ptxp_ln(";")
+        c2 = c2 + 1
+    }
+    _ = ptxp_ln("    add.u32 %r_slot, %r_slot, 1;")
+    _ = ptxp_ln("    bra L_S4_SL;")
+    _ = ptxp_ln("L_S4_NPG:")
+    _ = ptxp_ln("    add.u32 %r_pg, %r_pg, 1;")
+    _ = ptxp_ln("    bra L_S4_PG;")
+    _ = ptxp_ln("L_S4_NORM:")
+    _ = ptxp_ln("    rcp.approx.f32 %f_invl, %f_li;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_xb, %rd_o0;")
+    let c3: u32 = 0
+    loop {
+        if c3 >= n_chunks { break }
+        _ = ptxp_put("    mul.f32 %f_t0, "); _ = ptxp_emit_oreg_name(c3); _ = ptxp_ln(", %f_invl;")
+        _ = ptxp_put("    st.global.f32 [%rd_p + "); _ = ptxp_emit_u32_dec(c3 << 7); _ = ptxp_ln("], %f_t0;")
+        c3 = c3 + 1
+    }
+    _ = ptxp_ln("    add.u32 %r_h, %r_h, %r_ngwarps;")
+    _ = ptxp_ln("    bra L_S4_H;")
+    _ = ptxp_ln("L_S4_END:")
+    _ = ptxp_emit_grid_barrier(4)
+
+    // --- Stage 5: Quantize d_xb -> d_q8 (dim/32 blocks) ---
+    _ = ptxp_ln("    // Stage 5: Quantize d_xb -> d_q8")
+    _ = ptxp_emit_quant_stage(5, "%rd_xb", dim_nb)
+    _ = ptxp_emit_grid_barrier(5)
+
+    // --- Stage 6: Output Projection Wo dp4a -> d_xb2 ---
+    _ = ptxp_ln("    // Stage 6: Wo dp4a")
+    _ = ptxp_ln("    ld.global.u64 %rd_woff, [%rd_ld + 24];")
+    _ = ptxp_ln("    ld.global.u32 %r_wt, [%rd_ld + 88];")
+    _ = ptxp_ln("    mov.b32 %r_row, %r_gwarp;")
+    _ = ptxp_ln("L_S6_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_row, "); _ = ptxp_emit_u32_dec(dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S6_END;")
+    _ = ptxp_emit_call_dot("%f_dot", "%rd_woff", "%r_row", dim_nb, "%r_wt")
+    _ = ptxp_ln("    @!%p_l0 bra L_S6_NXT;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_xb2, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_dot;")
+    _ = ptxp_ln("L_S6_NXT:")
+    _ = ptxp_ln("    add.u32 %r_row, %r_row, %r_ngwarps;")
+    _ = ptxp_ln("    bra L_S6_LP;")
+    _ = ptxp_ln("L_S6_END:")
+    _ = ptxp_emit_grid_barrier(6)
+
+    // --- Stage 7: CTA 0 Fused Residual Add + FFN RMSNorm -> d_xb + d_q8 ---
+    _ = ptxp_ln("    // Stage 7: Fused Residual Add + FFN RMSNorm + Q8_1")
+    _ = ptxp_ln("    ld.global.u32 %r_noff, [%rd_ld + 60];")
+    _ = ptxp_emit_cta0_rmsnorm(7, dim, eps_bits, inv_dim_bits, 1, 0, 0)
+    _ = ptxp_emit_grid_barrier(7)
+
+    // --- Stage 8: Fused Gate + Up dp4a + SiLU(gate) * up -> d_gate ---
+    _ = ptxp_ln("    // Stage 8: Fused Gate + Up + SwiGLU")
+    _ = ptxp_ln("    ld.global.u64 %rd_wg, [%rd_ld + 32];")
+    _ = ptxp_ln("    ld.global.u64 %rd_wu, [%rd_ld + 40];")
+    _ = ptxp_ln("    ld.global.u32 %r_wgt, [%rd_ld + 92];")
+    _ = ptxp_ln("    ld.global.u32 %r_wut, [%rd_ld + 96];")
+    _ = ptxp_ln("    mov.b32 %r_row, %r_gwarp;")
+    _ = ptxp_ln("L_S8_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_row, "); _ = ptxp_emit_u32_dec(hdim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S8_END;")
+    _ = ptxp_emit_call_dot("%f_g", "%rd_wg", "%r_row", dim_nb, "%r_wgt")
+    _ = ptxp_emit_call_dot("%f_u", "%rd_wu", "%r_row", dim_nb, "%r_wut")
+    _ = ptxp_ln("    @!%p_l0 bra L_S8_NXT;")
+    _ = ptxp_ln("    neg.f32 %f_t0, %f_g;")
+    _ = ptxp_ln("    mul.f32 %f_t0, %f_t0, 0f3FB8AA3B;")
+    _ = ptxp_ln("    ex2.approx.f32 %f_t0, %f_t0;")
+    _ = ptxp_ln("    add.f32 %f_t0, %f_t0, 0f3F800000;")
+    _ = ptxp_ln("    rcp.approx.f32 %f_t0, %f_t0;")
+    _ = ptxp_ln("    mul.f32 %f_g, %f_g, %f_t0;")
+    _ = ptxp_ln("    mul.f32 %f_g, %f_g, %f_u;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_gate, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_g;")
+    _ = ptxp_ln("L_S8_NXT:")
+    _ = ptxp_ln("    add.u32 %r_row, %r_row, %r_ngwarps;")
+    _ = ptxp_ln("    bra L_S8_LP;")
+    _ = ptxp_ln("L_S8_END:")
+    _ = ptxp_emit_grid_barrier(8)
+
+    // --- Stage 9: Quantize d_gate -> d_q8 (hdim/32 blocks) ---
+    _ = ptxp_ln("    // Stage 9: Quantize d_gate -> d_q8")
+    _ = ptxp_emit_quant_stage(9, "%rd_gate", hdim_nb)
+    _ = ptxp_emit_grid_barrier(9)
+
+    // --- Stage 10: Down Projection Wdown dp4a -> d_xb2 ---
+    _ = ptxp_ln("    // Stage 10: Wdown dp4a")
+    _ = ptxp_ln("    ld.global.u64 %rd_woff, [%rd_ld + 48];")
+    _ = ptxp_ln("    ld.global.u32 %r_wt, [%rd_ld + 100];")
+    _ = ptxp_ln("    mov.b32 %r_row, %r_gwarp;")
+    _ = ptxp_ln("L_S10_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_row, "); _ = ptxp_emit_u32_dec(dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S10_END;")
+    _ = ptxp_emit_call_dot("%f_dot", "%rd_woff", "%r_row", hdim_nb, "%r_wt")
+    _ = ptxp_ln("    @!%p_l0 bra L_S10_NXT;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_xb2, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_dot;")
+    _ = ptxp_ln("L_S10_NXT:")
+    _ = ptxp_ln("    add.u32 %r_row, %r_row, %r_ngwarps;")
+    _ = ptxp_ln("    bra L_S10_LP;")
+    _ = ptxp_ln("L_S10_END:")
+    _ = ptxp_emit_grid_barrier(10)
+
+    // --- Stage 11: Residual Add d_x[i] += d_xb2[i] ---
+    _ = ptxp_ln("    // Stage 11: Residual Add")
+    _ = ptxp_ln("    mov.b32 %r_i, %r_gtid;")
+    _ = ptxp_ln("L_S11_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_i, "); _ = ptxp_emit_u32_dec(dim); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S11_END;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_i, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_x, %rd_off;")
+    _ = ptxp_ln("    add.u64 %rd_p2, %rd_xb2, %rd_off;")
+    _ = ptxp_ln("    ld.global.f32 %f_v, [%rd_p];")
+    _ = ptxp_ln("    ld.global.f32 %f_t0, [%rd_p2];")
+    _ = ptxp_ln("    add.f32 %f_v, %f_v, %f_t0;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_v;")
+    _ = ptxp_ln("    add.u32 %r_i, %r_i, %r_ngtid;")
+    _ = ptxp_ln("    bra L_S11_LP;")
+    _ = ptxp_ln("L_S11_END:")
+    _ = ptxp_emit_grid_barrier(11)
+
+    _ = ptxp_ln("    add.u32 %r_l, %r_l, 1;")
+    _ = ptxp_ln("    bra L_LAYER_LP;")
+
+    // =======================================================================
+    // Final Stage 12: CTA 0 Final RMSNorm(d_x, out_norm) -> d_xb + d_q8
+    // =======================================================================
+    _ = ptxp_ln("L_FINAL:")
+    _ = ptxp_ln("    // Stage 12: Final RMSNorm + Q8_1")
+    _ = ptxp_emit_cta0_rmsnorm(12, dim, eps_bits, inv_dim_bits, 0, out_norm_off, 1)
+    _ = ptxp_emit_grid_barrier(12)
+
+    // =======================================================================
+    // Final Stage 13: ALL CTAs LM Head (lm_type baked) dp4a -> d_logits
+    // =======================================================================
+    _ = ptxp_ln("    // Stage 13: LM Head dp4a")
+    _ = ptxp_put("    mov.u64 %rd_woff, "); _ = ptxp_emit_u64_dec(lm_head_off); _ = ptxp_ln(";")
+    _ = ptxp_put("    mov.b32 %r_wt, "); _ = ptxp_emit_u32_dec(lm_type); _ = ptxp_ln(";")
+    _ = ptxp_ln("    mov.b32 %r_row, %r_gwarp;")
+    _ = ptxp_ln("L_S13_LP:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_row, "); _ = ptxp_emit_u32_dec(vocab); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S13_END;")
+    _ = ptxp_emit_call_dot("%f_dot", "%rd_woff", "%r_row", dim_nb, "%r_wt")
+    _ = ptxp_ln("    @!%p_l0 bra L_S13_NXT;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_logits, %rd_off;")
+    _ = ptxp_ln("    st.global.f32 [%rd_p], %f_dot;")
+    _ = ptxp_ln("L_S13_NXT:")
+    _ = ptxp_ln("    add.u32 %r_row, %r_row, %r_ngwarps;")
+    _ = ptxp_ln("    bra L_S13_LP;")
+    _ = ptxp_ln("L_S13_END:")
+    _ = ptxp_emit_grid_barrier(13)
+
+    // =======================================================================
+    // Final Stage 14: CTA 0 Parallel 128-Thread Argmax -> p_argmax[idx, val]
+    // =======================================================================
+    _ = ptxp_ln("    // Stage 14: Parallel 128-Thread Argmax")
+    _ = ptxp_ln("    @!%p_cta0 bra L_S14_END;")
+    _ = ptxp_ln("    mov.f32 %f_bv, 0fFF800000;")
+    _ = ptxp_ln("    mov.b32 %r_bi, 0xffffffff;")
+    _ = ptxp_ln("    mov.b32 %r_i, %r_tid;")
+    _ = ptxp_ln("L_S14_SCAN:")
+    _ = ptxp_put("    setp.ge.u32 %p_done, %r_i, "); _ = ptxp_emit_u32_dec(vocab); _ = ptxp_ln(";")
+    _ = ptxp_ln("    @%p_done bra L_S14_WR;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_i, 4;")
+    _ = ptxp_ln("    add.u64 %rd_p, %rd_logits, %rd_off;")
+    _ = ptxp_ln("    ld.global.f32 %f_ov, [%rd_p];")
+    _ = ptxp_ln("    setp.gt.f32 %p_gt, %f_ov, %f_bv;")
+    _ = ptxp_ln("    setp.eq.u32 %p_emp, %r_bi, 0xffffffff;")
+    _ = ptxp_ln("    or.pred %p_tk, %p_gt, %p_emp;")
+    _ = ptxp_ln("    selp.f32 %f_bv, %f_ov, %f_bv, %p_tk;")
+    _ = ptxp_ln("    selp.b32 %r_bi, %r_i, %r_bi, %p_tk;")
+    _ = ptxp_ln("    add.u32 %r_i, %r_i, 128;")
+    _ = ptxp_ln("    bra L_S14_SCAN;")
+    _ = ptxp_ln("L_S14_WR:")
+    _ = ptxp_emit_argmax_butterfly(0, 16)
+    _ = ptxp_ln("    @!%p_l0 bra L_S14_B;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_warp, 4;")
+    _ = ptxp_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxp_ln("    st.shared.f32 [%rd_sp], %f_bv;")
+    _ = ptxp_ln("    st.shared.u32 [%rd_sp + 16], %r_bi;")
+    _ = ptxp_ln("L_S14_B:")
+    _ = ptxp_ln("    bar.sync 0;")
+    _ = ptxp_ln("    setp.ne.u32 %p_nw0, %r_warp, 0;")
+    _ = ptxp_ln("    @%p_nw0 bra L_S14_END;")
+    _ = ptxp_ln("    mov.f32 %f_bv, 0fFF800000;")
+    _ = ptxp_ln("    mov.b32 %r_bi, 0xffffffff;")
+    _ = ptxp_ln("    setp.lt.u32 %p_lt4, %r_lane, 4;")
+    _ = ptxp_ln("    @!%p_lt4 bra L_S14_W0;")
+    _ = ptxp_ln("    mul.wide.u32 %rd_off, %r_lane, 4;")
+    _ = ptxp_ln("    add.u64 %rd_sp, %rd_sm, %rd_off;")
+    _ = ptxp_ln("    ld.shared.f32 %f_bv, [%rd_sp];")
+    _ = ptxp_ln("    ld.shared.u32 %r_bi, [%rd_sp + 16];")
+    _ = ptxp_ln("L_S14_W0:")
+    _ = ptxp_emit_argmax_butterfly(1, 2)
+    _ = ptxp_ln("    @!%p_t0 bra L_S14_END;")
+    _ = ptxp_ln("    st.global.u32 [%rd_arg], %r_bi;")
+    _ = ptxp_ln("    st.global.f32 [%rd_arg + 4], %f_bv;")
+    _ = ptxp_ln("L_S14_END:")
+    _ = ptxp_emit_grid_barrier(14)
+
+    _ = ptxp_ln("    ret;")
+    _ = ptxp_ln("}")
+
+    if ptxp_emit_st[3] != 0 { return 0 }
+    ptxp_emit_st[2]
+
+// ===========================================================================
+// 8. Strict Per-Function 2-Pass PTX 8.0 Validator (`ptxp_validate_ptx`)
+// ===========================================================================
+
+fn ptxp_is_id(ch: u8) with Inline -> u32 =
+    if (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95 { 1 } else { 0 }
+
+fn ptxp_hash_span(ptr: u64, s: u64, e: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = s
+    loop {
+        if i >= e { break }
+        h = (h ^ u64(ptr_read_u8(ptr + i))) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn ptxp_hash_cstr(s: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        h = (h ^ u64(ch)) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn ptxp_match_at(ptr: u64, lim: u64, pos: u64, needle: u64) cap(io) -> u32 =
+    let j: u64 = 0
+    loop {
+        let nc: u8 = ptr_read_u8(needle + j)
+        if nc == 0 { return 1 }
+        if pos + j >= lim { return 0 }
+        if ptr_read_u8(ptr + pos + j) != nc { return 0 }
+        j = j + 1
+    }
+    0
+
+fn ptxp_count_needle(ptr: u64, len: u64, needle: u64) cap(io) -> u32 =
+    let nlen: u64 = 0
+    loop {
+        if ptr_read_u8(needle + nlen) == 0 { break }
+        nlen = nlen + 1
+    }
+    if nlen == 0 or nlen > len { return 0 }
+    let cnt: u32 = 0
+    let i: u64 = 0
+    let lim: u64 = len - nlen
+    loop {
+        if i > lim { break }
+        if ptxp_match_at(ptr, len, i, needle) == 1 { cnt = cnt + 1 }
+        i = i + 1
+    }
+    cnt
+
+fn ptxp_reg_add(h: u64, kind: u32) cap(io) -> u32 =
+    let n: u32 = ptxp_sym_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxp_reg_hash[i] == h { return 0 }
+        i = i + 1
+    }
+    if n < 256 {
+        ptxp_reg_hash[n] = h
+        ptxp_reg_kind[n] = kind
+        ptxp_sym_cnt[0] = n + 1
+    }
+    0
+
+fn ptxp_reg_lookup_kind(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxp_sym_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxp_reg_hash[i] == h { return ptxp_reg_kind[i] }
+        i = i + 1
+    }
+    0
+
+fn ptxp_lbl_add(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxp_sym_cnt[1]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxp_lbl_hash[i] == h { return 0 }
+        i = i + 1
+    }
+    if n < 128 {
+        ptxp_lbl_hash[n] = h
+        ptxp_sym_cnt[1] = n + 1
+    }
+    0
+
+fn ptxp_lbl_exists(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxp_sym_cnt[1]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxp_lbl_hash[i] == h { return 1 }
+        i = i + 1
+    }
+    0
+
+fn ptxp_is_special_reg(h: u64) cap(io) -> u32 =
+    if h == ptxp_hash_cstr("%tid") or
+       h == ptxp_hash_cstr("%ctaid") or
+       h == ptxp_hash_cstr("%ntid") or
+       h == ptxp_hash_cstr("%nctaid") or
+       h == ptxp_hash_cstr("%laneid") or
+       h == ptxp_hash_cstr("%warpid") { 1 } else { 0 }
+
+// Check if register name inside `[...]` is a 2B-aligned weight pointer
+// (Q4_0 / Q8_0 / Q6_K — MUST NEVER use ld.global.u32/b32/s32/v2/v4!)
+fn ptxp_is_unaligned_weight_reg(ptr: u64, rs: u64, re: u64) cap(io) -> u32 =
+    let h: u64 = ptxp_hash_span(ptr, rs, re)
+    if h == ptxp_hash_cstr("%rd_wb") or
+       h == ptxp_hash_cstr("%rd_wrow") or
+       h == ptxp_hash_cstr("%rd_w") or
+       h == ptxp_hash_cstr("%rd_qlp") or
+       h == ptxp_hash_cstr("%rd_qhp") or
+       h == ptxp_hash_cstr("%rd_qlg") or
+       h == ptxp_hash_cstr("%rd_qhg") or
+       h == ptxp_hash_cstr("%rd_scp") { 1 } else { 0 }
+
+fn ptxp_nth_reg_kind(ptr: u64, t: u64, te: u64, target_idx: u32) cap(io) -> u32 =
+    let seen: u32 = 0
+    let q: u64 = t
+    loop {
+        if q >= te { break }
+        if ptr_read_u8(ptr + q) == 37 {
+            let rs: u64 = q
+            q = q + 1
+            loop {
+                if q >= te or ptxp_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                q = q + 1
+            }
+            if q > rs + 1 {
+                if seen == target_idx {
+                    return ptxp_reg_lookup_kind(ptxp_hash_span(ptr, rs, q))
+                }
+                seen = seen + 1
+            }
+        } else {
+            q = q + 1
+        }
+    }
+    0
+
+// Validate a single function body `[fn_s .. fn_e)` with strict Pass 1 + Pass 2
+fn ptxp_val_func_body(ptr: u64, fn_s: u64, fn_e: u64) cap(io) -> u32 =
+    ptxp_sym_cnt[0] = 0
+    ptxp_sym_cnt[1] = 0
+    // Pass 1: collect typed `.reg` declarations and `<LABEL>:` inside this function
+    let pos: u64 = fn_s
+    loop {
+        if pos >= fn_e { break }
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= fn_e or ptr_read_u8(ptr + le) == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le { break }
+            let ch: u8 = ptr_read_u8(ptr + t)
+            if ch != 32 and ch != 9 { break }
+            t = t + 1
+        }
+        let is_cmt: u32 = if t + 1 < le and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < le {
+            if ptxp_match_at(ptr, le, t, ".reg ") == 1 {
+                let kind: u32 =
+                    if ptxp_match_at(ptr, le, t + 5, ".pred ") == 1 { 1 }
+                    else if ptxp_match_at(ptr, le, t + 5, ".b16 ") == 1 or ptxp_match_at(ptr, le, t + 5, ".u16 ") == 1 { 2 }
+                    else if ptxp_match_at(ptr, le, t + 5, ".b32 ") == 1 or ptxp_match_at(ptr, le, t + 5, ".u32 ") == 1 or ptxp_match_at(ptr, le, t + 5, ".s32 ") == 1 { 3 }
+                    else if ptxp_match_at(ptr, le, t + 5, ".b64 ") == 1 or ptxp_match_at(ptr, le, t + 5, ".u64 ") == 1 { 4 }
+                    else if ptxp_match_at(ptr, le, t + 5, ".f32 ") == 1 { 5 }
+                    else { 0 }
+                let q: u64 = t + 5
+                loop {
+                    if q >= le { break }
+                    if ptr_read_u8(ptr + q) == 37 {
+                        let rs: u64 = q
+                        q = q + 1
+                        loop {
+                            if q >= le or ptxp_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                            q = q + 1
+                        }
+                        if q > rs + 1 and kind != 0 {
+                            _ = ptxp_reg_add(ptxp_hash_span(ptr, rs, q), kind)
+                        }
+                    } else {
+                        q = q + 1
+                    }
+                }
+            } else {
+                let q: u64 = t
+                loop {
+                    if q >= le or ptxp_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                    q = q + 1
+                }
+                if q > t and q < le and ptr_read_u8(ptr + q) == 58 {
+                    _ = ptxp_lbl_add(ptxp_hash_span(ptr, t, q))
+                }
+            }
+        }
+        pos = if le < fn_e { le + 1 } else { fn_e }
+    }
+    ptxp_val_stats[4] = ptxp_val_stats[4] + ptxp_sym_cnt[0]
+    ptxp_val_stats[7] = ptxp_val_stats[7] + ptxp_sym_cnt[1]
+
+    // Pass 2: verify every instruction, register, type, alignment, and branch
+    let used_regs: u32 = 0
+    let undecl_regs: u32 = 0
+    let bra_ok: u32 = 0
+    let bra_bad: u32 = 0
+    let bad_ta: u32 = 0
+    let bad_semi: u32 = 0
+    pos = fn_s
+    loop {
+        if pos >= fn_e { break }
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= fn_e or ptr_read_u8(ptr + le) == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le { break }
+            let ch: u8 = ptr_read_u8(ptr + t)
+            if ch != 32 and ch != 9 { break }
+            t = t + 1
+        }
+        let te: u64 = le
+        loop {
+            if te <= t { break }
+            let ch: u8 = ptr_read_u8(ptr + te - 1)
+            if ch != 32 and ch != 9 and ch != 13 { break }
+            te = te - 1
+        }
+        let is_cmt: u32 = if t + 1 < te and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < te {
+            let first: u8 = ptr_read_u8(ptr + t)
+            let last: u8 = ptr_read_u8(ptr + te - 1)
+            if first != 123 and first != 125 {
+                if last != 58 and last != 59 { bad_semi = bad_semi + 1 }
+                if ptxp_match_at(ptr, te, t, ".reg ") == 0 and
+                   ptxp_match_at(ptr, te, t, ".shared ") == 0 and
+                   ptxp_match_at(ptr, te, t, ".param ") == 0 {
+                    let op: u64 = t
+                    if first == 64 {
+                        loop {
+                            if op >= te or ptr_read_u8(ptr + op) == 32 { break }
+                            op = op + 1
+                        }
+                        loop {
+                            if op >= te or ptr_read_u8(ptr + op) != 32 { break }
+                            op = op + 1
+                        }
+                    }
+
+                    let q: u64 = t
+                    loop {
+                        if q >= te { break }
+                        if ptr_read_u8(ptr + q) == 37 {
+                            let rs: u64 = q
+                            q = q + 1
+                            loop {
+                                if q >= te or ptxp_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                                q = q + 1
+                            }
+                            if q > rs + 1 {
+                                let rh: u64 = ptxp_hash_span(ptr, rs, q)
+                                used_regs = used_regs + 1
+                                if ptxp_reg_lookup_kind(rh) == 0 and ptxp_is_special_reg(rh) == 0 {
+                                    undecl_regs = undecl_regs + 1
+                                }
+                            }
+                        } else {
+                            q = q + 1
+                        }
+                    }
+
+                    if ptxp_match_at(ptr, te, op, "cvt.f32.f16 ") == 1 {
+                        if ptxp_nth_reg_kind(ptr, op, te, 0) != 5 or ptxp_nth_reg_kind(ptr, op, te, 1) != 2 {
+                            bad_ta = bad_ta + 1
+                        }
+                    }
+                    if ptxp_match_at(ptr, te, op, "cvt.rn.f16.f32 ") == 1 {
+                        if ptxp_nth_reg_kind(ptr, op, te, 0) != 2 or ptxp_nth_reg_kind(ptr, op, te, 1) != 5 {
+                            bad_ta = bad_ta + 1
+                        }
+                    }
+                    if ptxp_match_at(ptr, te, op, "cvt.rn.s32.f32") == 1 or
+                       ptxp_match_at(ptr, te, op, "cvt.rn.u32.f32") == 1 {
+                        bad_ta = bad_ta + 1
+                    }
+                    if ptxp_match_at(ptr, te, op, "shfl.sync.bfly.b32 ") == 1 {
+                        if ptxp_nth_reg_kind(ptr, op, te, 0) != 3 or ptxp_nth_reg_kind(ptr, op, te, 1) != 3 {
+                            bad_ta = bad_ta + 1
+                        }
+                    }
+                    if ptxp_match_at(ptr, te, op, "mov.u32 ") == 1 and
+                       ptxp_count_needle(ptr + op, te - op, "smem") > 0 {
+                        bad_ta = bad_ta + 1
+                    }
+
+                    let is_mem: u32 =
+                        if ptxp_match_at(ptr, te, op, "ld.global.") == 1 or
+                           ptxp_match_at(ptr, te, op, "ld.volatile.global.") == 1 or
+                           ptxp_match_at(ptr, te, op, "st.global.") == 1 or
+                           ptxp_match_at(ptr, te, op, "st.volatile.global.") == 1 or
+                           ptxp_match_at(ptr, te, op, "ld.shared.") == 1 or
+                           ptxp_match_at(ptr, te, op, "st.shared.") == 1 or
+                           ptxp_match_at(ptr, te, op, "atom.global.") == 1 { 1 } else { 0 }
+                    if is_mem == 1 {
+                        let is_wide_gld: u32 =
+                            if ptxp_match_at(ptr, te, op, "ld.global.u32 ") == 1 or
+                               ptxp_match_at(ptr, te, op, "ld.global.b32 ") == 1 or
+                               ptxp_match_at(ptr, te, op, "ld.global.s32 ") == 1 or
+                               ptxp_match_at(ptr, te, op, "ld.global.v2.") == 1 or
+                               ptxp_match_at(ptr, te, op, "ld.global.v4.") == 1 { 1 } else { 0 }
+                        let lb: u64 = op
+                        loop {
+                            if lb >= te or ptr_read_u8(ptr + lb) == 91 { break }
+                            lb = lb + 1
+                        }
+                        if lb + 1 < te and ptr_read_u8(ptr + lb + 1) == 37 {
+                            let rs: u64 = lb + 1
+                            let re: u64 = rs + 1
+                            loop {
+                                if re >= te or ptxp_is_id(ptr_read_u8(ptr + re)) == 0 { break }
+                                re = re + 1
+                            }
+                            let ak: u32 = ptxp_reg_lookup_kind(ptxp_hash_span(ptr, rs, re))
+                            if ak != 4 { bad_ta = bad_ta + 1 }
+                            if is_wide_gld == 1 and ptxp_is_unaligned_weight_reg(ptr, rs, re) == 1 {
+                                bad_ta = bad_ta + 1
+                            }
+                        }
+                    }
+
+                    if ptxp_match_at(ptr, te, op, "bra ") == 1 {
+                        let ls2: u64 = op + 4
+                        let le2: u64 = ls2
+                        loop {
+                            if le2 >= te or ptxp_is_id(ptr_read_u8(ptr + le2)) == 0 { break }
+                            le2 = le2 + 1
+                        }
+                        if le2 > ls2 and ptxp_lbl_exists(ptxp_hash_span(ptr, ls2, le2)) == 1 {
+                            bra_ok = bra_ok + 1
+                        } else {
+                            bra_bad = bra_bad + 1
+                        }
+                    }
+                }
+            }
+        }
+        pos = if le < fn_e { le + 1 } else { fn_e }
+    }
+    ptxp_val_stats[5] = ptxp_val_stats[5] + used_regs
+    ptxp_val_stats[6] = ptxp_val_stats[6] + undecl_regs
+    ptxp_val_stats[8] = ptxp_val_stats[8] + bra_ok
+    ptxp_val_stats[9] = ptxp_val_stats[9] + bra_bad
+    ptxp_val_stats[10] = ptxp_val_stats[10] + bad_ta + bad_semi
+    let err: u32 = 0
+    if undecl_regs != 0 { err = err | 256 }
+    if bra_bad != 0 { err = err | 512 }
+    if bad_semi != 0 { err = err | 1024 }
+    if bad_ta != 0 { err = err | 2048 }
+    err
+
+// Full strict 2-pass PTX 8.0 (`sm_80`) validator for `ptxp_persistent_decode`.
+// Returns 0 on PASS, non-zero bitmask on FAIL.
+fn ptxp_validate_ptx(ptr: u64, len: u64) cap(io) -> u32 =
+    let z: u32 = 0
+    loop { if z >= 16 { break }; ptxp_val_stats[z] = 0; z = z + 1 }
+    if ptr == 0 or len == 0 { ptxp_val_stats[15] = 1; return 1 }
+    if ptr_read_u8(ptr + len) != 0 { ptxp_val_stats[15] = 1; return 1 }
+    ptxp_val_stats[0] = u32(len)
+
+    let bd: i32 = 0; let pd: i32 = 0; let kd: i32 = 0
+    let bp: u32 = 0
+    let nul_bad: u32 = 0
+    let delim_bad: u32 = 0
+    let fn_s: u64 = 0
+    let errs: u32 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= len { break }
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= len { break }
+            let ch: u8 = ptr_read_u8(ptr + le)
+            if ch == 0 { nul_bad = 1 }
+            if ch == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le { break }
+            let ch: u8 = ptr_read_u8(ptr + t)
+            if ch != 32 and ch != 9 { break }
+            t = t + 1
+        }
+        let is_cmt: u32 = if t + 1 < le and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < le {
+            let c: u64 = t
+            loop {
+                if c >= le { break }
+                let ch: u8 = ptr_read_u8(ptr + c)
+                if ch == 123 {
+                    if bd == 0 { fn_s = if le < len { le + 1 } else { len } }
+                    bd = bd + 1; bp = bp + 1
+                } else if ch == 125 {
+                    bd = bd - 1
+                    if bd < 0 { delim_bad = 1 }
+                    else if bd == 0 and fn_s <= ls {
+                        errs = errs | ptxp_val_func_body(ptr, fn_s, ls)
+                    }
+                } else if ch == 40 { pd = pd + 1 }
+                else if ch == 41 { pd = pd - 1; if pd < 0 { delim_bad = 1 } }
+                else if ch == 91 { kd = kd + 1 }
+                else if ch == 93 { kd = kd - 1; if kd < 0 { delim_bad = 1 } }
+                c = c + 1
+            }
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+    if bd != 0 or pd != 0 or kd != 0 { delim_bad = 1 }
+    if nul_bad != 0 { errs = errs | 1 }
+    if delim_bad != 0 or bp < 3 { errs = errs | 16 }
+
+    let c_ver: u32   = ptxp_count_needle(ptr, len, ".version 8.0")
+    let c_tgt: u32   = ptxp_count_needle(ptr, len, ".target sm_80")
+    let c_addr: u32  = ptxp_count_needle(ptr, len, ".address_size 64")
+    let c_ent: u32   = ptxp_count_needle(ptr, len, ".visible .entry ptxp_persistent_decode(")
+    let c_fn1: u32   = ptxp_count_needle(ptr, len, ".func (.param .f32 f_ret) ptxp_dp4a_dot(")
+    let c_fn2: u32   = ptxp_count_needle(ptr, len, ".func ptxp_quant_q8_1_warp(")
+    let c_dp4a: u32  = ptxp_count_needle(ptr, len, "dp4a.s32.s32 ")
+    let c_shfl: u32  = ptxp_count_needle(ptr, len, "    shfl.sync.bfly.b32 ")
+    let c_bar: u32   = ptxp_count_needle(ptr, len, "    bar.sync 0;")
+    let c_atom: u32  = ptxp_count_needle(ptr, len, "    atom.global.add.u32 ")
+    let c_fnc: u32   = ptxp_count_needle(ptr, len, "    fence.acq_rel.gpu;")
+    let c_ldv: u32   = ptxp_count_needle(ptr, len, "    ld.volatile.global.u32 ")
+    let c_stv: u32   = ptxp_count_needle(ptr, len, "    st.volatile.global.u32 ")
+    let c_ex2: u32   = ptxp_count_needle(ptr, len, "    ex2.approx.f32 ")
+    let c_call: u32  = ptxp_count_needle(ptr, len, "call.uni (fret), ptxp_dp4a_dot,")
+
+    ptxp_val_stats[1]  = c_ent
+    ptxp_val_stats[2]  = c_fn1 + c_fn2
+    ptxp_val_stats[3]  = bp
+    ptxp_val_stats[11] = c_dp4a
+    ptxp_val_stats[12] = c_shfl
+    ptxp_val_stats[13] = c_bar
+    ptxp_val_stats[14] = c_atom
+
+    if c_ver != 1 { errs = errs | 2 }
+    if c_tgt != 1 { errs = errs | 4 }
+    if c_addr != 1 { errs = errs | 8 }
+    if c_ent != 1 or c_fn1 != 1 or c_fn2 != 1 or c_call < 6 { errs = errs | 32 }
+    if c_dp4a < 19 or c_shfl < 30 or c_bar < 37 or c_ex2 < 3 { errs = errs | 64 }
+    if c_atom != PTXP_STATIC_BAR_SITES or c_stv != PTXP_STATIC_BAR_SITES or
+       c_ldv < PTXP_STATIC_BAR_SITES + 1 or c_fnc < PTXP_STATIC_BAR_SITES * 3 {
+        errs = errs | 128
+    }
+
+    ptxp_val_stats[15] = errs
+    errs

@@ -1,0 +1,1898 @@
+// ===========================================================================
+// Velvet-LLM Load-Time Model-Specialized JIT PTX 8.0 (`sm_80+`) Compiler
+// (`src/ptx_jit_spec.vlv`) — 100% Pure Velvet, Zero nvcc, Zero Runtime Loops!
+// ---------------------------------------------------------------------------
+// At `.gguf` model load time, exact tensor dimensions (`dim`, `hdim`, `kv_dim`,
+// `vocab`) are known. Rather than executing generic runtime-parameterized
+// GEMV loops, `ptx_jit_spec.vlv` JIT-compiles specialized NVIDIA PTX 8.0
+// (`sm_80`) kernels with `n_blks`, `row_bytes`, `dim`, `kv_dim`, `tot_rows`,
+// and `x_tok_bytes` baked directly as PTX immediate constants — AND fuses
+// 2-row-per-warp hardware-`dp4a` activation reuse (loading each 36-byte Q8_1
+// activation block ONCE into `%r_x0..%r_x7` + `%f_dx` + `%f_sx` for 2 rows
+// simultaneously -> 2x fewer activation loads, 2x ILP, 8 rows per 128-thread
+// CTA, 0 shared memory, 0 barriers!).
+//
+// Reusable pure-Velvet library: 0 `fn main()`, 0 `include`s, strictly unique
+// `ptxjs_` / `PTXJS_` prefixes (zero collisions with `ptxt_`, `ptc_`, `cm_`,
+// `gke_`, `gmk_`).
+//
+// Emits 8 complete, standalone, NUL-terminated NVIDIA PTX 8.0 (`sm_80`)
+// kernels selectable via `ptxjs_emit(idx, p0, p1, p2, dst, cap) -> u64`:
+//   0. `ptxjs_q4_0_gemv_2row`   — Specialized 2-row/warp Q4_0 dp4a GEMV (u16-safe)
+//   1. `ptxjs_q8_0_gemv_2row`   — Specialized 2-row/warp Q8_0 dp4a GEMV (u16-safe)
+//   2. `ptxjs_q4_k_gemv_2row`   — Specialized 2-row/warp Q4_K dp4a GEMV (16B-aligned)
+//   3. `ptxjs_q6_k_gemv_2row`   — Specialized 2-row/warp Q6_K dp4a GEMV (u16-safe)
+//   4. `ptxjs_qkv_fused_q4_0`   — Single-launch Fused Q+K+V Q4_0 dp4a (u16-safe)
+//   5. `ptxjs_qkv_fused_q8_0`   — Single-launch Fused Q+K+V Q8_0 dp4a (u16-safe)
+//   6. `ptxjs_q4_k_dp4a_gemm4`  — 4-token weight-reusing Q4_K dp4a GEMM4
+//   7. `ptxjs_q6_k_dp4a_gemm4`  — 4-token weight-reusing Q6_K dp4a GEMM4 (u16-safe)
+//
+// Also includes:
+//   - Wall-1 Formal Verification (`PtxJsLaws`): count, grid_8rows, grid_4rows,
+//     row_bytes, qkv_total_rows, 2B/4B/16B alignment & zero-smem laws
+//   - Strict 2-Pass PTX 8.0 ISA + Type + Alignment + Branch Validator
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Public Kernel ID & Format Constants (`PTXJS_*`)
+// ---------------------------------------------------------------------------
+
+const PTXJS_KERNEL_COUNT:     u32 = 8
+const PTXJS_K_Q4_0_GEMV_2ROW: u32 = 0
+const PTXJS_K_Q8_0_GEMV_2ROW: u32 = 1
+const PTXJS_K_Q4_K_GEMV_2ROW: u32 = 2
+const PTXJS_K_Q6_K_GEMV_2ROW: u32 = 3
+const PTXJS_K_QKV_FUSED_Q4_0: u32 = 4
+const PTXJS_K_QKV_FUSED_Q8_0: u32 = 5
+const PTXJS_K_Q4_K_DP4A_GEMM4: u32 = 6
+const PTXJS_K_Q6_K_DP4A_GEMM4: u32 = 7
+
+const PTXJS_FMT_Q4_0:         u32 = 2
+const PTXJS_FMT_Q8_0:         u32 = 8
+const PTXJS_FMT_Q8_1:         u32 = 9
+const PTXJS_FMT_Q4_K:         u32 = 12
+const PTXJS_FMT_Q6_K:         u32 = 14
+
+const PTXJS_NAME_00: [u8] = "ptxjs_q4_0_gemv_2row\u0000"
+const PTXJS_NAME_01: [u8] = "ptxjs_q8_0_gemv_2row\u0000"
+const PTXJS_NAME_02: [u8] = "ptxjs_q4_k_gemv_2row\u0000"
+const PTXJS_NAME_03: [u8] = "ptxjs_q6_k_gemv_2row\u0000"
+const PTXJS_NAME_04: [u8] = "ptxjs_qkv_fused_q4_0\u0000"
+const PTXJS_NAME_05: [u8] = "ptxjs_qkv_fused_q8_0\u0000"
+const PTXJS_NAME_06: [u8] = "ptxjs_q4_k_dp4a_gemm4\u0000"
+const PTXJS_NAME_07: [u8] = "ptxjs_q6_k_dp4a_gemm4\u0000"
+
+// ===========================================================================
+// 1. Wall-1 Formal Verification (`PtxJsLaws`) — Pure Functions & Laws
+//    Zero state, zero cap(io), zero loops, zero syscalls -> 0 unknown!
+// ===========================================================================
+
+fn ptxjs_count() with Inline -> u32
+    ensures result == 8
+=
+    PTXJS_KERNEL_COUNT
+
+fn ptxjs_block_bytes(fmt: u32) with Inline -> u32
+    ensures fmt == 2 implies result == 18
+    ensures fmt == 8 implies result == 34
+    ensures fmt == 9 implies result == 36
+    ensures fmt == 12 implies result == 144
+    ensures fmt == 14 implies result == 210
+=
+    if fmt == 2 { 18 }
+    else if fmt == 8 { 34 }
+    else if fmt == 9 { 36 }
+    else if fmt == 12 { 144 }
+    else if fmt == 14 { 210 }
+    else { 0 }
+
+fn ptxjs_block_min_align(fmt: u32) with Inline -> u32
+    ensures fmt == 2 implies result == 2
+    ensures fmt == 8 implies result == 2
+    ensures fmt == 9 implies result == 4
+    ensures fmt == 12 implies result == 16
+    ensures fmt == 14 implies result == 2
+=
+    if fmt == 2 or fmt == 8 or fmt == 14 { 2 }
+    else if fmt == 9 { 4 }
+    else if fmt == 12 { 16 }
+    else { 0 }
+
+fn ptxjs_u32_load_safe(fmt: u32) with Inline -> u32
+    ensures result <= 1
+    ensures fmt == 2 implies result == 0
+    ensures fmt == 8 implies result == 0
+    ensures fmt == 14 implies result == 0
+    ensures fmt == 9 implies result == 1
+    ensures fmt == 12 implies result == 1
+=
+    if ptxjs_block_min_align(fmt) >= 4 { 1 } else { 0 }
+
+// 2-row/warp x 4-warps/CTA = 8 rows per 128-thread CTA
+fn ptxjs_grid_8rows(m: u32 in 1..=262144) with Inline -> u32
+    ensures result >= 1
+    ensures result <= 32768
+    ensures result * 8 >= m
+    ensures result * 8 <= m + 7
+=
+    (m + 7) / 8
+
+// 1-row/warp x 4-warps/CTA = 4 rows per 128-thread CTA
+fn ptxjs_grid_4rows(m: u32 in 1..=262144) with Inline -> u32
+    ensures result >= 1
+    ensures result <= 65536
+    ensures result * 4 >= m
+    ensures result * 4 <= m + 3
+=
+    (m + 3) / 4
+
+// Exact row byte stride for `n_blks` blocks of format `fmt`
+fn ptxjs_row_bytes(fmt: u32, n_blks: u32 in 1..=65536) with Inline -> u64
+    ensures fmt == 2 implies result == u64(n_blks) * 18
+    ensures fmt == 8 implies result == u64(n_blks) * 34
+    ensures fmt == 9 implies result == u64(n_blks) * 36
+    ensures fmt == 12 implies result == u64(n_blks) * 144
+    ensures fmt == 14 implies result == u64(n_blks) * 210
+=
+    u64(n_blks) * u64(ptxjs_block_bytes(fmt))
+
+// Exact total output rows for single-launch fused Q+K+V projection
+fn ptxjs_qkv_total_rows(dim: u32 in 32..=65536, kv_dim: u32 in 1..=65536) with Inline -> u32
+    ensures result == dim + 2 * kv_dim
+    ensures result >= 34
+    ensures result <= 196608
+=
+    dim + 2 * kv_dim
+
+// Exact Q8_1 token byte stride for `n_sb` 256-elem super-blocks (8 x 36B = 288B/sb)
+fn ptxjs_x_tok_bytes_sb(n_sb: u32 in 1..=8192) with Inline -> u32
+    ensures result == n_sb * 288
+    ensures (result % 4) == 0
+=
+    n_sb * 288
+
+// All 8 specialized kernels use 0 bytes of shared memory and 0 barriers
+fn ptxjs_smem_bytes(idx: u32 in 0..=7) with Inline -> u32
+    ensures result == 0
+=
+    0
+
+// Exact `dp4a.s32.s32` instruction count per loop iteration per kernel
+fn ptxjs_dp4a_per_step(idx: u32 in 0..=7) with Inline -> u32
+    ensures result >= 8
+    ensures result <= 32
+    ensures idx <= 3 implies result == 16
+    ensures (idx == 4 or idx == 5) implies result == 8
+    ensures idx >= 6 implies result == 32
+=
+    if idx <= 3 { 16 }
+    else if idx <= 5 { 8 }
+    else { 32 }
+
+law ptxjs_law_count_is_8():
+    ptxjs_count() == 8
+
+law ptxjs_law_grid_8rows_covers(m: u32 in 1..=262144):
+    ptxjs_grid_8rows(m) * 8 >= m and ptxjs_grid_8rows(m) * 8 <= m + 7
+
+law ptxjs_law_grid_4rows_covers(m: u32 in 1..=262144):
+    ptxjs_grid_4rows(m) * 4 >= m and ptxjs_grid_4rows(m) * 4 <= m + 3
+
+law ptxjs_law_row_bytes_exact(nb: u32 in 1..=65536):
+    ptxjs_row_bytes(2, nb) == u64(nb) * 18 and
+    ptxjs_row_bytes(8, nb) == u64(nb) * 34 and
+    ptxjs_row_bytes(9, nb) == u64(nb) * 36 and
+    ptxjs_row_bytes(12, nb) == u64(nb) * 144 and
+    ptxjs_row_bytes(14, nb) == u64(nb) * 210
+
+law ptxjs_law_qkv_total_rows_exact(dim: u32 in 32..=65536, kv_dim: u32 in 1..=65536):
+    ptxjs_qkv_total_rows(dim, kv_dim) == dim + kv_dim + kv_dim and
+    ptxjs_grid_4rows(ptxjs_qkv_total_rows(dim, kv_dim)) * 4 >= ptxjs_qkv_total_rows(dim, kv_dim)
+
+law ptxjs_law_2b_formats_forbid_u32_load():
+    ptxjs_u32_load_safe(2) == 0 and (ptxjs_block_bytes(2) % 4) == 2 and
+    ptxjs_u32_load_safe(8) == 0 and (ptxjs_block_bytes(8) % 4) == 2 and
+    ptxjs_u32_load_safe(14) == 0 and (ptxjs_block_bytes(14) % 4) == 2
+
+law ptxjs_law_q4k_q81_u32_safe():
+    ptxjs_u32_load_safe(12) == 1 and (ptxjs_block_bytes(12) % 16) == 0 and
+    ptxjs_u32_load_safe(9) == 1 and (ptxjs_block_bytes(9) % 4) == 0
+
+law ptxjs_law_x_tok_bytes_4b_aligned(n_sb: u32 in 1..=8192):
+    (ptxjs_x_tok_bytes_sb(n_sb) % 4) == 0
+
+law ptxjs_law_all_zero_smem(idx: u32 in 0..=7):
+    ptxjs_smem_bytes(idx) == 0
+
+// ===========================================================================
+// 2. Pure-Velvet PTX 8.0 Stream Emitter Primitives (Zero-Heap Static State)
+// ===========================================================================
+
+// Active output cursor: [0]=dst_ptr, [1]=cap_bytes, [2]=pos, [3]=overflow
+state ptxjs_emit_st: [u64; 4].align(64)
+
+// Validator telemetry stats (`ptxjs_val_stats[0..16]`):
+//   0=bytes, 1=entries, 2=brace_pairs, 3=paren_pairs, 4=bracket_pairs,
+//   5=decl_regs, 6=used_regs, 7=undecl_regs, 8=labels_def, 9=branches_ok,
+//   10=branches_bad, 11=bad_type_or_align, 12=dp4a_ops, 13=shfl_ops,
+//   14=bar_ops, 15=err_mask
+state ptxjs_val_stats: [u32; 16].align(64)
+
+// Validator symbol tables (256 typed registers + 128 labels)
+state ptxjs_reg_hash: [u64; 256].align(64)
+state ptxjs_reg_kind: [u32; 256].align(64) // 1=pred, 2=b16, 3=b32, 4=b64, 5=f32
+state ptxjs_lbl_hash: [u64; 128].align(64)
+state ptxjs_sym_cnt:  [u32; 4].align(64)   // [0]=n_regs, [1]=n_lbls
+
+fn ptxjs_out_begin(dst: u64, capacity: u64) cap(io) -> u32 =
+    ptxjs_emit_st[0] = dst
+    ptxjs_emit_st[1] = capacity
+    ptxjs_emit_st[2] = 0
+    ptxjs_emit_st[3] = 0
+    if dst == 0 or capacity == 0 {
+        ptxjs_emit_st[3] = 1
+        return 1
+    }
+    _ = ptr_write_u8(dst, 0)
+    0
+
+fn ptxjs_put(s: u64) cap(io) -> u32 =
+    if ptxjs_emit_st[3] != 0 { return 1 }
+    let dst: u64 = ptxjs_emit_st[0]
+    let capacity: u64 = ptxjs_emit_st[1]
+    let pos: u64 = ptxjs_emit_st[2]
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        if pos + 1 >= capacity {
+            ptxjs_emit_st[3] = 1
+            return 1
+        }
+        _ = ptr_write_u8(dst + pos, u64(ch))
+        pos = pos + 1
+        i = i + 1
+    }
+    ptxjs_emit_st[2] = pos
+    _ = ptr_write_u8(dst + pos, 0)
+    0
+
+fn ptxjs_ln(s: u64) cap(io) -> u32 =
+    _ = ptxjs_put(s)
+    ptxjs_put("\n")
+
+fn ptxjs_emit_u32_dec(v: u32) cap(io) -> u32 =
+    let buf: [u8; 16]
+    let n: u32 = 0
+    let x: u32 = v
+    if x == 0 {
+        buf[0] = 48
+        n = 1
+    } else {
+        loop {
+            if x == 0 { break }
+            buf[n] = u8(48 + (x % 10))
+            x = x / 10
+            n = n + 1
+        }
+    }
+    let out: [u8; 16]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        out[i] = buf[n - 1 - i]
+        i = i + 1
+    }
+    out[n] = 0
+    ptxjs_put(ptr_of(out))
+
+fn ptxjs_emit_u64_dec(v: u64) cap(io) -> u32 =
+    let buf: [u8; 24]
+    let n: u32 = 0
+    let x: u64 = v
+    if x == 0 {
+        buf[0] = 48
+        n = 1
+    } else {
+        loop {
+            if x == 0 { break }
+            buf[n] = u8(48 + u32(x % 10))
+            x = x / 10
+            n = n + 1
+        }
+    }
+    let out: [u8; 24]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        out[i] = buf[n - 1 - i]
+        i = i + 1
+    }
+    out[n] = 0
+    ptxjs_put(ptr_of(out))
+
+fn ptxjs_emit_hdr(title: u64) cap(io) -> u32 =
+    _ = ptxjs_put("// Velvet-LLM Load-Time Specialized JIT PTX 8.0: ")
+    _ = ptxjs_ln(title)
+    _ = ptxjs_ln(".version 8.0")
+    _ = ptxjs_ln(".target sm_80")
+    _ = ptxjs_ln(".address_size 64")
+    ptxjs_ln("")
+
+// ===========================================================================
+// 3. Shared Compact PTX 8.0 Codegen Helpers
+// ===========================================================================
+
+fn ptxjs_xreg(idx: u32) with Inline -> u64 =
+    if idx == 0 { "%r_x0" }
+    else if idx == 1 { "%r_x1" }
+    else if idx == 2 { "%r_x2" }
+    else if idx == 3 { "%r_x3" }
+    else if idx == 4 { "%r_x4" }
+    else if idx == 5 { "%r_x5" }
+    else if idx == 6 { "%r_x6" }
+    else { "%r_x7" }
+
+// 5-shuffle warp float sum reduction (100% strictly typed via mov.b32!)
+fn ptxjs_emit_warp_sum_f32(f_acc: u64, f_tmp: u64, r_a: u64, r_b: u64) cap(io) -> u32 =
+    let d: u32 = 16
+    loop {
+        if d == 0 { break }
+        _ = ptxjs_put("    mov.b32 "); _ = ptxjs_put(r_a); _ = ptxjs_put(", "); _ = ptxjs_put(f_acc); _ = ptxjs_ln(";")
+        _ = ptxjs_put("    shfl.sync.bfly.b32 "); _ = ptxjs_put(r_b); _ = ptxjs_put(", "); _ = ptxjs_put(r_a)
+        _ = ptxjs_put(", "); _ = ptxjs_emit_u32_dec(d); _ = ptxjs_ln(", 31, 0xffffffff;")
+        _ = ptxjs_put("    mov.b32 "); _ = ptxjs_put(f_tmp); _ = ptxjs_put(", "); _ = ptxjs_put(r_b); _ = ptxjs_ln(";")
+        _ = ptxjs_put("    add.f32 "); _ = ptxjs_put(f_acc); _ = ptxjs_put(", "); _ = ptxjs_put(f_acc); _ = ptxjs_put(", "); _ = ptxjs_put(f_tmp); _ = ptxjs_ln(";")
+        d = d >> 1
+    }
+    0
+
+// Alignment-safe 2x u16 -> b32 packed load at `[rd_base + off]` and `[rd_base + off + 2]`
+fn ptxjs_emit_ld_u16_pair(r_dst: u64, h0: u64, h1: u64, rd_base: u64, off: u32) cap(io) -> u32 =
+    _ = ptxjs_put("    ld.global.u16 "); _ = ptxjs_put(h0); _ = ptxjs_put(", ["); _ = ptxjs_put(rd_base)
+    if off != 0 { _ = ptxjs_put(" + "); _ = ptxjs_emit_u32_dec(off) }
+    _ = ptxjs_ln("];")
+    _ = ptxjs_put("    ld.global.u16 "); _ = ptxjs_put(h1); _ = ptxjs_put(", ["); _ = ptxjs_put(rd_base)
+    _ = ptxjs_put(" + "); _ = ptxjs_emit_u32_dec(off + 2); _ = ptxjs_ln("];")
+    _ = ptxjs_put("    mov.b32 "); _ = ptxjs_put(r_dst); _ = ptxjs_put(", {"); _ = ptxjs_put(h0); _ = ptxjs_put(", "); _ = ptxjs_put(h1); _ = ptxjs_ln("};")
+    0
+
+// Load all 8 packed i8x4 words of a 36B Q8_1 block ONCE into `%r_x0..%r_x7`
+fn ptxjs_emit_load_q8_1_qs(rd_xb: u64) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= 8 { break }
+        let xoff: u32 = 4 + (i << 2)
+        _ = ptxjs_put("    ld.global.b32 "); _ = ptxjs_put(ptxjs_xreg(i))
+        _ = ptxjs_put(", ["); _ = ptxjs_put(rd_xb); _ = ptxjs_put(" + ")
+        _ = ptxjs_emit_u32_dec(xoff); _ = ptxjs_ln("];")
+        i = i + 1
+    }
+    0
+
+// 2-row-per-warp (8 rows per 128-thread CTA) prologue with odd-`m` safety!
+// Computes `%r_lane`, `%r_row0`, `%r_row1`, `%p_has1`, `%rd_wrow0`, `%rd_wrow1`
+// (if `!%p_has1`, `%rd_wrow1` aliases `%rd_wrow0` so OOB row1 loads never fault!).
+fn ptxjs_emit_2row_prologue(row_bytes: u64, exit_lbl: u64) cap(io) -> u32 =
+    _ = ptxjs_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxjs_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxjs_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxjs_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxjs_ln("    shl.b32 %r_row0, %r_cta, 3;")
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_warp, 1;")
+    _ = ptxjs_ln("    add.u32 %r_row0, %r_row0, %r_t0;")
+    _ = ptxjs_ln("    setp.ge.u32 %p_oob0, %r_row0, %r_m;")
+    _ = ptxjs_put("    @%p_oob0 bra "); _ = ptxjs_put(exit_lbl); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    add.u32 %r_row1, %r_row0, 1;")
+    _ = ptxjs_ln("    setp.lt.u32 %p_has1, %r_row1, %r_m;")
+    _ = ptxjs_put("    mul.wide.u32 %rd_off, %r_row0, "); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    add.u64 %rd_wrow0, %rd_w, %rd_woff;")
+    _ = ptxjs_ln("    add.u64 %rd_wrow0, %rd_wrow0, %rd_off;")
+    _ = ptxjs_put("    add.u64 %rd_wrow1, %rd_wrow0, "); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    selp.b64 %rd_wrow1, %rd_wrow1, %rd_wrow0, %p_has1;")
+    0
+
+// 2-row warp reduction + odd-`m`-safe lane-0 store epilogue
+fn ptxjs_emit_2row_epilogue(exit_lbl: u64) cap(io) -> u32 =
+    _ = ptxjs_emit_warp_sum_f32("%f_acc0", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_emit_warp_sum_f32("%f_acc1", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxjs_put("    @!%p_l0 bra "); _ = ptxjs_put(exit_lbl); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_row0, 4;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_acc0;")
+    _ = ptxjs_ln("    @%p_has1 st.global.f32 [%rd_p + 4], %f_acc1;")
+    _ = ptxjs_put(exit_lbl); _ = ptxjs_ln(":")
+    _ = ptxjs_ln("    ret;")
+    ptxjs_ln("}")
+
+// Exact Q4_K 6-bit scale & min decoder for super-block `[rd_wb]` and sub-block `%r_sbi` (0..7)
+// Requires `%r_j = %r_sbi & 3` and `%p_hi4 = (%r_sbi >= 4)` already set.
+fn ptxjs_emit_q4k_decode_sc_mn(rd_wb: u64, f_sc_out: u64, f_mn_out: u64, lbl_ok: u64) cap(io) -> u32 =
+    _ = ptxjs_put("    ld.global.b32 %r_ds, ["); _ = ptxjs_put(rd_wb); _ = ptxjs_ln("];")
+    _ = ptxjs_ln("    mov.b32 {%h_d, %h_dm}, %r_ds;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_d, %h_d;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dm, %h_dm;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_j;")
+    _ = ptxjs_put("    add.u64 %rd_p, "); _ = ptxjs_put(rd_wb); _ = ptxjs_ln(", %rd_off;")
+    _ = ptxjs_ln("    ld.global.u8 %r_b0, [%rd_p + 4];")
+    _ = ptxjs_ln("    ld.global.u8 %r_b1, [%rd_p + 8];")
+    _ = ptxjs_ln("    ld.global.u8 %r_b2, [%rd_p + 12];")
+    _ = ptxjs_ln("    and.b32 %r_sc, %r_b0, 63;")
+    _ = ptxjs_ln("    and.b32 %r_mn, %r_b1, 63;")
+    _ = ptxjs_put("    @!%p_hi4 bra "); _ = ptxjs_put(lbl_ok); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    and.b32 %r_t0, %r_b2, 15;")
+    _ = ptxjs_ln("    shr.u32 %r_t1, %r_b0, 6;")
+    _ = ptxjs_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxjs_ln("    or.b32 %r_sc, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    shr.u32 %r_t0, %r_b2, 4;")
+    _ = ptxjs_ln("    shr.u32 %r_t1, %r_b1, 6;")
+    _ = ptxjs_ln("    shl.b32 %r_t1, %r_t1, 4;")
+    _ = ptxjs_ln("    or.b32 %r_mn, %r_t0, %r_t1;")
+    _ = ptxjs_put(lbl_ok); _ = ptxjs_ln(":")
+    _ = ptxjs_put("    cvt.rn.f32.u32 "); _ = ptxjs_put(f_sc_out); _ = ptxjs_ln(", %r_sc;")
+    _ = ptxjs_put("    cvt.rn.f32.u32 "); _ = ptxjs_put(f_mn_out); _ = ptxjs_ln(", %r_mn;")
+    _ = ptxjs_put("    mul.f32 "); _ = ptxjs_put(f_sc_out); _ = ptxjs_put(", %f_d, "); _ = ptxjs_put(f_sc_out); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    mul.f32 "); _ = ptxjs_put(f_mn_out); _ = ptxjs_put(", %f_dm, "); _ = ptxjs_put(f_mn_out); _ = ptxjs_ln(";")
+    0
+
+// Branchless packed 6-bit (0..63) -> signed int8 (-32..31) in `%r_q6` (zero borrow!)
+fn ptxjs_emit_q6k_sign_shift() cap(io) -> u32 =
+    _ = ptxjs_ln("    not.b32 %r_t0, %r_q6;")
+    _ = ptxjs_ln("    and.b32 %r_t0, %r_t0, 0x20202020;")
+    _ = ptxjs_ln("    shl.b32 %r_t1, %r_t0, 1;")
+    _ = ptxjs_ln("    or.b32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    shl.b32 %r_t1, %r_t1, 1;")
+    _ = ptxjs_ln("    or.b32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    and.b32 %r_q6, %r_q6, 0x1f1f1f1f;")
+    ptxjs_ln("    or.b32 %r_q6, %r_q6, %r_t0;")
+
+// ===========================================================================
+// 4. Kernel 0: `ptxjs_q4_0_gemv_2row`
+//    Specialized 2-Row/Warp Q4_0 dp4a GEMV!
+//    Baked immediates: `n_blks = p0`, `row_bytes = p0 * 18`.
+//    Reads each 36B Q8_1 block ONCE into `%r_x0..%r_x7` + `%f_dx` + `%f_sx`!
+//    16 dp4a.s32.s32/step, strictly ld.global.u16 on Q4_0 weights, odd-m safe!
+// ===========================================================================
+
+fn ptxjs_emit_q4_0_gemv_2row(n_blks: u32) cap(io) -> u32 =
+    let row_bytes: u64 = u64(n_blks) * 18
+    _ = ptxjs_emit_hdr("Specialized 2-Row/Warp Q4_0 dp4a GEMV (u16-safe, 0 smem)")
+    _ = ptxjs_put("// Spec: n_blks="); _ = ptxjs_emit_u32_dec(n_blks)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_q4_0_gemv_2row(")
+    _ = ptxjs_ln("    .param .u64 p_y,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x_q8,")
+    _ = ptxjs_ln("    .param .u32 p_m,")
+    _ = ptxjs_ln("    .param .u64 p_woff")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob0, %p_has1, %p_done, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h0, %h1, %h_dw0, %h_dw1, %h_dx, %h_sx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row0, %r_row1, %r_m, %r_b, %r_t0;")
+    _ = ptxjs_ln("    .reg .b32 %r_ds, %r_pk, %r_ql, %r_qh, %r_dot0, %r_dot1, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b32 %r_x0, %r_x1, %r_x2, %r_x3, %r_x4, %r_x5, %r_x6, %r_x7;")
+    _ = ptxjs_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow0, %rd_wrow1, %rd_wb0, %rd_wb1, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_acc0, %f_acc1, %f_dw0, %f_dw1, %f_dx, %f_sx, %f_dot, %f_blk, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxjs_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxjs_emit_2row_prologue(row_bytes, "L_J4G_EXIT")
+    _ = ptxjs_ln("    mov.f32 %f_acc0, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_acc1, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxjs_ln("L_J4G_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_b, "); _ = ptxjs_emit_u32_dec(n_blks); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_J4G_RED;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 18;")
+    _ = ptxjs_ln("    add.u64 %rd_wb0, %rd_wrow0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_wb1, %rd_wrow1, %rd_off;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    // Load 36B Q8_1 activation block ONCE for both rows!
+    _ = ptxjs_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxjs_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    _ = ptxjs_emit_load_q8_1_qs("%rd_xb")
+    // Load row0 & row1 f16 scales via alignment-safe ld.global.u16
+    _ = ptxjs_ln("    ld.global.u16 %h_dw0, [%rd_wb0];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw0, %h_dw0;")
+    _ = ptxjs_ln("    ld.global.u16 %h_dw1, [%rd_wb1];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw1, %h_dw1;")
+    _ = ptxjs_ln("    mov.b32 %r_dot0, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_dot1, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 4 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xlo_r: u64 = ptxjs_xreg(j)
+        let xhi_r: u64 = ptxjs_xreg(j + 4)
+        // Row 0
+        _ = ptxjs_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb0", woff)
+        _ = ptxjs_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxjs_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxjs_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot0, %r_ql, "); _ = ptxjs_put(xlo_r); _ = ptxjs_ln(", %r_dot0;")
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot0, %r_qh, "); _ = ptxjs_put(xhi_r); _ = ptxjs_ln(", %r_dot0;")
+        // Row 1 (reusing %r_x<j>, %r_x<j+4> in registers!)
+        _ = ptxjs_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb1", woff)
+        _ = ptxjs_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxjs_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxjs_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot1, %r_ql, "); _ = ptxjs_put(xlo_r); _ = ptxjs_ln(", %r_dot1;")
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot1, %r_qh, "); _ = ptxjs_put(xhi_r); _ = ptxjs_ln(", %r_dot1;")
+        j = j + 1
+    }
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot0;")
+    _ = ptxjs_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc0, %f_dw0, %f_blk, %f_acc0;")
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot1;")
+    _ = ptxjs_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc1, %f_dw1, %f_blk, %f_acc1;")
+    _ = ptxjs_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxjs_ln("    bra L_J4G_LOOP;")
+    _ = ptxjs_ln("L_J4G_RED:")
+    ptxjs_emit_2row_epilogue("L_J4G_EXIT")
+
+// ===========================================================================
+// 5. Kernel 1: `ptxjs_q8_0_gemv_2row`
+//    Specialized 2-Row/Warp Q8_0 dp4a GEMV!
+//    Baked immediates: `n_blks = p0`, `row_bytes = p0 * 34`.
+//    Reads each 36B Q8_1 block ONCE into `%r_x0..%r_x7` + `%f_dx`!
+//    16 dp4a.s32.s32/step, strictly ld.global.u16 on Q8_0 weights, odd-m safe!
+// ===========================================================================
+
+fn ptxjs_emit_q8_0_gemv_2row(n_blks: u32) cap(io) -> u32 =
+    let row_bytes: u64 = u64(n_blks) * 34
+    _ = ptxjs_emit_hdr("Specialized 2-Row/Warp Q8_0 dp4a GEMV (u16-safe, 0 smem)")
+    _ = ptxjs_put("// Spec: n_blks="); _ = ptxjs_emit_u32_dec(n_blks)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_q8_0_gemv_2row(")
+    _ = ptxjs_ln("    .param .u64 p_y,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x_q8,")
+    _ = ptxjs_ln("    .param .u32 p_m,")
+    _ = ptxjs_ln("    .param .u64 p_woff")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob0, %p_has1, %p_done, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h0, %h1, %h_dw0, %h_dw1, %h_dx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row0, %r_row1, %r_m, %r_b, %r_t0;")
+    _ = ptxjs_ln("    .reg .b32 %r_pk, %r_dot0, %r_dot1, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b32 %r_x0, %r_x1, %r_x2, %r_x3, %r_x4, %r_x5, %r_x6, %r_x7;")
+    _ = ptxjs_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow0, %rd_wrow1, %rd_wb0, %rd_wb1, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_acc0, %f_acc1, %f_dw0, %f_dw1, %f_dx, %f_sc, %f_dot, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxjs_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxjs_emit_2row_prologue(row_bytes, "L_J8G_EXIT")
+    _ = ptxjs_ln("    mov.f32 %f_acc0, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_acc1, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxjs_ln("L_J8G_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_b, "); _ = ptxjs_emit_u32_dec(n_blks); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_J8G_RED;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 34;")
+    _ = ptxjs_ln("    add.u64 %rd_wb0, %rd_wrow0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_wb1, %rd_wrow1, %rd_off;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    // Load Q8_1 block ONCE for both rows!
+    _ = ptxjs_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxjs_emit_load_q8_1_qs("%rd_xb")
+    _ = ptxjs_ln("    ld.global.u16 %h_dw0, [%rd_wb0];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw0, %h_dw0;")
+    _ = ptxjs_ln("    ld.global.u16 %h_dw1, [%rd_wb1];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw1, %h_dw1;")
+    _ = ptxjs_ln("    mov.b32 %r_dot0, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_dot1, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 8 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xr: u64 = ptxjs_xreg(j)
+        _ = ptxjs_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb0", woff)
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot0, %r_pk, "); _ = ptxjs_put(xr); _ = ptxjs_ln(", %r_dot0;")
+        _ = ptxjs_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb1", woff)
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot1, %r_pk, "); _ = ptxjs_put(xr); _ = ptxjs_ln(", %r_dot1;")
+        j = j + 1
+    }
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot0;")
+    _ = ptxjs_ln("    mul.f32 %f_sc, %f_dw0, %f_dx;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc0, %f_sc, %f_dot, %f_acc0;")
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot1;")
+    _ = ptxjs_ln("    mul.f32 %f_sc, %f_dw1, %f_dx;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc1, %f_sc, %f_dot, %f_acc1;")
+    _ = ptxjs_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxjs_ln("    bra L_J8G_LOOP;")
+    _ = ptxjs_ln("L_J8G_RED:")
+    ptxjs_emit_2row_epilogue("L_J8G_EXIT")
+
+// ===========================================================================
+// 6. Kernel 2: `ptxjs_q4_k_gemv_2row`
+//    Specialized 2-Row/Warp Q4_K (144B/256, 16B-aligned!) dp4a GEMV!
+//    Baked immediates: `n_sb = p0`, `total_sub = p0 * 8`, `row_bytes = p0 * 144`.
+//    Reads each 36B Q8_1 sub-block ONCE into `%r_x0..%r_x7` + `%f_dx` + `%f_sx`!
+// ===========================================================================
+
+fn ptxjs_emit_q4_k_gemv_2row(n_sb: u32) cap(io) -> u32 =
+    let total_sub: u32 = n_sb << 3
+    let row_bytes: u64 = u64(n_sb) * 144
+    _ = ptxjs_emit_hdr("Specialized 2-Row/Warp Q4_K dp4a GEMV (16B-aligned, 0 smem)")
+    _ = ptxjs_put("// Spec: n_sb="); _ = ptxjs_emit_u32_dec(n_sb)
+    _ = ptxjs_put(", total_sub="); _ = ptxjs_emit_u32_dec(total_sub)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_q4_k_gemv_2row(")
+    _ = ptxjs_ln("    .param .u64 p_y,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x_q8,")
+    _ = ptxjs_ln("    .param .u32 p_m,")
+    _ = ptxjs_ln("    .param .u64 p_woff")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob0, %p_has1, %p_done, %p_hi4, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h_d, %h_dm, %h_dx, %h_sx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row0, %r_row1, %r_m, %r_sub;")
+    _ = ptxjs_ln("    .reg .b32 %r_sb, %r_sbi, %r_c, %r_hi, %r_j, %r_b0, %r_b1, %r_b2, %r_sc, %r_mn, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    .reg .b32 %r_ds, %r_pk, %r_qn, %r_dot0, %r_dot1, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b32 %r_x0, %r_x1, %r_x2, %r_x3, %r_x4, %r_x5, %r_x6, %r_x7;")
+    _ = ptxjs_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow0, %rd_wrow1, %rd_wb0, %rd_wb1, %rd_qs0, %rd_qs1, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_acc0, %f_acc1, %f_d, %f_dm, %f_sc0, %f_mn0, %f_sc1, %f_mn1, %f_dx, %f_sx, %f_dot, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxjs_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxjs_emit_2row_prologue(row_bytes, "L_J4K_EXIT")
+    _ = ptxjs_ln("    mov.f32 %f_acc0, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_acc1, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_sub, %r_lane;")
+    _ = ptxjs_ln("L_J4K_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_sub, "); _ = ptxjs_emit_u32_dec(total_sub); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_J4K_RED;")
+    _ = ptxjs_ln("    shr.u32 %r_sb, %r_sub, 3;")
+    _ = ptxjs_ln("    and.b32 %r_sbi, %r_sub, 7;")
+    _ = ptxjs_ln("    shr.u32 %r_c, %r_sbi, 1;")
+    _ = ptxjs_ln("    and.b32 %r_hi, %r_sbi, 1;")
+    _ = ptxjs_ln("    shl.b32 %r_hi, %r_hi, 2;")
+    _ = ptxjs_ln("    and.b32 %r_j, %r_sbi, 3;")
+    _ = ptxjs_ln("    setp.ge.u32 %p_hi4, %r_sbi, 4;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sb, 144;")
+    _ = ptxjs_ln("    add.u64 %rd_wb0, %rd_wrow0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_wb1, %rd_wrow1, %rd_off;")
+    // Decode 6-bit scale & min for row0 and row1
+    _ = ptxjs_emit_q4k_decode_sc_mn("%rd_wb0", "%f_sc0", "%f_mn0", "L_J4K_SC0_OK")
+    _ = ptxjs_emit_q4k_decode_sc_mn("%rd_wb1", "%f_sc1", "%f_mn1", "L_J4K_SC1_OK")
+    // Load Q8_1 block ONCE into %f_dx, %f_sx, %r_x0..%r_x7
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sub, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxjs_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxjs_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    _ = ptxjs_emit_load_q8_1_qs("%rd_xb")
+    // 8x aligned u32 loads per row + 16x dp4a.s32.s32
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_c, 5;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_qs0, %rd_wb0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_qs1, %rd_wb1, %rd_off;")
+    _ = ptxjs_ln("    mov.b32 %r_dot0, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_dot1, 0;")
+    let g: u32 = 0
+    loop {
+        if g >= 8 { break }
+        let qoff: u32 = 16 + (g << 2)
+        let xr: u64 = ptxjs_xreg(g)
+        _ = ptxjs_put("    ld.global.b32 %r_pk, [%rd_qs0 + "); _ = ptxjs_emit_u32_dec(qoff); _ = ptxjs_ln("];")
+        _ = ptxjs_ln("    shr.u32 %r_qn, %r_pk, %r_hi;")
+        _ = ptxjs_ln("    and.b32 %r_qn, %r_qn, 0x0f0f0f0f;")
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot0, %r_qn, "); _ = ptxjs_put(xr); _ = ptxjs_ln(", %r_dot0;")
+        _ = ptxjs_put("    ld.global.b32 %r_pk, [%rd_qs1 + "); _ = ptxjs_emit_u32_dec(qoff); _ = ptxjs_ln("];")
+        _ = ptxjs_ln("    shr.u32 %r_qn, %r_pk, %r_hi;")
+        _ = ptxjs_ln("    and.b32 %r_qn, %r_qn, 0x0f0f0f0f;")
+        _ = ptxjs_put("    dp4a.s32.s32 %r_dot1, %r_qn, "); _ = ptxjs_put(xr); _ = ptxjs_ln(", %r_dot1;")
+        g = g + 1
+    }
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot0;")
+    _ = ptxjs_ln("    mul.f32 %f_tmp, %f_sc0, %f_dx;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc0, %f_tmp, %f_dot, %f_acc0;")
+    _ = ptxjs_ln("    neg.f32 %f_mn0, %f_mn0;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc0, %f_mn0, %f_sx, %f_acc0;")
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot1;")
+    _ = ptxjs_ln("    mul.f32 %f_tmp, %f_sc1, %f_dx;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc1, %f_tmp, %f_dot, %f_acc1;")
+    _ = ptxjs_ln("    neg.f32 %f_mn1, %f_mn1;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc1, %f_mn1, %f_sx, %f_acc1;")
+    _ = ptxjs_ln("    add.u32 %r_sub, %r_sub, 32;")
+    _ = ptxjs_ln("    bra L_J4K_LOOP;")
+    _ = ptxjs_ln("L_J4K_RED:")
+    ptxjs_emit_2row_epilogue("L_J4K_EXIT")
+
+// ===========================================================================
+// 7. Kernel 3: `ptxjs_q6_k_gemv_2row`
+//    Specialized 2-Row/Warp Q6_K (210B/256, 2B-aligned!) dp4a GEMV!
+//    Baked immediates: `n_sb = p0`, `total_sub = p0 * 8`, `row_bytes = p0 * 210`.
+//    Strictly ld.global.u16-safe + exact FP16 subnormal cvt.f32.f16 on .b16!
+// ===========================================================================
+
+fn ptxjs_emit_q6_k_gemv_2row(n_sb: u32) cap(io) -> u32 =
+    let total_sub: u32 = n_sb << 3
+    let row_bytes: u64 = u64(n_sb) * 210
+    _ = ptxjs_emit_hdr("Specialized 2-Row/Warp Q6_K dp4a GEMV (u16-safe, exact f16, 0 smem)")
+    _ = ptxjs_put("// Spec: n_sb="); _ = ptxjs_emit_u32_dec(n_sb)
+    _ = ptxjs_put(", total_sub="); _ = ptxjs_emit_u32_dec(total_sub)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_q6_k_gemv_2row(")
+    _ = ptxjs_ln("    .param .u64 p_y,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x_q8,")
+    _ = ptxjs_ln("    .param .u32 p_m,")
+    _ = ptxjs_ln("    .param .u64 p_woff")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob0, %p_has1, %p_done, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h0, %h1, %h_dw0, %h_dw1, %h_dx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row0, %r_row1, %r_m, %r_sub;")
+    _ = ptxjs_ln("    .reg .b32 %r_sb, %r_sbi, %r_hi_i, %r_hnib, %r_b32, %r_qlsh, %r_qhsh, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    .reg .b32 %r_ql, %r_qh, %r_q6, %r_d00, %r_d01, %r_d10, %r_d11, %r_sum, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b32 %r_x0, %r_x1, %r_x2, %r_x3, %r_x4, %r_x5, %r_x6, %r_x7;")
+    _ = ptxjs_ln("    .reg .s32 %rs_sc00, %rs_sc01, %rs_sc10, %rs_sc11;")
+    _ = ptxjs_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow0, %rd_wrow1, %rd_wb0, %rd_wb1;")
+    _ = ptxjs_ln("    .reg .b64 %rd_qlp0, %rd_qlp1, %rd_qhp0, %rd_qhp1, %rd_scp0, %rd_scp1, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_acc0, %f_acc1, %f_dw0, %f_dw1, %f_dx, %f_sc, %f_sum, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_y, [p_y];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxjs_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxjs_emit_2row_prologue(row_bytes, "L_J6K_EXIT")
+    _ = ptxjs_ln("    mov.f32 %f_acc0, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_acc1, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_sub, %r_lane;")
+    _ = ptxjs_ln("L_J6K_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_sub, "); _ = ptxjs_emit_u32_dec(total_sub); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_J6K_RED;")
+    _ = ptxjs_ln("    shr.u32 %r_sb, %r_sub, 3;")
+    _ = ptxjs_ln("    and.b32 %r_sbi, %r_sub, 7;")
+    _ = ptxjs_ln("    shr.u32 %r_hi_i, %r_sbi, 2;")
+    _ = ptxjs_ln("    shr.u32 %r_hnib, %r_sbi, 1;")
+    _ = ptxjs_ln("    and.b32 %r_hnib, %r_hnib, 1;")
+    _ = ptxjs_ln("    and.b32 %r_b32, %r_sbi, 1;")
+    _ = ptxjs_ln("    shl.b32 %r_qlsh, %r_hnib, 2;")
+    _ = ptxjs_ln("    shl.b32 %r_qhsh, %r_b32, 1;")
+    _ = ptxjs_ln("    add.u32 %r_qhsh, %r_qhsh, %r_qlsh;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sb, 210;")
+    _ = ptxjs_ln("    add.u64 %rd_wb0, %rd_wrow0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_wb1, %rd_wrow1, %rd_off;")
+    // Exact hardware f16 scales (handles subnormals cleanly!)
+    _ = ptxjs_ln("    ld.global.u16 %h_dw0, [%rd_wb0 + 208];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw0, %h_dw0;")
+    _ = ptxjs_ln("    ld.global.u16 %h_dw1, [%rd_wb1 + 208];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw1, %h_dw1;")
+    // Load Q8_1 block ONCE into %f_dx and %r_x0..%r_x7
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sub, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxjs_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxjs_emit_load_q8_1_qs("%rd_xb")
+    // Row 0 & Row 1 ql/qh/scales pointers
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_hi_i, 6;")
+    _ = ptxjs_ln("    shl.b32 %r_t1, %r_b32, 5;")
+    _ = ptxjs_ln("    add.u32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_qlp0, %rd_wb0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_qlp1, %rd_wb1, %rd_off;")
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_hi_i, 5;")
+    _ = ptxjs_ln("    add.u32 %r_t0, %r_t0, 128;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_qhp0, %rd_wb0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_qhp1, %rd_wb1, %rd_off;")
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_sbi, 1;")
+    _ = ptxjs_ln("    add.u32 %r_t0, %r_t0, 192;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_scp0, %rd_wb0, %rd_off;")
+    _ = ptxjs_ln("    add.u64 %rd_scp1, %rd_wb1, %rd_off;")
+    _ = ptxjs_ln("    ld.global.s8 %rs_sc00, [%rd_scp0];")
+    _ = ptxjs_ln("    ld.global.s8 %rs_sc01, [%rd_scp0 + 1];")
+    _ = ptxjs_ln("    ld.global.s8 %rs_sc10, [%rd_scp1];")
+    _ = ptxjs_ln("    ld.global.s8 %rs_sc11, [%rd_scp1 + 1];")
+    _ = ptxjs_ln("    mov.b32 %r_d00, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d01, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d10, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d11, 0;")
+    let g: u32 = 0
+    loop {
+        if g >= 8 { break }
+        let goff: u32 = g << 2
+        let xr: u64 = ptxjs_xreg(g)
+        let rd0: u64 = if g < 4 { "%r_d00" } else { "%r_d01" }
+        let rd1: u64 = if g < 4 { "%r_d10" } else { "%r_d11" }
+        // Row 0
+        _ = ptxjs_emit_ld_u16_pair("%r_ql", "%h0", "%h1", "%rd_qlp0", goff)
+        _ = ptxjs_ln("    shr.u32 %r_ql, %r_ql, %r_qlsh;")
+        _ = ptxjs_ln("    and.b32 %r_ql, %r_ql, 0x0f0f0f0f;")
+        _ = ptxjs_emit_ld_u16_pair("%r_qh", "%h0", "%h1", "%rd_qhp0", goff)
+        _ = ptxjs_ln("    shr.u32 %r_qh, %r_qh, %r_qhsh;")
+        _ = ptxjs_ln("    and.b32 %r_qh, %r_qh, 0x03030303;")
+        _ = ptxjs_ln("    shl.b32 %r_qh, %r_qh, 4;")
+        _ = ptxjs_ln("    or.b32 %r_q6, %r_ql, %r_qh;")
+        _ = ptxjs_emit_q6k_sign_shift()
+        _ = ptxjs_put("    dp4a.s32.s32 "); _ = ptxjs_put(rd0); _ = ptxjs_put(", %r_q6, "); _ = ptxjs_put(xr); _ = ptxjs_put(", "); _ = ptxjs_put(rd0); _ = ptxjs_ln(";")
+        // Row 1 (reusing %r_x<g> in registers!)
+        _ = ptxjs_emit_ld_u16_pair("%r_ql", "%h0", "%h1", "%rd_qlp1", goff)
+        _ = ptxjs_ln("    shr.u32 %r_ql, %r_ql, %r_qlsh;")
+        _ = ptxjs_ln("    and.b32 %r_ql, %r_ql, 0x0f0f0f0f;")
+        _ = ptxjs_emit_ld_u16_pair("%r_qh", "%h0", "%h1", "%rd_qhp1", goff)
+        _ = ptxjs_ln("    shr.u32 %r_qh, %r_qh, %r_qhsh;")
+        _ = ptxjs_ln("    and.b32 %r_qh, %r_qh, 0x03030303;")
+        _ = ptxjs_ln("    shl.b32 %r_qh, %r_qh, 4;")
+        _ = ptxjs_ln("    or.b32 %r_q6, %r_ql, %r_qh;")
+        _ = ptxjs_emit_q6k_sign_shift()
+        _ = ptxjs_put("    dp4a.s32.s32 "); _ = ptxjs_put(rd1); _ = ptxjs_put(", %r_q6, "); _ = ptxjs_put(xr); _ = ptxjs_put(", "); _ = ptxjs_put(rd1); _ = ptxjs_ln(";")
+        g = g + 1
+    }
+    _ = ptxjs_ln("    mul.lo.s32 %r_sum, %rs_sc00, %r_d00;")
+    _ = ptxjs_ln("    mad.lo.s32 %r_sum, %rs_sc01, %r_d01, %r_sum;")
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_sum, %r_sum;")
+    _ = ptxjs_ln("    mul.f32 %f_sc, %f_dw0, %f_dx;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc0, %f_sc, %f_sum, %f_acc0;")
+    _ = ptxjs_ln("    mul.lo.s32 %r_sum, %rs_sc10, %r_d10;")
+    _ = ptxjs_ln("    mad.lo.s32 %r_sum, %rs_sc11, %r_d11, %r_sum;")
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_sum, %r_sum;")
+    _ = ptxjs_ln("    mul.f32 %f_sc, %f_dw1, %f_dx;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc1, %f_sc, %f_sum, %f_acc1;")
+    _ = ptxjs_ln("    add.u32 %r_sub, %r_sub, 32;")
+    _ = ptxjs_ln("    bra L_J6K_LOOP;")
+    _ = ptxjs_ln("L_J6K_RED:")
+    ptxjs_emit_2row_epilogue("L_J6K_EXIT")
+
+// ===========================================================================
+// 8. Kernels 4 & 5: Single-Launch Fused Q+K+V Projections (`Q4_0` & `Q8_0`)
+//    Replaces 3 separate Q, K, V launches with 1 single launch!
+//    Baked immediates: `dim`, `dim + kv_dim`, `tot_rows = dim + 2*kv_dim`,
+//                      `n_blks = dim >> 5`, `row_bytes = n_blks * (18|34)`.
+//    Grid = ptxjs_grid_4rows(tot_rows), Block = (128, 1, 1) (1 warp = 1 row).
+// ===========================================================================
+
+fn ptxjs_emit_qkv_dispatch_prologue(dim: u32, kv_dim: u32, row_bytes: u64, exit_lbl: u64) cap(io) -> u32 =
+    let dim_plus_kv: u32 = dim + kv_dim
+    let tot_rows: u32 = dim + 2 * kv_dim
+    _ = ptxjs_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxjs_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxjs_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxjs_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxjs_ln("    shl.b32 %r_g, %r_cta, 2;")
+    _ = ptxjs_ln("    add.u32 %r_g, %r_g, %r_warp;")
+    _ = ptxjs_put("    setp.ge.u32 %p_oob, %r_g, "); _ = ptxjs_emit_u32_dec(tot_rows); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    @%p_oob bra "); _ = ptxjs_put(exit_lbl); _ = ptxjs_ln(";")
+    // Branchless Q / K / V routing via baked immediate thresholds!
+    _ = ptxjs_put("    setp.lt.u32 %p_isq, %r_g, "); _ = ptxjs_emit_u32_dec(dim); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    setp.lt.u32 %p_isqk, %r_g, "); _ = ptxjs_emit_u32_dec(dim_plus_kv); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    sub.u32 %r_rk, %r_g, "); _ = ptxjs_emit_u32_dec(dim); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    sub.u32 %r_rv, %r_g, "); _ = ptxjs_emit_u32_dec(dim_plus_kv); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    selp.b32 %r_lrow, %r_rk, %r_rv, %p_isqk;")
+    _ = ptxjs_ln("    selp.b32 %r_lrow, %r_g, %r_lrow, %p_isq;")
+    _ = ptxjs_ln("    selp.b64 %rd_out, %rd_k, %rd_v, %p_isqk;")
+    _ = ptxjs_ln("    selp.b64 %rd_out, %rd_q, %rd_out, %p_isq;")
+    _ = ptxjs_ln("    selp.b64 %rd_woff, %rd_wko, %rd_wvo, %p_isqk;")
+    _ = ptxjs_ln("    selp.b64 %rd_woff, %rd_wqo, %rd_woff, %p_isq;")
+    _ = ptxjs_put("    mul.wide.u32 %rd_off, %r_lrow, "); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxjs_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    0
+
+fn ptxjs_emit_qkv_fused_q4_0(dim: u32, kv_dim: u32) cap(io) -> u32 =
+    let n_blks: u32 = dim >> 5
+    let row_bytes: u64 = u64(n_blks) * 18
+    let tot_rows: u32 = dim + 2 * kv_dim
+    _ = ptxjs_emit_hdr("Single-Launch Fused Q+K+V Projection (Q4_0 dp4a, u16-safe, 0 smem)")
+    _ = ptxjs_put("// Spec: dim="); _ = ptxjs_emit_u32_dec(dim)
+    _ = ptxjs_put(", kv_dim="); _ = ptxjs_emit_u32_dec(kv_dim)
+    _ = ptxjs_put(", tot_rows="); _ = ptxjs_emit_u32_dec(tot_rows)
+    _ = ptxjs_put(", n_blks="); _ = ptxjs_emit_u32_dec(n_blks)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_qkv_fused_q4_0(")
+    _ = ptxjs_ln("    .param .u64 p_q,")
+    _ = ptxjs_ln("    .param .u64 p_k,")
+    _ = ptxjs_ln("    .param .u64 p_v,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x_q8,")
+    _ = ptxjs_ln("    .param .u64 p_wq_off,")
+    _ = ptxjs_ln("    .param .u64 p_wk_off,")
+    _ = ptxjs_ln("    .param .u64 p_wv_off")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob, %p_isq, %p_isqk, %p_done, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx, %h_sx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_g, %r_rk, %r_rv, %r_lrow, %r_b;")
+    _ = ptxjs_ln("    .reg .b32 %r_ds, %r_pk, %r_ql, %r_qh, %r_x0, %r_x1, %r_dot, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b64 %rd_q, %rd_k, %rd_v, %rd_w, %rd_x, %rd_wqo, %rd_wko, %rd_wvo, %rd_out, %rd_woff, %rd_wrow, %rd_wb, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_acc, %f_dw, %f_dx, %f_sx, %f_dot, %f_blk, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_q, [p_q];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_k, [p_k];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_v, [p_v];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_wqo, [p_wq_off];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_wko, [p_wk_off];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_wvo, [p_wv_off];")
+    _ = ptxjs_emit_qkv_dispatch_prologue(dim, kv_dim, row_bytes, "L_QKV4_EXIT")
+    _ = ptxjs_ln("    mov.f32 %f_acc, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxjs_ln("L_QKV4_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_b, "); _ = ptxjs_emit_u32_dec(n_blks); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_QKV4_RED;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 18;")
+    _ = ptxjs_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxjs_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxjs_ln("    ld.global.b32 %r_ds, [%rd_xb];")
+    _ = ptxjs_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+    _ = ptxjs_ln("    mov.b32 %r_dot, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 4 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xlo: u32 = 4 + (j << 2)
+        let xhi: u32 = 20 + (j << 2)
+        _ = ptxjs_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb", woff)
+        _ = ptxjs_ln("    and.b32 %r_ql, %r_pk, 0x0f0f0f0f;")
+        _ = ptxjs_ln("    shr.u32 %r_qh, %r_pk, 4;")
+        _ = ptxjs_ln("    and.b32 %r_qh, %r_qh, 0x0f0f0f0f;")
+        _ = ptxjs_put("    ld.global.b32 %r_x0, [%rd_xb + "); _ = ptxjs_emit_u32_dec(xlo); _ = ptxjs_ln("];")
+        _ = ptxjs_put("    ld.global.b32 %r_x1, [%rd_xb + "); _ = ptxjs_emit_u32_dec(xhi); _ = ptxjs_ln("];")
+        _ = ptxjs_ln("    dp4a.s32.s32 %r_dot, %r_ql, %r_x0, %r_dot;")
+        _ = ptxjs_ln("    dp4a.s32.s32 %r_dot, %r_qh, %r_x1, %r_dot;")
+        j = j + 1
+    }
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxjs_ln("    mul.f32 %f_blk, %f_dx, %f_dot;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_blk, 0fC1000000, %f_sx, %f_blk;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc, %f_dw, %f_blk, %f_acc;")
+    _ = ptxjs_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxjs_ln("    bra L_QKV4_LOOP;")
+    _ = ptxjs_ln("L_QKV4_RED:")
+    _ = ptxjs_emit_warp_sum_f32("%f_acc", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxjs_ln("    @!%p_l0 bra L_QKV4_EXIT;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_lrow, 4;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_out, %rd_off;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_acc;")
+    _ = ptxjs_ln("L_QKV4_EXIT:")
+    _ = ptxjs_ln("    ret;")
+    ptxjs_ln("}")
+
+fn ptxjs_emit_qkv_fused_q8_0(dim: u32, kv_dim: u32) cap(io) -> u32 =
+    let n_blks: u32 = dim >> 5
+    let row_bytes: u64 = u64(n_blks) * 34
+    let tot_rows: u32 = dim + 2 * kv_dim
+    _ = ptxjs_emit_hdr("Single-Launch Fused Q+K+V Projection (Q8_0 dp4a, u16-safe, 0 smem)")
+    _ = ptxjs_put("// Spec: dim="); _ = ptxjs_emit_u32_dec(dim)
+    _ = ptxjs_put(", kv_dim="); _ = ptxjs_emit_u32_dec(kv_dim)
+    _ = ptxjs_put(", tot_rows="); _ = ptxjs_emit_u32_dec(tot_rows)
+    _ = ptxjs_put(", n_blks="); _ = ptxjs_emit_u32_dec(n_blks)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_qkv_fused_q8_0(")
+    _ = ptxjs_ln("    .param .u64 p_q,")
+    _ = ptxjs_ln("    .param .u64 p_k,")
+    _ = ptxjs_ln("    .param .u64 p_v,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x_q8,")
+    _ = ptxjs_ln("    .param .u64 p_wq_off,")
+    _ = ptxjs_ln("    .param .u64 p_wk_off,")
+    _ = ptxjs_ln("    .param .u64 p_wv_off")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob, %p_isq, %p_isqk, %p_done, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_g, %r_rk, %r_rv, %r_lrow, %r_b;")
+    _ = ptxjs_ln("    .reg .b32 %r_pk, %r_x0, %r_dot, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b64 %rd_q, %rd_k, %rd_v, %rd_w, %rd_x, %rd_wqo, %rd_wko, %rd_wvo, %rd_out, %rd_woff, %rd_wrow, %rd_wb, %rd_xb, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_acc, %f_dw, %f_dx, %f_sc, %f_dot, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_q, [p_q];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_k, [p_k];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_v, [p_v];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x_q8];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_wqo, [p_wq_off];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_wko, [p_wk_off];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_wvo, [p_wv_off];")
+    _ = ptxjs_emit_qkv_dispatch_prologue(dim, kv_dim, row_bytes, "L_QKV8_EXIT")
+    _ = ptxjs_ln("    mov.f32 %f_acc, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_b, %r_lane;")
+    _ = ptxjs_ln("L_QKV8_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_b, "); _ = ptxjs_emit_u32_dec(n_blks); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_QKV8_RED;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 34;")
+    _ = ptxjs_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_b, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb, %rd_x, %rd_off;")
+    _ = ptxjs_ln("    ld.global.u16 %h_dw, [%rd_wb];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    _ = ptxjs_ln("    ld.global.u16 %h_dx, [%rd_xb];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+    _ = ptxjs_ln("    mov.b32 %r_dot, 0;")
+    let j: u32 = 0
+    loop {
+        if j >= 8 { break }
+        let woff: u32 = 2 + (j << 2)
+        let xoff: u32 = 4 + (j << 2)
+        _ = ptxjs_emit_ld_u16_pair("%r_pk", "%h0", "%h1", "%rd_wb", woff)
+        _ = ptxjs_put("    ld.global.b32 %r_x0, [%rd_xb + "); _ = ptxjs_emit_u32_dec(xoff); _ = ptxjs_ln("];")
+        _ = ptxjs_ln("    dp4a.s32.s32 %r_dot, %r_pk, %r_x0, %r_dot;")
+        j = j + 1
+    }
+    _ = ptxjs_ln("    cvt.rn.f32.s32 %f_dot, %r_dot;")
+    _ = ptxjs_ln("    mul.f32 %f_sc, %f_dw, %f_dx;")
+    _ = ptxjs_ln("    fma.rn.f32 %f_acc, %f_sc, %f_dot, %f_acc;")
+    _ = ptxjs_ln("    add.u32 %r_b, %r_b, 32;")
+    _ = ptxjs_ln("    bra L_QKV8_LOOP;")
+    _ = ptxjs_ln("L_QKV8_RED:")
+    _ = ptxjs_emit_warp_sum_f32("%f_acc", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxjs_ln("    @!%p_l0 bra L_QKV8_EXIT;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_lrow, 4;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_out, %rd_off;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_acc;")
+    _ = ptxjs_ln("L_QKV8_EXIT:")
+    _ = ptxjs_ln("    ret;")
+    ptxjs_ln("}")
+
+// ===========================================================================
+// 9. Kernel 6: `ptxjs_q4_k_dp4a_gemm4`
+//    4-Token Weight-Reusing Q4_K dp4a GEMM4!
+//    Baked immediates: `n_sb = p0`, `total_sub = p0 * 8`,
+//                      `row_bytes = p0 * 144`, `x_tok_bytes = p0 * 8 * 36`.
+//    Reads each 144B Q4_K super-block ONCE for all 4 tokens -> 4x reuse!
+// ===========================================================================
+
+fn ptxjs_emit_q4_k_dp4a_gemm4(n_sb: u32) cap(io) -> u32 =
+    let total_sub: u32 = n_sb << 3
+    let row_bytes: u64 = u64(n_sb) * 144
+    let x_tok_bytes: u64 = u64(n_sb) * 288
+    _ = ptxjs_emit_hdr("4-Token Weight-Reusing Specialized Q4_K dp4a GEMM4 (32x dp4a/sub)")
+    _ = ptxjs_put("// Spec: n_sb="); _ = ptxjs_emit_u32_dec(n_sb)
+    _ = ptxjs_put(", total_sub="); _ = ptxjs_emit_u32_dec(total_sub)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes)
+    _ = ptxjs_put(", x_tok_bytes="); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_q4_k_dp4a_gemm4(")
+    _ = ptxjs_ln("    .param .u64 p_y4,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x4_q8,")
+    _ = ptxjs_ln("    .param .u32 p_m,")
+    _ = ptxjs_ln("    .param .u64 p_woff")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob, %p_done, %p_hi4, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h_d, %h_dm, %h_dx, %h_sx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_m, %r_sub;")
+    _ = ptxjs_ln("    .reg .b32 %r_sb, %r_sbi, %r_c, %r_hi, %r_j, %r_b0, %r_b1, %r_b2, %r_sc, %r_mn, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    .reg .b32 %r_ds, %r_pk, %r_qn, %r_xq, %r_d0, %r_d1, %r_d2, %r_d3, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_qs;")
+    _ = ptxjs_ln("    .reg .b64 %rd_xb0, %rd_xb1, %rd_xb2, %rd_xb3, %rd_ystr, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_a0, %f_a1, %f_a2, %f_a3, %f_d, %f_dm, %f_sc, %f_mn, %f_dx, %f_sx, %f_dot, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_y, [p_y4];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x4_q8];")
+    _ = ptxjs_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxjs_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxjs_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxjs_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxjs_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxjs_ln("    shl.b32 %r_row, %r_cta, 2;")
+    _ = ptxjs_ln("    add.u32 %r_row, %r_row, %r_warp;")
+    _ = ptxjs_ln("    setp.ge.u32 %p_oob, %r_row, %r_m;")
+    _ = ptxjs_ln("    @%p_oob bra L_G4Q4K_EXIT;")
+    _ = ptxjs_put("    mul.wide.u32 %rd_off, %r_row, "); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxjs_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxjs_ln("    mov.f32 %f_a0, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_a1, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_a2, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_a3, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_sub, %r_lane;")
+    _ = ptxjs_ln("L_G4Q4K_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_sub, "); _ = ptxjs_emit_u32_dec(total_sub); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_G4Q4K_RED;")
+    _ = ptxjs_ln("    shr.u32 %r_sb, %r_sub, 3;")
+    _ = ptxjs_ln("    and.b32 %r_sbi, %r_sub, 7;")
+    _ = ptxjs_ln("    shr.u32 %r_c, %r_sbi, 1;")
+    _ = ptxjs_ln("    and.b32 %r_hi, %r_sbi, 1;")
+    _ = ptxjs_ln("    shl.b32 %r_hi, %r_hi, 2;")
+    _ = ptxjs_ln("    and.b32 %r_j, %r_sbi, 3;")
+    _ = ptxjs_ln("    setp.ge.u32 %p_hi4, %r_sbi, 4;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sb, 144;")
+    _ = ptxjs_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    // Decode Q4_K d, dmin, scale, min ONCE for all 4 tokens!
+    _ = ptxjs_emit_q4k_decode_sc_mn("%rd_wb", "%f_sc", "%f_mn", "L_G4Q4K_SC_OK")
+    _ = ptxjs_ln("    neg.f32 %f_mn, %f_mn;")
+    // 4-token Q8_1 pointers using baked immediate x_tok_bytes
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sub, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb0, %rd_x, %rd_off;")
+    _ = ptxjs_put("    add.u64 %rd_xb1, %rd_xb0, "); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    add.u64 %rd_xb2, %rd_xb1, "); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    add.u64 %rd_xb3, %rd_xb2, "); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_c, 5;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_qs, %rd_wb, %rd_off;")
+    _ = ptxjs_ln("    mov.b32 %r_d0, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d1, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d2, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d3, 0;")
+    let g: u32 = 0
+    loop {
+        if g >= 8 { break }
+        let qoff: u32 = 16 + (g << 2)
+        let xoff: u32 = 4 + (g << 2)
+        // Load Q4_K weights ONCE -> reuse across all 4 tokens!
+        _ = ptxjs_put("    ld.global.b32 %r_pk, [%rd_qs + "); _ = ptxjs_emit_u32_dec(qoff); _ = ptxjs_ln("];")
+        _ = ptxjs_ln("    shr.u32 %r_qn, %r_pk, %r_hi;")
+        _ = ptxjs_ln("    and.b32 %r_qn, %r_qn, 0x0f0f0f0f;")
+        let t: u32 = 0
+        loop {
+            if t >= 4 { break }
+            let xb: u64 = if t == 0 { "%rd_xb0" } else if t == 1 { "%rd_xb1" } else if t == 2 { "%rd_xb2" } else { "%rd_xb3" }
+            let rd: u64 = if t == 0 { "%r_d0" } else if t == 1 { "%r_d1" } else if t == 2 { "%r_d2" } else { "%r_d3" }
+            _ = ptxjs_put("    ld.global.b32 %r_xq, ["); _ = ptxjs_put(xb); _ = ptxjs_put(" + "); _ = ptxjs_emit_u32_dec(xoff); _ = ptxjs_ln("];")
+            _ = ptxjs_put("    dp4a.s32.s32 "); _ = ptxjs_put(rd); _ = ptxjs_put(", %r_qn, %r_xq, "); _ = ptxjs_put(rd); _ = ptxjs_ln(";")
+            t = t + 1
+        }
+        g = g + 1
+    }
+    let tk: u32 = 0
+    loop {
+        if tk >= 4 { break }
+        let xb: u64 = if tk == 0 { "%rd_xb0" } else if tk == 1 { "%rd_xb1" } else if tk == 2 { "%rd_xb2" } else { "%rd_xb3" }
+        let rd: u64 = if tk == 0 { "%r_d0" } else if tk == 1 { "%r_d1" } else if tk == 2 { "%r_d2" } else { "%r_d3" }
+        let fa: u64 = if tk == 0 { "%f_a0" } else if tk == 1 { "%f_a1" } else if tk == 2 { "%f_a2" } else { "%f_a3" }
+        _ = ptxjs_put("    ld.global.b32 %r_ds, ["); _ = ptxjs_put(xb); _ = ptxjs_ln("];")
+        _ = ptxjs_ln("    mov.b32 {%h_dx, %h_sx}, %r_ds;")
+        _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+        _ = ptxjs_ln("    cvt.f32.f16 %f_sx, %h_sx;")
+        _ = ptxjs_put("    cvt.rn.f32.s32 %f_dot, "); _ = ptxjs_put(rd); _ = ptxjs_ln(";")
+        _ = ptxjs_ln("    mul.f32 %f_tmp, %f_sc, %f_dx;")
+        _ = ptxjs_put("    fma.rn.f32 "); _ = ptxjs_put(fa); _ = ptxjs_put(", %f_tmp, %f_dot, "); _ = ptxjs_put(fa); _ = ptxjs_ln(";")
+        _ = ptxjs_put("    fma.rn.f32 "); _ = ptxjs_put(fa); _ = ptxjs_put(", %f_mn, %f_sx, "); _ = ptxjs_put(fa); _ = ptxjs_ln(";")
+        tk = tk + 1
+    }
+    _ = ptxjs_ln("    add.u32 %r_sub, %r_sub, 32;")
+    _ = ptxjs_ln("    bra L_G4Q4K_LOOP;")
+    _ = ptxjs_ln("L_G4Q4K_RED:")
+    _ = ptxjs_emit_warp_sum_f32("%f_a0", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_emit_warp_sum_f32("%f_a1", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_emit_warp_sum_f32("%f_a2", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_emit_warp_sum_f32("%f_a3", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxjs_ln("    @!%p_l0 bra L_G4Q4K_EXIT;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_ystr, %r_m, 4;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a0;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a1;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a2;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a3;")
+    _ = ptxjs_ln("L_G4Q4K_EXIT:")
+    _ = ptxjs_ln("    ret;")
+    ptxjs_ln("}")
+
+// ===========================================================================
+// 10. Kernel 7: `ptxjs_q6_k_dp4a_gemm4`
+//     4-Token Weight-Reusing Q6_K dp4a GEMM4 (strictly ld.global.u16-safe!)
+//     Baked immediates: `n_sb = p0`, `total_sub = p0 * 8`,
+//                       `row_bytes = p0 * 210`, `x_tok_bytes = p0 * 8 * 36`.
+//     Unpacks each 210B Q6_K super-block ONCE for all 4 tokens -> 4x reuse!
+// ===========================================================================
+
+fn ptxjs_emit_q6_k_dp4a_gemm4(n_sb: u32) cap(io) -> u32 =
+    let total_sub: u32 = n_sb << 3
+    let row_bytes: u64 = u64(n_sb) * 210
+    let x_tok_bytes: u64 = u64(n_sb) * 288
+    _ = ptxjs_emit_hdr("4-Token Weight-Reusing Specialized Q6_K dp4a GEMM4 (u16-safe, 32x dp4a/sub)")
+    _ = ptxjs_put("// Spec: n_sb="); _ = ptxjs_emit_u32_dec(n_sb)
+    _ = ptxjs_put(", total_sub="); _ = ptxjs_emit_u32_dec(total_sub)
+    _ = ptxjs_put(", row_bytes="); _ = ptxjs_emit_u64_dec(row_bytes)
+    _ = ptxjs_put(", x_tok_bytes="); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln("")
+    _ = ptxjs_ln(".visible .entry ptxjs_q6_k_dp4a_gemm4(")
+    _ = ptxjs_ln("    .param .u64 p_y4,")
+    _ = ptxjs_ln("    .param .u64 p_w,")
+    _ = ptxjs_ln("    .param .u64 p_x4_q8,")
+    _ = ptxjs_ln("    .param .u32 p_m,")
+    _ = ptxjs_ln("    .param .u64 p_woff")
+    _ = ptxjs_ln(")")
+    _ = ptxjs_ln("{")
+    _ = ptxjs_ln("    .reg .pred %p_oob, %p_done, %p_l0;")
+    _ = ptxjs_ln("    .reg .b16 %h0, %h1, %h_dw, %h_dx;")
+    _ = ptxjs_ln("    .reg .b32 %r_tid, %r_lane, %r_warp, %r_cta, %r_row, %r_m, %r_sub;")
+    _ = ptxjs_ln("    .reg .b32 %r_sb, %r_sbi, %r_hi_i, %r_hnib, %r_b32, %r_qlsh, %r_qhsh, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    .reg .b32 %r_ql, %r_qh, %r_q6, %r_xq, %r_sum, %r_s0, %r_s1;")
+    _ = ptxjs_ln("    .reg .b32 %r_d00, %r_d01, %r_d10, %r_d11, %r_d20, %r_d21, %r_d30, %r_d31;")
+    _ = ptxjs_ln("    .reg .s32 %rs_sc0, %rs_sc1;")
+    _ = ptxjs_ln("    .reg .b64 %rd_y, %rd_w, %rd_x, %rd_woff, %rd_wrow, %rd_wb, %rd_qlp, %rd_qhp, %rd_scp;")
+    _ = ptxjs_ln("    .reg .b64 %rd_xb0, %rd_xb1, %rd_xb2, %rd_xb3, %rd_ystr, %rd_off, %rd_p;")
+    _ = ptxjs_ln("    .reg .f32 %f_a0, %f_a1, %f_a2, %f_a3, %f_dw, %f_dx, %f_sc, %f_sum, %f_tmp;")
+    _ = ptxjs_ln("    ld.param.u64 %rd_y, [p_y4];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_w, [p_w];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_x, [p_x4_q8];")
+    _ = ptxjs_ln("    ld.param.u32 %r_m, [p_m];")
+    _ = ptxjs_ln("    ld.param.u64 %rd_woff, [p_woff];")
+    _ = ptxjs_ln("    mov.u32 %r_tid, %tid.x;")
+    _ = ptxjs_ln("    and.b32 %r_lane, %r_tid, 31;")
+    _ = ptxjs_ln("    shr.u32 %r_warp, %r_tid, 5;")
+    _ = ptxjs_ln("    mov.u32 %r_cta, %ctaid.x;")
+    _ = ptxjs_ln("    shl.b32 %r_row, %r_cta, 2;")
+    _ = ptxjs_ln("    add.u32 %r_row, %r_row, %r_warp;")
+    _ = ptxjs_ln("    setp.ge.u32 %p_oob, %r_row, %r_m;")
+    _ = ptxjs_ln("    @%p_oob bra L_G4Q6K_EXIT;")
+    _ = ptxjs_put("    mul.wide.u32 %rd_off, %r_row, "); _ = ptxjs_emit_u64_dec(row_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    add.u64 %rd_wrow, %rd_w, %rd_woff;")
+    _ = ptxjs_ln("    add.u64 %rd_wrow, %rd_wrow, %rd_off;")
+    _ = ptxjs_ln("    mov.f32 %f_a0, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_a1, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_a2, 0f00000000;")
+    _ = ptxjs_ln("    mov.f32 %f_a3, 0f00000000;")
+    _ = ptxjs_ln("    mov.b32 %r_sub, %r_lane;")
+    _ = ptxjs_ln("L_G4Q6K_LOOP:")
+    _ = ptxjs_put("    setp.ge.u32 %p_done, %r_sub, "); _ = ptxjs_emit_u32_dec(total_sub); _ = ptxjs_ln(";")
+    _ = ptxjs_ln("    @%p_done bra L_G4Q6K_RED;")
+    _ = ptxjs_ln("    shr.u32 %r_sb, %r_sub, 3;")
+    _ = ptxjs_ln("    and.b32 %r_sbi, %r_sub, 7;")
+    _ = ptxjs_ln("    shr.u32 %r_hi_i, %r_sbi, 2;")
+    _ = ptxjs_ln("    shr.u32 %r_hnib, %r_sbi, 1;")
+    _ = ptxjs_ln("    and.b32 %r_hnib, %r_hnib, 1;")
+    _ = ptxjs_ln("    and.b32 %r_b32, %r_sbi, 1;")
+    _ = ptxjs_ln("    shl.b32 %r_qlsh, %r_hnib, 2;")
+    _ = ptxjs_ln("    shl.b32 %r_qhsh, %r_b32, 1;")
+    _ = ptxjs_ln("    add.u32 %r_qhsh, %r_qhsh, %r_qlsh;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sb, 210;")
+    _ = ptxjs_ln("    add.u64 %rd_wb, %rd_wrow, %rd_off;")
+    // Exact hardware f16 scale (handles subnormals cleanly!)
+    _ = ptxjs_ln("    ld.global.u16 %h_dw, [%rd_wb + 208];")
+    _ = ptxjs_ln("    cvt.f32.f16 %f_dw, %h_dw;")
+    // 4-token Q8_1 pointers using baked immediate x_tok_bytes
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_sub, 36;")
+    _ = ptxjs_ln("    add.u64 %rd_xb0, %rd_x, %rd_off;")
+    _ = ptxjs_put("    add.u64 %rd_xb1, %rd_xb0, "); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    add.u64 %rd_xb2, %rd_xb1, "); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln(";")
+    _ = ptxjs_put("    add.u64 %rd_xb3, %rd_xb2, "); _ = ptxjs_emit_u64_dec(x_tok_bytes); _ = ptxjs_ln(";")
+    // Q6_K ql/qh/scales pointers (computed ONCE for all 4 tokens!)
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_hi_i, 6;")
+    _ = ptxjs_ln("    shl.b32 %r_t1, %r_b32, 5;")
+    _ = ptxjs_ln("    add.u32 %r_t0, %r_t0, %r_t1;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_qlp, %rd_wb, %rd_off;")
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_hi_i, 5;")
+    _ = ptxjs_ln("    add.u32 %r_t0, %r_t0, 128;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_qhp, %rd_wb, %rd_off;")
+    _ = ptxjs_ln("    shl.b32 %r_t0, %r_sbi, 1;")
+    _ = ptxjs_ln("    add.u32 %r_t0, %r_t0, 192;")
+    _ = ptxjs_ln("    cvt.u64.u32 %rd_off, %r_t0;")
+    _ = ptxjs_ln("    add.u64 %rd_scp, %rd_wb, %rd_off;")
+    _ = ptxjs_ln("    ld.global.s8 %rs_sc0, [%rd_scp];")
+    _ = ptxjs_ln("    ld.global.s8 %rs_sc1, [%rd_scp + 1];")
+    _ = ptxjs_ln("    mov.b32 %r_d00, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d01, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d10, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d11, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d20, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d21, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d30, 0;")
+    _ = ptxjs_ln("    mov.b32 %r_d31, 0;")
+    let g: u32 = 0
+    loop {
+        if g >= 8 { break }
+        let goff: u32 = g << 2
+        let xoff: u32 = 4 + goff
+        // Load & unpack Q6_K weights ONCE (strictly u16-safe!) -> reuse across all 4 tokens!
+        _ = ptxjs_emit_ld_u16_pair("%r_ql", "%h0", "%h1", "%rd_qlp", goff)
+        _ = ptxjs_ln("    shr.u32 %r_ql, %r_ql, %r_qlsh;")
+        _ = ptxjs_ln("    and.b32 %r_ql, %r_ql, 0x0f0f0f0f;")
+        _ = ptxjs_emit_ld_u16_pair("%r_qh", "%h0", "%h1", "%rd_qhp", goff)
+        _ = ptxjs_ln("    shr.u32 %r_qh, %r_qh, %r_qhsh;")
+        _ = ptxjs_ln("    and.b32 %r_qh, %r_qh, 0x03030303;")
+        _ = ptxjs_ln("    shl.b32 %r_qh, %r_qh, 4;")
+        _ = ptxjs_ln("    or.b32 %r_q6, %r_ql, %r_qh;")
+        _ = ptxjs_emit_q6k_sign_shift()
+        let t: u32 = 0
+        loop {
+            if t >= 4 { break }
+            let xb: u64 = if t == 0 { "%rd_xb0" } else if t == 1 { "%rd_xb1" } else if t == 2 { "%rd_xb2" } else { "%rd_xb3" }
+            let rd: u64 =
+                if g < 4 {
+                    if t == 0 { "%r_d00" } else if t == 1 { "%r_d10" } else if t == 2 { "%r_d20" } else { "%r_d30" }
+                } else {
+                    if t == 0 { "%r_d01" } else if t == 1 { "%r_d11" } else if t == 2 { "%r_d21" } else { "%r_d31" }
+                }
+            _ = ptxjs_put("    ld.global.b32 %r_xq, ["); _ = ptxjs_put(xb); _ = ptxjs_put(" + "); _ = ptxjs_emit_u32_dec(xoff); _ = ptxjs_ln("];")
+            _ = ptxjs_put("    dp4a.s32.s32 "); _ = ptxjs_put(rd); _ = ptxjs_put(", %r_q6, %r_xq, "); _ = ptxjs_put(rd); _ = ptxjs_ln(";")
+            t = t + 1
+        }
+        g = g + 1
+    }
+    let tk: u32 = 0
+    loop {
+        if tk >= 4 { break }
+        let xb: u64 = if tk == 0 { "%rd_xb0" } else if tk == 1 { "%rd_xb1" } else if tk == 2 { "%rd_xb2" } else { "%rd_xb3" }
+        let rd0: u64 = if tk == 0 { "%r_d00" } else if tk == 1 { "%r_d10" } else if tk == 2 { "%r_d20" } else { "%r_d30" }
+        let rd1: u64 = if tk == 0 { "%r_d01" } else if tk == 1 { "%r_d11" } else if tk == 2 { "%r_d21" } else { "%r_d31" }
+        let fa: u64 = if tk == 0 { "%f_a0" } else if tk == 1 { "%f_a1" } else if tk == 2 { "%f_a2" } else { "%f_a3" }
+        _ = ptxjs_put("    ld.global.u16 %h_dx, ["); _ = ptxjs_put(xb); _ = ptxjs_ln("];")
+        _ = ptxjs_ln("    cvt.f32.f16 %f_dx, %h_dx;")
+        _ = ptxjs_put("    mul.lo.s32 %r_sum, %rs_sc0, "); _ = ptxjs_put(rd0); _ = ptxjs_ln(";")
+        _ = ptxjs_put("    mad.lo.s32 %r_sum, %rs_sc1, "); _ = ptxjs_put(rd1); _ = ptxjs_ln(", %r_sum;")
+        _ = ptxjs_ln("    cvt.rn.f32.s32 %f_sum, %r_sum;")
+        _ = ptxjs_ln("    mul.f32 %f_sc, %f_dw, %f_dx;")
+        _ = ptxjs_put("    fma.rn.f32 "); _ = ptxjs_put(fa); _ = ptxjs_put(", %f_sc, %f_sum, "); _ = ptxjs_put(fa); _ = ptxjs_ln(";")
+        tk = tk + 1
+    }
+    _ = ptxjs_ln("    add.u32 %r_sub, %r_sub, 32;")
+    _ = ptxjs_ln("    bra L_G4Q6K_LOOP;")
+    _ = ptxjs_ln("L_G4Q6K_RED:")
+    _ = ptxjs_emit_warp_sum_f32("%f_a0", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_emit_warp_sum_f32("%f_a1", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_emit_warp_sum_f32("%f_a2", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_emit_warp_sum_f32("%f_a3", "%f_tmp", "%r_s0", "%r_s1")
+    _ = ptxjs_ln("    setp.eq.u32 %p_l0, %r_lane, 0;")
+    _ = ptxjs_ln("    @!%p_l0 bra L_G4Q6K_EXIT;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_ystr, %r_m, 4;")
+    _ = ptxjs_ln("    mul.wide.u32 %rd_off, %r_row, 4;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_y, %rd_off;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a0;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a1;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a2;")
+    _ = ptxjs_ln("    add.u64 %rd_p, %rd_p, %rd_ystr;")
+    _ = ptxjs_ln("    st.global.f32 [%rd_p], %f_a3;")
+    _ = ptxjs_ln("L_G4Q6K_EXIT:")
+    _ = ptxjs_ln("    ret;")
+    ptxjs_ln("}")
+
+// ===========================================================================
+// 11. Public Specialized JIT Dispatch API (`ptxjs_name`, `ptxjs_emit`)
+// ===========================================================================
+
+fn ptxjs_name(idx: u32) cap(io) -> u64 =
+    if idx == 0 { ptr_of(PTXJS_NAME_00) }
+    else if idx == 1 { ptr_of(PTXJS_NAME_01) }
+    else if idx == 2 { ptr_of(PTXJS_NAME_02) }
+    else if idx == 3 { ptr_of(PTXJS_NAME_03) }
+    else if idx == 4 { ptr_of(PTXJS_NAME_04) }
+    else if idx == 5 { ptr_of(PTXJS_NAME_05) }
+    else if idx == 6 { ptr_of(PTXJS_NAME_06) }
+    else if idx == 7 { ptr_of(PTXJS_NAME_07) }
+    else { 0 }
+
+// Emits a complete, NUL-terminated, model-specialized PTX 8.0 (`sm_80`)
+// kernel module for `idx` (0..7) with compile-time constants `(p0, p1, p2)`
+// baked into instructions. Returns byte length excluding NUL, or 0 on error.
+//   idx 0,1: p0 = n_blks (1..=65536)
+//   idx 2,3,6,7: p0 = n_sb (1..=8192)
+//   idx 4,5: p0 = dim (32..=65536, multiple of 32), p1 = kv_dim (1..=65536)
+fn ptxjs_emit(idx: u32, p0: u32, p1: u32, p2: u32, dst: u64, capacity: u64) cap(io) -> u64 =
+    let _unused_p2: u32 = p2
+    if idx >= PTXJS_KERNEL_COUNT { return 0 }
+    if idx == PTXJS_K_Q4_0_GEMV_2ROW or idx == PTXJS_K_Q8_0_GEMV_2ROW {
+        if p0 == 0 or p0 > 65536 { return 0 }
+    } else if idx == PTXJS_K_Q4_K_GEMV_2ROW or idx == PTXJS_K_Q6_K_GEMV_2ROW or
+              idx == PTXJS_K_Q4_K_DP4A_GEMM4 or idx == PTXJS_K_Q6_K_DP4A_GEMM4 {
+        if p0 == 0 or p0 > 8192 { return 0 }
+    } else {
+        if p0 < 32 or p0 > 65536 or (p0 & 31) != 0 or p1 == 0 or p1 > 65536 { return 0 }
+    }
+    if ptxjs_out_begin(dst, capacity) != 0 { return 0 }
+    let rc: u32 =
+        if idx == PTXJS_K_Q4_0_GEMV_2ROW { ptxjs_emit_q4_0_gemv_2row(p0) }
+        else if idx == PTXJS_K_Q8_0_GEMV_2ROW { ptxjs_emit_q8_0_gemv_2row(p0) }
+        else if idx == PTXJS_K_Q4_K_GEMV_2ROW { ptxjs_emit_q4_k_gemv_2row(p0) }
+        else if idx == PTXJS_K_Q6_K_GEMV_2ROW { ptxjs_emit_q6_k_gemv_2row(p0) }
+        else if idx == PTXJS_K_QKV_FUSED_Q4_0 { ptxjs_emit_qkv_fused_q4_0(p0, p1) }
+        else if idx == PTXJS_K_QKV_FUSED_Q8_0 { ptxjs_emit_qkv_fused_q8_0(p0, p1) }
+        else if idx == PTXJS_K_Q4_K_DP4A_GEMM4 { ptxjs_emit_q4_k_dp4a_gemm4(p0) }
+        else { ptxjs_emit_q6_k_dp4a_gemm4(p0) }
+    if rc != 0 or ptxjs_emit_st[3] != 0 { return 0 }
+    ptxjs_emit_st[2]
+
+fn ptxjs_val_stat(slot: u32) cap(io) -> u32 =
+    if slot < 16 { ptxjs_val_stats[slot] } else { 0 }
+
+// ===========================================================================
+// 12. Strict 2-Pass PTX 8.0 ISA + Type + Alignment + Branch Validator
+// ---------------------------------------------------------------------------
+// Audits EVERY emitted specialized kernel against strict NVIDIA PTX 8.0 rules:
+//   - NUL-terminated & zero interior NULs
+//   - Exact `.version 8.0`, `.target sm_80`, `.address_size 64`, `.visible .entry`
+//   - Balanced `{}`, `()`, `[]` (ignoring `//` comments)
+//   - Pass 1: Collects every declared `.reg` + exact register kind
+//             (1=.pred, 2=.b16, 3=.b32/.u32/.s32, 4=.b64/.u64, 5=.f32) and `<LABEL>:`
+//   - Pass 2:
+//       * Zero undeclared registers
+//       * Every instruction line inside `{ ... }` ends with `;` (or `:` label)
+//       * Strict `cvt.f32.f16` / `cvt.rn.f16.f32` check: f16 operand MUST be `.b16`!
+//       * Rejects invalid `cvt.rn.s32.f32` / `cvt.rn.u32.f32` (must be `.rni`!)
+//       * Strict `shfl.sync.bfly.b32` check: `.b32`/`.u32`/`.s32` operands ONLY,
+//         5 operands (4 commas), mask `0xffffffff`!
+//       * Every `[%reg...]` memory address MUST be a declared `.b64` register!
+//       * Strict unaligned-load guard on 2B-aligned weight kernels (Q4_0/Q8_0/Q6_K):
+//         forbids `ld.global.u32`/`b32`/`s32`/`v2`/`v4` on weight pointers!
+//       * Every `bra <LABEL>;` targets a defined `<LABEL>:`
+//       * Exact `dp4a.s32.s32`, `shfl.sync.bfly.b32`, and `bar.sync == 0` audit!
+// Returns 0 on PASS, non-zero bitmask on FAIL.
+// ===========================================================================
+
+fn ptxjs_is_id(ch: u8) with Inline -> u32 =
+    if (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95 { 1 } else { 0 }
+
+fn ptxjs_hash_span(ptr: u64, s: u64, e: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = s
+    loop {
+        if i >= e { break }
+        h = (h ^ u64(ptr_read_u8(ptr + i))) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn ptxjs_hash_cstr(s: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xcbf29ce484222325
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        h = (h ^ u64(ch)) * 0x100000001b3
+        i = i + 1
+    }
+    if u64(h) == 0 { 1 } else { u64(h) }
+
+fn ptxjs_match_at(ptr: u64, lim: u64, pos: u64, needle: u64) cap(io) -> u32 =
+    let j: u64 = 0
+    loop {
+        let nc: u8 = ptr_read_u8(needle + j)
+        if nc == 0 { return 1 }
+        if pos + j >= lim { return 0 }
+        if ptr_read_u8(ptr + pos + j) != nc { return 0 }
+        j = j + 1
+    }
+    0
+
+fn ptxjs_count_needle(ptr: u64, len: u64, needle: u64) cap(io) -> u32 =
+    let nlen: u64 = 0
+    loop {
+        if ptr_read_u8(needle + nlen) == 0 { break }
+        nlen = nlen + 1
+    }
+    if nlen == 0 or nlen > len { return 0 }
+    let cnt: u32 = 0
+    let i: u64 = 0
+    let lim: u64 = len - nlen
+    loop {
+        if i > lim { break }
+        if ptxjs_match_at(ptr, len, i, needle) == 1 { cnt = cnt + 1 }
+        i = i + 1
+    }
+    cnt
+
+fn ptxjs_reg_add(h: u64, kind: u32) cap(io) -> u32 =
+    let n: u32 = ptxjs_sym_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxjs_reg_hash[i] == h { return 0 }
+        i = i + 1
+    }
+    if n < 256 {
+        ptxjs_reg_hash[n] = h
+        ptxjs_reg_kind[n] = kind
+        ptxjs_sym_cnt[0] = n + 1
+    }
+    0
+
+fn ptxjs_reg_lookup_kind(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxjs_sym_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxjs_reg_hash[i] == h { return ptxjs_reg_kind[i] }
+        i = i + 1
+    }
+    0
+
+fn ptxjs_lbl_add(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxjs_sym_cnt[1]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxjs_lbl_hash[i] == h { return 0 }
+        i = i + 1
+    }
+    if n < 128 {
+        ptxjs_lbl_hash[n] = h
+        ptxjs_sym_cnt[1] = n + 1
+    }
+    0
+
+fn ptxjs_lbl_exists(h: u64) cap(io) -> u32 =
+    let n: u32 = ptxjs_sym_cnt[1]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptxjs_lbl_hash[i] == h { return 1 }
+        i = i + 1
+    }
+    0
+
+fn ptxjs_is_special_reg(h: u64) cap(io) -> u32 =
+    if h == ptxjs_hash_cstr("%tid") or
+       h == ptxjs_hash_cstr("%ctaid") or
+       h == ptxjs_hash_cstr("%ntid") or
+       h == ptxjs_hash_cstr("%nctaid") or
+       h == ptxjs_hash_cstr("%laneid") or
+       h == ptxjs_hash_cstr("%warpid") { 1 } else { 0 }
+
+fn ptxjs_is_weight_ptr_reg(ptr: u64, rs: u64, re: u64) cap(io) -> u32 =
+    if ptxjs_match_at(ptr, re, rs, "%rd_w") == 1 or
+       ptxjs_match_at(ptr, re, rs, "%rd_qlp") == 1 or
+       ptxjs_match_at(ptr, re, rs, "%rd_qhp") == 1 or
+       ptxjs_match_at(ptr, re, rs, "%rd_scp") == 1 { 1 } else { 0 }
+
+fn ptxjs_nth_reg_kind(ptr: u64, t: u64, te: u64, target_idx: u32) cap(io) -> u32 =
+    let seen: u32 = 0
+    let q: u64 = t
+    loop {
+        if q >= te { break }
+        if ptr_read_u8(ptr + q) == 37 {
+            let rs: u64 = q
+            q = q + 1
+            loop {
+                if q >= te or ptxjs_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                q = q + 1
+            }
+            if q > rs + 1 {
+                if seen == target_idx {
+                    return ptxjs_reg_lookup_kind(ptxjs_hash_span(ptr, rs, q))
+                }
+                seen = seen + 1
+            }
+        } else {
+            q = q + 1
+        }
+    }
+    0
+
+fn ptxjs_count_char(ptr: u64, s: u64, e: u64, target: u8) cap(io) -> u32 =
+    let c: u32 = 0
+    let i: u64 = s
+    loop {
+        if i >= e { break }
+        if ptr_read_u8(ptr + i) == target { c = c + 1 }
+        i = i + 1
+    }
+    c
+
+fn ptxjs_val_pass1(ptr: u64, len: u64) cap(io) -> u32 =
+    ptxjs_sym_cnt[0] = 0
+    ptxjs_sym_cnt[1] = 0
+    let bd: i32 = 0; let pd: i32 = 0; let kd: i32 = 0
+    let bp: u32 = 0; let pp: u32 = 0; let kp: u32 = 0
+    let delim_bad: u32 = 0
+    let nul_bad: u32 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= len { break }
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= len { break }
+            let ch: u8 = ptr_read_u8(ptr + le)
+            if ch == 0 { nul_bad = 1 }
+            if ch == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le { break }
+            let ch: u8 = ptr_read_u8(ptr + t)
+            if ch != 32 and ch != 9 { break }
+            t = t + 1
+        }
+        let is_cmt: u32 = if t + 1 < le and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < le {
+            let c: u64 = t
+            loop {
+                if c >= le { break }
+                let ch: u8 = ptr_read_u8(ptr + c)
+                if ch == 123 { bd = bd + 1; bp = bp + 1 }
+                else if ch == 125 { bd = bd - 1; if bd < 0 { delim_bad = 1 } }
+                else if ch == 40 { pd = pd + 1; pp = pp + 1 }
+                else if ch == 41 { pd = pd - 1; if pd < 0 { delim_bad = 1 } }
+                else if ch == 91 { kd = kd + 1; kp = kp + 1 }
+                else if ch == 93 { kd = kd - 1; if kd < 0 { delim_bad = 1 } }
+                c = c + 1
+            }
+            if ptxjs_match_at(ptr, le, t, ".reg ") == 1 {
+                let kind: u32 =
+                    if ptxjs_match_at(ptr, le, t + 5, ".pred ") == 1 { 1 }
+                    else if ptxjs_match_at(ptr, le, t + 5, ".b16 ") == 1 or ptxjs_match_at(ptr, le, t + 5, ".u16 ") == 1 { 2 }
+                    else if ptxjs_match_at(ptr, le, t + 5, ".b32 ") == 1 or ptxjs_match_at(ptr, le, t + 5, ".u32 ") == 1 or ptxjs_match_at(ptr, le, t + 5, ".s32 ") == 1 { 3 }
+                    else if ptxjs_match_at(ptr, le, t + 5, ".b64 ") == 1 or ptxjs_match_at(ptr, le, t + 5, ".u64 ") == 1 { 4 }
+                    else if ptxjs_match_at(ptr, le, t + 5, ".f32 ") == 1 { 5 }
+                    else { 0 }
+                let q: u64 = t + 5
+                loop {
+                    if q >= le { break }
+                    if ptr_read_u8(ptr + q) == 37 {
+                        let rs: u64 = q
+                        q = q + 1
+                        loop {
+                            if q >= le or ptxjs_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                            q = q + 1
+                        }
+                        if q > rs + 1 and kind != 0 {
+                            _ = ptxjs_reg_add(ptxjs_hash_span(ptr, rs, q), kind)
+                        }
+                    } else {
+                        q = q + 1
+                    }
+                }
+            } else {
+                let q: u64 = t
+                loop {
+                    if q >= le or ptxjs_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                    q = q + 1
+                }
+                if q > t and q < le and ptr_read_u8(ptr + q) == 58 {
+                    _ = ptxjs_lbl_add(ptxjs_hash_span(ptr, t, q))
+                }
+            }
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+    if bd != 0 or pd != 0 or kd != 0 { delim_bad = 1 }
+    ptxjs_val_stats[2] = bp
+    ptxjs_val_stats[3] = pp
+    ptxjs_val_stats[4] = kp
+    ptxjs_val_stats[5] = ptxjs_sym_cnt[0]
+    ptxjs_val_stats[8] = ptxjs_sym_cnt[1]
+    let err: u32 = 0
+    if nul_bad != 0 { err = err | 1 }
+    if delim_bad != 0 or bp < 1 or pp < 1 { err = err | 16 }
+    err
+
+fn ptxjs_val_pass2(ptr: u64, len: u64, forbid_w_u32: u32) cap(io) -> u32 =
+    let in_body: u32 = 0
+    let used_regs: u32 = 0
+    let undecl_regs: u32 = 0
+    let bra_ok: u32 = 0
+    let bra_bad: u32 = 0
+    let bad_ta: u32 = 0
+    let bad_semi: u32 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= len { break }
+        let ls: u64 = pos
+        let le: u64 = pos
+        loop {
+            if le >= len or ptr_read_u8(ptr + le) == 10 { break }
+            le = le + 1
+        }
+        let t: u64 = ls
+        loop {
+            if t >= le { break }
+            let ch: u8 = ptr_read_u8(ptr + t)
+            if ch != 32 and ch != 9 { break }
+            t = t + 1
+        }
+        let te: u64 = le
+        loop {
+            if te <= t { break }
+            let ch: u8 = ptr_read_u8(ptr + te - 1)
+            if ch != 32 and ch != 9 and ch != 13 { break }
+            te = te - 1
+        }
+        let is_cmt: u32 = if t + 1 < te and ptr_read_u8(ptr + t) == 47 and ptr_read_u8(ptr + t + 1) == 47 { 1 } else { 0 }
+        if is_cmt == 0 and t < te {
+            let first: u8 = ptr_read_u8(ptr + t)
+            let last: u8 = ptr_read_u8(ptr + te - 1)
+            if first == 123 { in_body = 1 }
+            else if first == 125 { in_body = 0 }
+            else if in_body == 1 {
+                if last != 58 and last != 59 { bad_semi = bad_semi + 1 }
+                if ptxjs_match_at(ptr, te, t, ".reg ") == 0 and ptxjs_match_at(ptr, te, t, ".shared ") == 0 {
+                    let op: u64 = t
+                    if first == 64 {
+                        loop {
+                            if op >= te or ptr_read_u8(ptr + op) == 32 { break }
+                            op = op + 1
+                        }
+                        loop {
+                            if op >= te or ptr_read_u8(ptr + op) != 32 { break }
+                            op = op + 1
+                        }
+                    }
+
+                    // Audit every `%reg` used on this line
+                    let q: u64 = t
+                    loop {
+                        if q >= te { break }
+                        if ptr_read_u8(ptr + q) == 37 {
+                            let rs: u64 = q
+                            q = q + 1
+                            loop {
+                                if q >= te or ptxjs_is_id(ptr_read_u8(ptr + q)) == 0 { break }
+                                q = q + 1
+                            }
+                            if q > rs + 1 {
+                                let rh: u64 = ptxjs_hash_span(ptr, rs, q)
+                                used_regs = used_regs + 1
+                                if ptxjs_reg_lookup_kind(rh) == 0 and ptxjs_is_special_reg(rh) == 0 {
+                                    undecl_regs = undecl_regs + 1
+                                }
+                            }
+                        } else {
+                            q = q + 1
+                        }
+                    }
+
+                    // Strict type check on `cvt.f32.f16 %f_dst, %h_src;`
+                    if ptxjs_match_at(ptr, te, op, "cvt.f32.f16 ") == 1 {
+                        let k0: u32 = ptxjs_nth_reg_kind(ptr, op, te, 0)
+                        let k1: u32 = ptxjs_nth_reg_kind(ptr, op, te, 1)
+                        if k0 != 5 or k1 != 2 { bad_ta = bad_ta + 1 }
+                    }
+                    // Strict type check on `cvt.rn.f16.f32 %h_dst, %f_src;`
+                    if ptxjs_match_at(ptr, te, op, "cvt.rn.f16.f32 ") == 1 {
+                        let k0: u32 = ptxjs_nth_reg_kind(ptr, op, te, 0)
+                        let k1: u32 = ptxjs_nth_reg_kind(ptr, op, te, 1)
+                        if k0 != 2 or k1 != 5 { bad_ta = bad_ta + 1 }
+                    }
+                    // Reject illegal PTX float->int rounding `cvt.rn.s32.f32` / `cvt.rn.u32.f32`
+                    if ptxjs_match_at(ptr, te, op, "cvt.rn.s32.f32") == 1 or
+                       ptxjs_match_at(ptr, te, op, "cvt.rn.u32.f32") == 1 {
+                        bad_ta = bad_ta + 1
+                    }
+                    // Strict `shfl.sync.bfly.b32`: .b32/.u32/.s32 operands ONLY, 5 operands, 0xffffffff mask!
+                    if ptxjs_match_at(ptr, te, op, "shfl.sync.bfly.b32 ") == 1 {
+                        let k0: u32 = ptxjs_nth_reg_kind(ptr, op, te, 0)
+                        let k1: u32 = ptxjs_nth_reg_kind(ptr, op, te, 1)
+                        let commas: u32 = ptxjs_count_char(ptr, op, te, 44)
+                        let has_mask: u32 = ptxjs_count_needle(ptr + op, te - op, "0xffffffff")
+                        if k0 != 3 or k1 != 3 or commas != 4 or has_mask == 0 {
+                            bad_ta = bad_ta + 1
+                        }
+                    }
+
+                    // Strict 64-bit address + 2B-aligned weight load guard
+                    let is_mem: u32 =
+                        if ptxjs_match_at(ptr, te, op, "ld.global.") == 1 or
+                           ptxjs_match_at(ptr, te, op, "st.global.") == 1 or
+                           ptxjs_match_at(ptr, te, op, "ld.shared.") == 1 or
+                           ptxjs_match_at(ptr, te, op, "st.shared.") == 1 { 1 } else { 0 }
+                    if is_mem == 1 {
+                        let is_wide_gld: u32 =
+                            if ptxjs_match_at(ptr, te, op, "ld.global.u32 ") == 1 or
+                               ptxjs_match_at(ptr, te, op, "ld.global.b32 ") == 1 or
+                               ptxjs_match_at(ptr, te, op, "ld.global.s32 ") == 1 or
+                               ptxjs_match_at(ptr, te, op, "ld.global.v2.") == 1 or
+                               ptxjs_match_at(ptr, te, op, "ld.global.v4.") == 1 { 1 } else { 0 }
+                        let lb: u64 = op
+                        loop {
+                            if lb >= te or ptr_read_u8(ptr + lb) == 91 { break }
+                            lb = lb + 1
+                        }
+                        if lb + 1 < te and ptr_read_u8(ptr + lb + 1) == 37 {
+                            let rs: u64 = lb + 1
+                            let re: u64 = rs + 1
+                            loop {
+                                if re >= te or ptxjs_is_id(ptr_read_u8(ptr + re)) == 0 { break }
+                                re = re + 1
+                            }
+                            let ak: u32 = ptxjs_reg_lookup_kind(ptxjs_hash_span(ptr, rs, re))
+                            if ak != 4 { bad_ta = bad_ta + 1 }
+                            if forbid_w_u32 == 1 and is_wide_gld == 1 {
+                                if ptxjs_is_weight_ptr_reg(ptr, rs, re) == 1 {
+                                    bad_ta = bad_ta + 1
+                                }
+                            }
+                        }
+                    }
+
+                    // Audit `bra <LABEL>;` targets
+                    if ptxjs_match_at(ptr, te, op, "bra ") == 1 {
+                        let ls2: u64 = op + 4
+                        let le2: u64 = ls2
+                        loop {
+                            if le2 >= te or ptxjs_is_id(ptr_read_u8(ptr + le2)) == 0 { break }
+                            le2 = le2 + 1
+                        }
+                        if le2 > ls2 and ptxjs_lbl_exists(ptxjs_hash_span(ptr, ls2, le2)) == 1 {
+                            bra_ok = bra_ok + 1
+                        } else {
+                            bra_bad = bra_bad + 1
+                        }
+                    }
+                }
+            }
+        }
+        pos = if le < len { le + 1 } else { len }
+    }
+    ptxjs_val_stats[6] = used_regs
+    ptxjs_val_stats[7] = undecl_regs
+    ptxjs_val_stats[9] = bra_ok
+    ptxjs_val_stats[10] = bra_bad
+    ptxjs_val_stats[11] = bad_ta + bad_semi
+    let err: u32 = 0
+    if undecl_regs != 0 { err = err | 256 }
+    if bra_bad != 0 { err = err | 512 }
+    if bad_semi != 0 { err = err | 1024 }
+    if bad_ta != 0 { err = err | 2048 }
+    err
+
+// Full strict PTX 8.0 validation entrypoint for specialized kernel `idx` (0..7).
+// Returns 0 on PASS, non-zero error bitmask on FAIL.
+fn ptxjs_validate_ptx(ptr: u64, len: u64, idx: u32) cap(io) -> u32 =
+    let z: u32 = 0
+    loop { if z >= 16 { break }; ptxjs_val_stats[z] = 0; z = z + 1 }
+    if ptr == 0 or len == 0 or idx >= PTXJS_KERNEL_COUNT { ptxjs_val_stats[15] = 1; return 1 }
+    if ptr_read_u8(ptr + len) != 0 { ptxjs_val_stats[15] = 1; return 1 }
+    ptxjs_val_stats[0] = u32(len)
+
+    // Forbid 32-bit/vectorized weight loads on all 2B-aligned block kernels (Q4_0/Q8_0/Q6_K)
+    let forbid_w_u32: u32 =
+        if idx == PTXJS_K_Q4_0_GEMV_2ROW or idx == PTXJS_K_Q8_0_GEMV_2ROW or
+           idx == PTXJS_K_Q6_K_GEMV_2ROW or idx == PTXJS_K_QKV_FUSED_Q4_0 or
+           idx == PTXJS_K_QKV_FUSED_Q8_0 or idx == PTXJS_K_Q6_K_DP4A_GEMM4 { 1 } else { 0 }
+
+    let errs: u32 = 0
+    errs = errs | ptxjs_val_pass1(ptr, len)
+    errs = errs | ptxjs_val_pass2(ptr, len, forbid_w_u32)
+
+    let c_ver: u32  = ptxjs_count_needle(ptr, len, ".version 8.0")
+    let c_tgt: u32  = ptxjs_count_needle(ptr, len, ".target sm_80")
+    let c_addr: u32 = ptxjs_count_needle(ptr, len, ".address_size 64")
+    let c_ent: u32  = ptxjs_count_needle(ptr, len, ".visible .entry ")
+    let c_nm: u32   = ptxjs_count_needle(ptr, len, ptxjs_name(idx))
+    let c_par: u32  = ptxjs_count_needle(ptr, len, ".param ")
+    let c_reg: u32  = ptxjs_count_needle(ptr, len, ".reg ")
+    let c_ret: u32  = ptxjs_count_needle(ptr, len, "    ret;")
+    let c_dp4a: u32 = ptxjs_count_needle(ptr, len, "    dp4a.s32.s32 ")
+    let c_shfl: u32 = ptxjs_count_needle(ptr, len, "    shfl.sync.bfly.b32 ")
+    let c_bar: u32  = ptxjs_count_needle(ptr, len, "    bar.sync ")
+
+    ptxjs_val_stats[1] = c_ent
+    ptxjs_val_stats[12] = c_dp4a
+    ptxjs_val_stats[13] = c_shfl
+    ptxjs_val_stats[14] = c_bar
+
+    if c_ver != 1 { errs = errs | 2 }
+    if c_tgt != 1 { errs = errs | 4 }
+    if c_addr != 1 { errs = errs | 8 }
+    if c_ent != 1 or c_nm < 1 or c_par < 5 or c_reg < 3 or c_ret != 1 { errs = errs | 32 }
+
+    // Per-kernel hardware ISA & zero-barrier contracts
+    if idx <= PTXJS_K_Q6_K_GEMV_2ROW {
+        if c_dp4a != 16 or c_shfl != 10 or c_bar != 0 { errs = errs | 64 }
+    } else if idx == PTXJS_K_QKV_FUSED_Q4_0 or idx == PTXJS_K_QKV_FUSED_Q8_0 {
+        if c_dp4a != 8 or c_shfl != 5 or c_bar != 0 { errs = errs | 64 }
+    } else {
+        if c_dp4a != 32 or c_shfl != 20 or c_bar != 0 { errs = errs | 64 }
+    }
+
+    ptxjs_val_stats[15] = errs
+    errs

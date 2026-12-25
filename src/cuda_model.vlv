@@ -33,6 +33,8 @@ include "gpu/cuda_driver.vlv"
 include "gpu_kernels_ext.vlv"
 include "gpu_mega_kernels.vlv"
 include "ptx_nvidia_turbo.vlv"
+include "ptx_jit_spec.vlv"
+include "ptx_persistent_full.vlv"
 
 // ---------------------------------------------------------------------------
 // 1. Wall-1 Proved Pure CUDA & GGML Layout Helpers
@@ -183,12 +185,24 @@ state cm_dev_info:  [u64; 16].align(64)
 // CUDA Graph telemetry: [0]=captures, [1]=updates, [2]=launches, [3]=fallbacks
 state cm_graph_stats: [u64; 8].align(64)
 
-// Loaded CUDA modules & function handles for all 25 (16 `ptxe_*` + 9 `ptxm_*`) kernels
+// Loaded CUDA modules & function handles for all kernels:
+//   cm_mods/cm_funcs[0..24]   = 16 `ptxe_*` + 9 `ptxm_*`
+//   cm_tmods/cm_tfuncs[0..14] = 15 `ptxt_*` hardware-dp4a turbo
+//   cm_jsmods/cm_jsfuncs[0..13] = load-time model-specialized `ptxjs_*`
+//   cm_pmods[0..3]            = 1-launch persistent megakernel [mod, func, n_ctas, ready]
 state cm_mods:      [u64; 32].align(64)
 state cm_funcs:     [u64; 32].align(64)
 state cm_tmods:     [u64; 16].align(64)
 state cm_tfuncs:    [u64; 16].align(64)
 state cm_tbuf:      [u8; 32768].align(64)
+state cm_jsmods:    [u64; 16].align(64)
+state cm_jsfuncs:   [u64; 16].align(64)
+state cm_pmods:     [u64; 4].align(64)
+state cm_pbuf:      [u8; 65536].align(64)
+state cm_pcfg:      [u64; 20].align(64)
+state cm_pbufs_h:   [u64; 16].align(64)
+state cm_pdesc_h:   [u8; 8192].align(64)
+state cm_js_stats:  [u32; 4].align(64)
 
 // Model config (`cm_cfg` mirrors `gm_cfg` layout):
 //   [0]=loaded, [1]=arch_id, [2]=dim, [3]=hidden_dim, [4]=n_layers,
@@ -582,8 +596,237 @@ fn cm_unload_all_kernels() cap(io) -> u32 =
         cm_tfuncs[ti] = 0
         ti = ti + 1
     }
+    let ji: u32 = 0
+    loop {
+        if ji >= 16 { break }
+        if cm_jsmods[ji] != 0 and cm_fp[7] != 0 {
+            _ = ffi_invoke(cm_fp[7], cm_jsmods[ji])
+        }
+        cm_jsmods[ji] = 0
+        cm_jsfuncs[ji] = 0
+        ji = ji + 1
+    }
+    if cm_pmods[0] != 0 and cm_fp[7] != 0 {
+        _ = ffi_invoke(cm_fp[7], cm_pmods[0])
+    }
+    for pi in 0..4 { cm_pmods[pi] = 0; cm_js_stats[pi] = 0 }
     cm_dev_info[12] = 0
     0
+
+// Load one model-specialized `ptxjs_*` kernel into slot `slot` (0..13).
+// Non-fatal: returns 0 on success, >0 on skip/error (falls back to `ptxt_*`).
+fn cm_jit_load_js_slot(slot: u32, kid: u32, p0: u32, p1: u32) cap(io) -> u32 =
+    let nm: u64 = ptxjs_name(kid)
+    let tn: u64 = ptxjs_emit(kid, p0, p1, 0, ptr_of(cm_tbuf), 32768)
+    if tn == 0 { return 1 }
+    if ptxjs_validate_ptx(ptr_of(cm_tbuf), tn, kid) != 0 { return 2 }
+    cm_sc[4] = 0
+    if cm_load_ptx_module(ptr_of(cm_tbuf), tn, nm, ptr_of(cm_sc) + 32) != 0 { return 3 }
+    let mh: u64 = cm_sc[4]
+    let fh: u64 = cuda_get_func(mh, nm)
+    if fh == 0 {
+        if cm_fp[7] != 0 { _ = ffi_invoke(cm_fp[7], mh) }
+        return 4
+    }
+    cm_jsmods[slot] = mh
+    cm_jsfuncs[slot] = fh
+    cm_js_stats[0] = cm_js_stats[0] + 1
+    cm_js_stats[2] = cm_js_stats[2] + u32(tn)
+    0
+
+// Load-time model-specialized JIT PTX compilation for the active `.gguf`!
+// Compiles specialized 2-row `dp4a` GEMV, single-launch Fused QKV, 4-token `Q4_K`/`Q6_K`
+// GEMM4, AND the 1-launch full-model persistent decode megakernel (`ptxp_persistent_decode`).
+fn cm_jit_compile_model_kernels() cap(io) -> u32 =
+    for ji in 0..16 { cm_jsmods[ji] = 0; cm_jsfuncs[ji] = 0 }
+    for pi in 0..4 { cm_pmods[pi] = 0; cm_js_stats[pi] = 0 }
+    let dim: u32 = u32(cm_cfg[2])
+    let hdim: u32 = u32(cm_cfg[3])
+    let n_layers: u64 = cm_cfg[4]
+    let n_heads: u32 = u32(cm_cfg[5])
+    let n_kv: u32 = u32(cm_cfg[6])
+    let hd: u32 = u32(cm_cfg[7])
+    let kv_dim: u32 = u32(cm_cfg[8])
+    let vocab: u32 = u32(cm_cfg[9])
+
+    // Scan which quant types appear in dim-input vs hdim-input matrices
+    let dim_mask: u32 = 0
+    let hdim_mask: u32 = 0
+    let want_qkv4: u32 = 0
+    let want_qkv8: u32 = 0
+    let pers_ok: u32 = if (dim & 31) == 0 and (hdim & 31) == 0 and (hd & 31) == 0
+                          and hd >= 32 and hd <= 256 and n_layers >= 1 and n_layers <= 64
+                          and (cm_cfg[21] == 2 or cm_cfg[21] == 8)
+                          and ptxp_wtype_valid(u32(cm_cfg[22])) == 1 { 1 } else { 0 }
+    let lm_t: u32 = u32(cm_cfg[22])
+    if lm_t == 2 { dim_mask = dim_mask | 1 }
+    else if lm_t == 8 { dim_mask = dim_mask | 2 }
+    else if lm_t == 12 { dim_mask = dim_mask | 4 }
+    else if lm_t == 14 { dim_mask = dim_mask | 8 }
+
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let qt: u32 = cm_wq_t[l]; let kt: u32 = cm_wk_t[l]; let vt: u32 = cm_wv_t[l]
+        let ot: u32 = cm_wo_t[l]; let gt: u32 = cm_wgate_t[l]; let ut: u32 = cm_wup_t[l]
+        let dt: u32 = cm_wdown_t[l]
+        if qt == 2 or kt == 2 or vt == 2 or ot == 2 or gt == 2 or ut == 2 { dim_mask = dim_mask | 1 }
+        if qt == 8 or kt == 8 or vt == 8 or ot == 8 or gt == 8 or ut == 8 { dim_mask = dim_mask | 2 }
+        if qt == 12 or kt == 12 or vt == 12 or ot == 12 or gt == 12 or ut == 12 { dim_mask = dim_mask | 4 }
+        if qt == 14 or kt == 14 or vt == 14 or ot == 14 or gt == 14 or ut == 14 { dim_mask = dim_mask | 8 }
+        if dt == 2 { hdim_mask = hdim_mask | 1 }
+        else if dt == 8 { hdim_mask = hdim_mask | 2 }
+        else if dt == 12 { hdim_mask = hdim_mask | 4 }
+        else if dt == 14 { hdim_mask = hdim_mask | 8 }
+        if qt == 2 and kt == 2 and vt == 2 { want_qkv4 = 1 }
+        if qt == 8 and kt == 8 and vt == 8 { want_qkv8 = 1 }
+        if ptxp_wtype_valid(qt) == 0 or ptxp_wtype_valid(kt) == 0 or ptxp_wtype_valid(vt) == 0
+           or ptxp_wtype_valid(ot) == 0 or ptxp_wtype_valid(gt) == 0 or ptxp_wtype_valid(ut) == 0
+           or ptxp_wtype_valid(dt) == 0 {
+            pers_ok = 0
+        }
+        l = l + 1
+    }
+
+    // 1. Compile specialized `K = dim` kernels (2-row GEMVs, Fused QKV, Q4_K/Q6_K GEMM4)
+    if (dim & 31) == 0 and dim >= 32 {
+        let nb_d: u32 = dim >> 5
+        if (dim_mask & 1) != 0 { _ = cm_jit_load_js_slot(0, PTXJS_K_Q4_0_GEMV_2ROW, nb_d, 0) }
+        if (dim_mask & 2) != 0 { _ = cm_jit_load_js_slot(1, PTXJS_K_Q8_0_GEMV_2ROW, nb_d, 0) }
+        if want_qkv4 == 1 { _ = cm_jit_load_js_slot(8, PTXJS_K_QKV_FUSED_Q4_0, dim, kv_dim) }
+        if want_qkv8 == 1 { _ = cm_jit_load_js_slot(9, PTXJS_K_QKV_FUSED_Q8_0, dim, kv_dim) }
+    }
+    if (dim & 255) == 0 and dim >= 256 {
+        let nsb_d: u32 = dim >> 8
+        if (dim_mask & 4) != 0 {
+            _ = cm_jit_load_js_slot(2, PTXJS_K_Q4_K_GEMV_2ROW, nsb_d, 0)
+            _ = cm_jit_load_js_slot(10, PTXJS_K_Q4_K_DP4A_GEMM4, nsb_d, 0)
+        }
+        if (dim_mask & 8) != 0 {
+            _ = cm_jit_load_js_slot(3, PTXJS_K_Q6_K_GEMV_2ROW, nsb_d, 0)
+            _ = cm_jit_load_js_slot(11, PTXJS_K_Q6_K_DP4A_GEMM4, nsb_d, 0)
+        }
+    }
+
+    // 2. Compile specialized `K = hdim` kernels (Wdown 2-row GEMV + Q4_K/Q6_K GEMM4)
+    if (hdim & 31) == 0 and hdim >= 32 {
+        let nb_h: u32 = hdim >> 5
+        if (hdim_mask & 1) != 0 { _ = cm_jit_load_js_slot(4, PTXJS_K_Q4_0_GEMV_2ROW, nb_h, 0) }
+        if (hdim_mask & 2) != 0 { _ = cm_jit_load_js_slot(5, PTXJS_K_Q8_0_GEMV_2ROW, nb_h, 0) }
+    }
+    if (hdim & 255) == 0 and hdim >= 256 {
+        let nsb_h: u32 = hdim >> 8
+        if (hdim_mask & 4) != 0 {
+            _ = cm_jit_load_js_slot(6, PTXJS_K_Q4_K_GEMV_2ROW, nsb_h, 0)
+            _ = cm_jit_load_js_slot(12, PTXJS_K_Q4_K_DP4A_GEMM4, nsb_h, 0)
+        }
+        if (hdim_mask & 8) != 0 {
+            _ = cm_jit_load_js_slot(7, PTXJS_K_Q6_K_GEMV_2ROW, nsb_h, 0)
+            _ = cm_jit_load_js_slot(13, PTXJS_K_Q6_K_DP4A_GEMM4, nsb_h, 0)
+        }
+    }
+
+    // 3. Compile 1-Launch Full-Model Persistent Decode Megakernel (`ptxp_persistent_decode`)
+    if pers_ok == 1 and cm_dptrs[28] != 0 and cm_dptrs[29] != 0 and cm_dptrs[30] != 0 {
+        // Check Q4_K/Q6_K multiple-of-256 requirement if used in dim or hdim
+        let ok_sb: u32 = 1
+        if ((dim_mask & 12) != 0) and ((dim & 255) != 0 or dim < 256) { ok_sb = 0 }
+        if ((hdim_mask & 12) != 0) and ((hdim & 255) != 0 or hdim < 256) { ok_sb = 0 }
+        if ok_sb == 1 {
+            cm_pcfg[0]  = u64(dim)
+            cm_pcfg[1]  = u64(hdim)
+            cm_pcfg[2]  = n_layers
+            cm_pcfg[3]  = u64(n_heads)
+            cm_pcfg[4]  = u64(n_kv)
+            cm_pcfg[5]  = u64(hd)
+            cm_pcfg[6]  = u64(vocab)
+            cm_pcfg[7]  = cm_cfg[11] // rope_mode
+            cm_pcfg[8]  = cm_cfg[12] // eps_bits
+            cm_pcfg[9]  = cm_cfg[13] // inv_sqrt_d_bits
+            cm_pcfg[10] = cm_cfg[21] // emb_type
+            cm_pcfg[11] = cm_cfg[22] // lm_type
+            cm_pcfg[12] = cm_cfg[10] // max_ctx
+            cm_pcfg[13] = cm_cfg[18] // layer_kv_elems
+            cm_pcfg[14] = cm_cfg[14] // emb_byte_off
+            cm_pcfg[15] = cm_cfg[15] // out_norm_f32_off
+            cm_pcfg[16] = cm_cfg[16] // lm_head_byte_off
+            cm_pcfg[17] = cm_cfg[23] // has_qkv_bias
+
+            // Build per-layer 128-byte descriptor table & upload to d_pdesc (cm_dptrs[29])
+            let dp: u64 = ptr_of(cm_pdesc_h)
+            l = 0
+            loop {
+                if l >= n_layers { break }
+                _ = ptxp_desc_set_offs(
+                    dp, u32(l),
+                    cm_wq_off[l], cm_wk_off[l], cm_wv_off[l], cm_wo_off[l],
+                    cm_wgate_off[l], cm_wup_off[l], cm_wdown_off[l]
+                )
+                _ = ptxp_desc_set_meta(
+                    dp, u32(l),
+                    cm_anorm_off[l], cm_fnorm_off[l],
+                    cm_bq_off[l], cm_bk_off[l], cm_bv_off[l]
+                )
+                _ = ptxp_desc_set_types(
+                    dp, u32(l),
+                    cm_wq_t[l], cm_wk_t[l], cm_wv_t[l], cm_wo_t[l],
+                    cm_wgate_t[l], cm_wup_t[l], cm_wdown_t[l]
+                )
+                l = l + 1
+            }
+            // Build 16-pointer pack [weights, desc, x, xb, xb2, q, k, v, gate, up, logits, q8, kc, vc, bt, rope]
+            cm_pbufs_h[0]  = cm_dptrs[0]
+            cm_pbufs_h[1]  = cm_dptrs[29]
+            cm_pbufs_h[2]  = cm_dptrs[1]
+            cm_pbufs_h[3]  = cm_dptrs[2]
+            cm_pbufs_h[4]  = cm_dptrs[3]
+            cm_pbufs_h[5]  = cm_dptrs[4]
+            cm_pbufs_h[6]  = cm_dptrs[5]
+            cm_pbufs_h[7]  = cm_dptrs[6]
+            cm_pbufs_h[8]  = cm_dptrs[7]
+            cm_pbufs_h[9]  = cm_dptrs[8]
+            cm_pbufs_h[10] = cm_dptrs[9]
+            cm_pbufs_h[11] = cm_dptrs[27]
+            cm_pbufs_h[12] = cm_dptrs[10]
+            cm_pbufs_h[13] = cm_dptrs[11]
+            cm_pbufs_h[14] = cm_dptrs[12]
+            cm_pbufs_h[15] = cm_dptrs[13]
+
+            cm_sc[7] = 0 // 8 zero bytes for initial barrier {arrive=0, epoch=0}
+            let up_ok: u32 =
+                if cuda_memcpy_htod(cm_dptrs[29], dp, n_layers * 128) == 0
+                   and cuda_memcpy_htod(cm_dptrs[28], ptr_of(cm_pbufs_h), 128) == 0
+                   and cuda_memcpy_htod(cm_dptrs[30], ptr_of(cm_sc) + 56, 8) == 0 { 1 } else { 0 }
+            if up_ok == 1 {
+                let pn: u64 = ptxp_emit_persistent(ptr_of(cm_pcfg), ptr_of(cm_pbuf), 65536)
+                if pn > 0 and ptxp_validate_ptx(ptr_of(cm_pbuf), pn) == 0 {
+                    let pnm: u64 = ptxp_kernel_name()
+                    cm_sc[4] = 0
+                    if cm_load_ptx_module(ptr_of(cm_pbuf), pn, pnm, ptr_of(cm_sc) + 32) == 0 {
+                        let pmh: u64 = cm_sc[4]
+                        let pfh: u64 = cuda_get_func(pmh, pnm)
+                        if pfh != 0 {
+                            let mps: u32 = cm_device_mp_count()
+                            let mps_c: u32 = if mps == 0 { 1 } else if mps > 1024 { 1024 } else { mps }
+                            cm_pmods[0] = pmh
+                            cm_pmods[1] = pfh
+                            cm_pmods[2] = u64(ptxp_choose_n_ctas(mps_c))
+                            cm_pmods[3] = 1
+                            cm_js_stats[1] = 1
+                            cm_js_stats[3] = u32(pn)
+                        } else if cm_fp[7] != 0 {
+                            _ = ffi_invoke(cm_fp[7], pmh)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+
+fn cm_jit_compiled_count() cap(io) -> u32 = cm_js_stats[0]
+fn cm_persistent_ready()   cap(io) -> u32 = cm_js_stats[1]
+fn cm_persistent_n_ctas()  cap(io) -> u32 = u32(cm_pmods[2])
 
 fn cm_stream_sync() cap(io) -> u32 =
     if cm_dev_info[8] == 0 or cm_fp[2] == 0 { return cuda_sync() }
@@ -926,7 +1169,7 @@ fn cm_close() cap(io) -> u64 =
     if cm_dev_info[2] != 0 {
         let i: u64 = 0
         loop {
-            if i >= 28 { break }
+            if i >= 31 { break }
             if cm_dptrs[i] != 0 {
                 _ = cuda_free(cm_dptrs[i])
                 cm_dptrs[i] = 0
@@ -1094,10 +1337,13 @@ fn cm_load_model(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     let max_act_d: u64 = if hdim > dim { hdim } else { dim }
     let q8_1_bytes: u64 = ((max_act_d + 31) / 32) * 36 * 4 + 64
     cm_dptrs[27] = cuda_malloc(q8_1_bytes)
+    cm_dptrs[28] = cuda_malloc(256)
+    cm_dptrs[29] = cuda_malloc(n_layers * 128 + 64)
+    cm_dptrs[30] = cuda_malloc(64)
 
     let bi: u64 = 0
     loop {
-        if bi >= 28 { break }
+        if bi >= 31 { break }
         if cm_dptrs[bi] == 0 {
             _ = cm_close()
             return -440 - i64(bi)
@@ -1156,6 +1402,7 @@ fn cm_load_model(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     cm_cfg[23] = has_bias
     cm_cfg[24] = layer_sum_elems
     cm_cfg[0]  = 1
+    _ = cm_jit_compile_model_kernels()
     0
 
 // ---------------------------------------------------------------------------
@@ -1631,6 +1878,183 @@ fn cm_forward_token_logits_turbo(tok_id: u64, pos: u64, host_logits_dst: u64) ca
     if cm_stream_sync() != 0 { return -5 }
     0
 
+// ---------------------------------------------------------------------------
+// 7d. Load-Time Model-Specialized 2-Row `dp4a` + Fused QKV Forward Pass (`--jit`)
+// ---------------------------------------------------------------------------
+
+fn cm_jit_gemv_slot(wtype: u32, k: u32) cap(io) -> u32 =
+    let base: u32 =
+        if u64(k) == cm_cfg[2] { 0 }
+        else if u64(k) == cm_cfg[3] { 4 }
+        else { 99 }
+    if base >= 16 { return 99 }
+    if wtype == 2 { base + 0 }
+    else if wtype == 8 { base + 1 }
+    else if wtype == 12 { base + 2 }
+    else if wtype == 14 { base + 3 }
+    else { 99 }
+
+fn cm_launch_jit_gemv(wtype: u32, d_y: u64, d_q8: u64, d_x_f32: u64, m: u32, k: u32, w_byte_off: u64) cap(io) -> u32 =
+    let slot: u32 = cm_jit_gemv_slot(wtype, k)
+    if slot < 8 and cm_jsfuncs[slot] != 0 and m >= 1 and m <= 262144 {
+        _ = cm_set_arg_u64(0, d_y)
+        _ = cm_set_arg_u64(1, cm_dptrs[0])
+        _ = cm_set_arg_u64(2, d_q8)
+        _ = cm_set_arg_u32(3, m)
+        _ = cm_set_arg_u64(4, w_byte_off)
+        return cuda_launch(cm_jsfuncs[slot], ptxjs_grid_8rows(m), 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+    }
+    cm_launch_turbo_gemv(wtype, d_y, d_q8, d_x_f32, m, k, w_byte_off)
+
+fn cm_launch_jit_qkv_fused(wtype: u32, l: u64, dim: u32, kv_dim: u32) cap(io) -> u32 =
+    let slot: u32 = if wtype == 2 { 8 } else if wtype == 8 { 9 } else { 99 }
+    let tot: u32 = dim + kv_dim + kv_dim
+    if slot < 16 and cm_jsfuncs[slot] != 0 and tot >= 1 and tot <= 262144 {
+        _ = cm_set_arg_u64(0, cm_dptrs[4])
+        _ = cm_set_arg_u64(1, cm_dptrs[5])
+        _ = cm_set_arg_u64(2, cm_dptrs[6])
+        _ = cm_set_arg_u64(3, cm_dptrs[0])
+        _ = cm_set_arg_u64(4, cm_dptrs[27])
+        _ = cm_set_arg_u64(5, cm_wq_off[l])
+        _ = cm_set_arg_u64(6, cm_wk_off[l])
+        _ = cm_set_arg_u64(7, cm_wv_off[l])
+        return cuda_launch(cm_jsfuncs[slot], ptxjs_grid_4rows(tot), 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+    }
+    1
+
+fn cm_record_forward_jit(tok_idx: u32, pos: u32, compute_logits: u64, do_argmax: u64) cap(io) -> u32 =
+    let dim: u32 = u32(cm_cfg[2])
+    let hdim: u32 = u32(cm_cfg[3])
+    let n_layers: u64 = cm_cfg[4]
+    let n_heads: u32 = u32(cm_cfg[5])
+    let n_kv: u32 = u32(cm_cfg[6])
+    let hd: u32 = u32(cm_cfg[7])
+    let kv_dim: u32 = u32(cm_cfg[8])
+    let vocab: u32 = u32(cm_cfg[9])
+    let sin_base: u32 = u32(cm_cfg[10] * (cm_cfg[7] >> 1))
+    let rope_mode: u32 = u32(cm_cfg[11])
+    let eps_bits: u32 = u32(cm_cfg[12])
+    let inv_sd_bits: u32 = u32(cm_cfg[13])
+    let lay_kv_st: u64 = cm_cfg[18]
+    let lay_sum_st: u64 = cm_cfg[24]
+    let cull_margin_bits: u32 = if pos >= 64 { f32_to_bits(12.0) } else { 0 }
+
+    if cm_launch_turbo_embed(tok_idx, dim) != 0 { return 1 }
+    if cm_launch_turbo_rmsnorm_q8(cm_dptrs[2], cm_dptrs[27], 0, cm_dptrs[1], cm_anorm_off[0], dim, eps_bits) != 0 { return 2 }
+
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let lay_off: u64 = l * lay_kv_st
+        let sum_off: u64 = l * lay_sum_st
+
+        // 1. Single-Launch Fused Q+K+V when homogeneous Q4_0/Q8_0, else specialized 2-row GEMVs!
+        if cm_wq_t[l] == cm_wk_t[l] and cm_wk_t[l] == cm_wv_t[l] and (cm_wq_t[l] == 2 or cm_wq_t[l] == 8)
+           and cm_launch_jit_qkv_fused(cm_wq_t[l], l, dim, kv_dim) == 0 {
+            // Fused Q+K+V succeeded in 1 launch!
+        } else {
+            if cm_launch_jit_gemv(cm_wq_t[l], cm_dptrs[4], cm_dptrs[27], cm_dptrs[2], dim, dim, cm_wq_off[l]) != 0 { return 3 }
+            if cm_launch_jit_gemv(cm_wk_t[l], cm_dptrs[5], cm_dptrs[27], cm_dptrs[2], kv_dim, dim, cm_wk_off[l]) != 0 { return 4 }
+            if cm_launch_jit_gemv(cm_wv_t[l], cm_dptrs[6], cm_dptrs[27], cm_dptrs[2], kv_dim, dim, cm_wv_off[l]) != 0 { return 5 }
+        }
+
+        if cm_launch_turbo_rope_kv(
+            cm_dptrs[4], cm_dptrs[5], cm_dptrs[6], l, n_heads, n_kv, hd, pos, sin_base, rope_mode, lay_off
+        ) != 0 { return 6 }
+        if (pos & 15) == 15 {
+            if cm_launch_kv_summarize(pos >> 4, hd, n_kv, lay_off, sum_off) != 0 { return 7 }
+        }
+
+        if cm_launch_turbo_flash_attn(
+            cm_dptrs[2], cm_dptrs[4], n_heads, n_kv, hd, pos + 1,
+            inv_sd_bits, cull_margin_bits, lay_off, sum_off
+        ) != 0 { return 8 }
+
+        if cm_launch_turbo_quant_q8(cm_dptrs[27], cm_dptrs[2], dim) != 0 { return 9 }
+        if cm_launch_jit_gemv(cm_wo_t[l], cm_dptrs[3], cm_dptrs[27], cm_dptrs[2], dim, dim, cm_wo_off[l]) != 0 { return 10 }
+
+        if cm_launch_turbo_rmsnorm_q8(cm_dptrs[2], cm_dptrs[27], cm_dptrs[1], cm_dptrs[3], cm_fnorm_off[l], dim, eps_bits) != 0 { return 11 }
+
+        if (cm_wgate_t[l] == 2 or cm_wgate_t[l] == 8) and cm_wgate_t[l] == cm_wup_t[l] {
+            if cm_launch_turbo_ffn_gus(cm_wgate_t[l], cm_dptrs[7], cm_dptrs[27], hdim, dim, cm_wgate_off[l], cm_wup_off[l]) != 0 { return 12 }
+        } else {
+            if cm_launch_jit_gemv(cm_wgate_t[l], cm_dptrs[7], cm_dptrs[27], cm_dptrs[2], hdim, dim, cm_wgate_off[l]) != 0 { return 12 }
+            if cm_launch_jit_gemv(cm_wup_t[l], cm_dptrs[8], cm_dptrs[27], cm_dptrs[2], hdim, dim, cm_wup_off[l]) != 0 { return 13 }
+            if cm_launch_swiglu(cm_dptrs[7], cm_dptrs[7], cm_dptrs[8], hdim) != 0 { return 14 }
+        }
+
+        if cm_launch_turbo_quant_q8(cm_dptrs[27], cm_dptrs[7], hdim) != 0 { return 15 }
+        if cm_launch_jit_gemv(cm_wdown_t[l], cm_dptrs[3], cm_dptrs[27], cm_dptrs[7], dim, hdim, cm_wdown_off[l]) != 0 { return 16 }
+
+        let next_norm_off: u32 = if l + 1 < n_layers { cm_anorm_off[l + 1] } else { u32(cm_cfg[15]) }
+        if cm_launch_turbo_rmsnorm_q8(cm_dptrs[2], cm_dptrs[27], cm_dptrs[1], cm_dptrs[3], next_norm_off, dim, eps_bits) != 0 { return 17 }
+
+        l = l + 1
+    }
+
+    if compute_logits == 1 {
+        if cm_launch_jit_gemv(u32(cm_cfg[22]), cm_dptrs[9], cm_dptrs[27], cm_dptrs[2], vocab, dim, cm_cfg[16]) != 0 { return 18 }
+        if do_argmax == 1 {
+            if cm_launch_turbo_argmax(vocab) != 0 { return 19 }
+        }
+    }
+    0
+
+fn cm_forward_token_jit(tok_id: u64, pos: u64) cap(io) -> u64 =
+    if cm_cfg[0] == 0 or pos >= cm_cfg[10] { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_record_forward_jit(0, u32(pos), 1, 1) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[3] = 0
+    if cm_dtoh_async(ptr_of(cm_sc) + 24, cm_dptrs[15], 8) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_stream_sync() != 0 { return 0xFFFFFFFFFFFFFFFF }
+    u64(ptr_read_u32(ptr_of(cm_sc) + 24))
+
+fn cm_forward_token_logits_jit(tok_id: u64, pos: u64, host_logits_dst: u64) cap(io) -> i64 =
+    if cm_cfg[0] == 0 or pos >= cm_cfg[10] or host_logits_dst == 0 { return -1 }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return -2 }
+    if cm_record_forward_jit(0, u32(pos), 1, 0) != 0 { return -3 }
+    if cm_dtoh_async(host_logits_dst, cm_dptrs[9], cm_cfg[9] * 4) != 0 { return -4 }
+    if cm_stream_sync() != 0 { return -5 }
+    0
+
+// ---------------------------------------------------------------------------
+// 7e. 1-Launch Full-Model Persistent Decode Megakernel (`--persistent`)
+//     Executes Embed -> ALL layers -> Final Norm -> LM Head -> Argmax in
+//     ONE single `cuLaunchKernel`!
+// ---------------------------------------------------------------------------
+
+fn cm_launch_persistent_step(pos: u32) cap(io) -> u32 =
+    if cm_pmods[3] == 0 or cm_pmods[1] == 0 or cm_pmods[2] == 0 { return 1 }
+    _ = cm_set_arg_u64(0, cm_dptrs[28]) // d_pbufs [16]
+    _ = cm_set_arg_u64(1, cm_dptrs[14]) // d_tok
+    _ = cm_set_arg_u64(2, cm_dptrs[15]) // d_argmax
+    _ = cm_set_arg_u64(3, cm_dptrs[30]) // d_pbar (self-resetting!)
+    _ = cm_set_arg_u32(4, pos)
+    cuda_launch(cm_pmods[1], u32(cm_pmods[2]), 1, 1, PTXP_BLOCK_THREADS, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_forward_token_persistent(tok_id: u64, pos: u64) cap(io) -> u64 =
+    if cm_cfg[0] == 0 or pos >= cm_cfg[10] { return 0xFFFFFFFFFFFFFFFF }
+    if cm_pmods[3] == 0 { return cm_forward_token_jit(tok_id, pos) }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_launch_persistent_step(u32(pos)) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    cm_sc[3] = 0
+    if cm_dtoh_async(ptr_of(cm_sc) + 24, cm_dptrs[15], 8) != 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cm_stream_sync() != 0 { return 0xFFFFFFFFFFFFFFFF }
+    u64(ptr_read_u32(ptr_of(cm_sc) + 24))
+
+fn cm_forward_token_logits_persistent(tok_id: u64, pos: u64, host_logits_dst: u64) cap(io) -> i64 =
+    if cm_cfg[0] == 0 or pos >= cm_cfg[10] or host_logits_dst == 0 { return -1 }
+    if cm_pmods[3] == 0 { return cm_forward_token_logits_jit(tok_id, pos, host_logits_dst) }
+    cm_sc[2] = tok_id & 0xFFFFFFFF
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 16, 4) != 0 { return -2 }
+    if cm_launch_persistent_step(u32(pos)) != 0 { return -3 }
+    if cm_dtoh_async(host_logits_dst, cm_dptrs[9], cm_cfg[9] * 4) != 0 { return -4 }
+    if cm_stream_sync() != 0 { return -5 }
+    0
+
 // Capture Mega-Kernel forward pass at `pos` into a CUDA Graph!
 fn cm_capture_decode_graph_mega(pos: u32) cap(io) -> i64 =
     if cm_cfg[0] == 0 or cm_dev_info[8] == 0 or u64(pos) >= cm_cfg[10] { return -1 }
@@ -1667,14 +2091,15 @@ fn cm_capture_or_update_decode_graph(pos: u32, use_mega: u64) cap(io) -> i64 =
     if cm_cfg[0] == 0 or cm_dev_info[8] == 0 or u64(pos) >= cm_cfg[10] { return -1 }
     if cm_fp[8] == 0 or cm_fp[9] == 0 or cm_fp[10] == 0 { return -2 }
     let st: u64 = cm_dev_info[8]
-    let mega_f: u64 = if use_mega >= 2 { 2 } else if use_mega == 1 { 1 } else { 0 }
+    let mega_f: u64 = if use_mega >= 3 { 3 } else if use_mega == 2 { 2 } else if use_mega == 1 { 1 } else { 0 }
     if cm_dev_info[10] != 0 and cm_dev_info[11] == u64(pos) and cm_dev_info[14] == mega_f {
         return 0
     }
     // Capture new graph for this position
     if cm_cu_ok(ffi_invoke(cm_fp[8], st, 0)) == 0 { return -3 }
     let rrc: u32 =
-        if mega_f == 2 { cm_record_forward_turbo(0, pos, 1, 1) }
+        if mega_f == 3 { cm_record_forward_jit(0, pos, 1, 1) }
+        else if mega_f == 2 { cm_record_forward_turbo(0, pos, 1, 1) }
         else if mega_f == 1 { cm_record_forward_mega(0, pos, 1, 1) }
         else { cm_record_forward_stream(0, pos, 1, 1) }
     cm_sc[0] = 0
@@ -1723,7 +2148,8 @@ fn cm_forward_token_graph(tok_id: u64, pos: u64, use_mega: u64) cap(io) -> u64 =
     // Graceful automatic fallback to direct stream launch
     _ = cm_destroy_decode_graph()
     cm_graph_stats[3] = cm_graph_stats[3] + 1
-    if use_mega >= 2 { cm_forward_token_turbo(tok_id, pos) }
+    if use_mega >= 3 { cm_forward_token_jit(tok_id, pos) }
+    else if use_mega == 2 { cm_forward_token_turbo(tok_id, pos) }
     else if use_mega == 1 { cm_forward_token_mega(tok_id, pos) }
     else { cm_forward_token(tok_id, pos) }
 
@@ -1913,6 +2339,213 @@ fn cm_vfuse_step_gpu(cur_tok: u32, pos: u64, max_emit: u64, out_toks_dst: u64) c
     if want > max_emit { want = max_emit }
 
     // Emit exact Wall-1 proved lossless tokens (every token == target argmax!)
+    _ = cm_vfuse_push_tok(cur_tok)
+    let e: u64 = 0
+    loop {
+        if e >= want { break }
+        let tok_e: u32 = cm_vf_tgt4[e]
+        _ = ptr_write_u32(out_toks_dst + (e << 2), u64(tok_e))
+        if e + 1 < want { _ = cm_vfuse_push_tok(tok_e) }
+        e = e + 1
+    }
+    cm_vf_meta[1] = cm_vf_meta[1] + 1
+    cm_vf_meta[2] = cm_vf_meta[2] + u64(kd)
+    cm_vf_meta[3] = cm_vf_meta[3] + u64(acc)
+    cm_vf_meta[4] = cm_vf_meta[4] + want
+    cm_vf_meta[5] = cm_vf_meta[5] + 1
+    want
+
+// ---------------------------------------------------------------------------
+// 7f. Hardware-`dp4a` 4-Token Batched Forward Pass & `--turbo --vfuse`!
+//     Uses `ptxt_q4_0/q8_0_dp4a_gemm4` + specialized `ptxjs_q4_k/q6_k_dp4a_gemm4`
+//     to read EVERY quantized weight ONCE for 4 tokens (breaking past 100% VRAM BW!).
+// ---------------------------------------------------------------------------
+
+fn cm_launch_turbo_rmsnorm_q8_rows(d_xb: u64, d_q8: u64, d_res: u64, d_x: u64, w_off: u32, dim: u32, eps_bits: u32, rows: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_xb)
+    _ = cm_set_arg_u64(1, d_q8)
+    _ = cm_set_arg_u64(2, d_res)
+    _ = cm_set_arg_u64(3, d_x)
+    _ = cm_set_arg_u64(4, cm_dptrs[0])
+    _ = cm_set_arg_u32(5, w_off)
+    _ = cm_set_arg_u32(6, dim)
+    _ = cm_set_arg_f32_bits(7, eps_bits)
+    cuda_launch(cm_tfuncs[PTXT_K_RMSNORM_Q8_1_FUSED], rows, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_turbo_quant_q8_rows(d_q8: u64, d_x: u64, k_dim: u32, rows: u32) cap(io) -> u32 =
+    let nb: u32 = k_dim >> 5
+    if nb == 0 or nb > 262144 { return 1 }
+    _ = cm_set_arg_u64(0, d_q8)
+    _ = cm_set_arg_u64(1, d_x)
+    _ = cm_set_arg_u32(2, nb)
+    cuda_launch(cm_tfuncs[PTXT_K_QUANT_Q8_1], ptxt_grid_4warps(nb), rows, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_turbo_gemm4(wtype: u32, d_y4: u64, d_q8_4: u64, d_x4_f32: u64, m: u32, k: u32, w_byte_off: u64) cap(io) -> u32 =
+    if m == 0 or m > 262144 { return 1 }
+    if wtype == 2 or wtype == 8 {
+        let k_id: u32 = if wtype == 2 { PTXT_K_Q4_0_DP4A_GEMM4 } else { PTXT_K_Q8_0_DP4A_GEMM4 }
+        _ = cm_set_arg_u64(0, d_y4)
+        _ = cm_set_arg_u64(1, cm_dptrs[0])
+        _ = cm_set_arg_u64(2, d_q8_4)
+        _ = cm_set_arg_u32(3, k >> 5)
+        _ = cm_set_arg_u32(4, m)
+        _ = cm_set_arg_u64(5, w_byte_off)
+        return cuda_launch(cm_tfuncs[k_id], ptxt_grid_4warps(m), 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+    }
+    if wtype == 12 or wtype == 14 {
+        let slot: u32 =
+            if u64(k) == cm_cfg[2] { if wtype == 12 { 10 } else { 11 } }
+            else if u64(k) == cm_cfg[3] { if wtype == 12 { 12 } else { 13 } }
+            else { 99 }
+        if slot < 16 and cm_jsfuncs[slot] != 0 {
+            _ = cm_set_arg_u64(0, d_y4)
+            _ = cm_set_arg_u64(1, cm_dptrs[0])
+            _ = cm_set_arg_u64(2, d_q8_4)
+            _ = cm_set_arg_u32(3, m)
+            _ = cm_set_arg_u64(4, w_byte_off)
+            return cuda_launch(cm_jsfuncs[slot], ptxjs_grid_4rows(m), 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+        }
+    }
+    cm_launch_gemm4(wtype, d_y4, d_x4_f32, m, k, w_byte_off)
+
+fn cm_launch_turbo_embed_to(d_dst: u64, tok_idx: u32, dim: u32) cap(io) -> u32 =
+    let k_id: u32 = if cm_cfg[21] == 2 { PTXT_K_EMBED_Q4_0 } else { PTXT_K_EMBED_Q8_0 }
+    _ = cm_set_arg_u64(0, d_dst)
+    _ = cm_set_arg_u64(1, cm_dptrs[0])
+    _ = cm_set_arg_u64(2, cm_dptrs[14])
+    _ = cm_set_arg_u32(3, dim)
+    _ = cm_set_arg_u64(4, cm_cfg[14])
+    _ = cm_set_arg_u32(5, tok_idx)
+    cuda_launch(cm_tfuncs[k_id], cm_grid_div_up(dim, 256), 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+fn cm_launch_turbo_argmax_at(d_out_8b: u64, d_logits: u64, vocab: u32) cap(io) -> u32 =
+    _ = cm_set_arg_u64(0, d_out_8b)
+    _ = cm_set_arg_u64(1, d_out_8b + 4)
+    _ = cm_set_arg_u64(2, d_logits)
+    _ = cm_set_arg_u32(3, vocab)
+    cuda_launch(cm_tfuncs[PTXT_K_ARGMAX], 1, 1, 1, 256, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr))
+
+// 4-Token Hardware-`dp4a` Batched GPU Forward Pass (`--turbo --vfuse` & fast 4-tok prefill!)
+fn cm_forward_batch4_turbo(tok0: u64, tok1: u64, tok2: u64, tok3: u64, base_pos: u64, out_toks_4: u64) cap(io) -> i64 =
+    if cm_cfg[0] == 0 or base_pos + 3 >= cm_cfg[10] or out_toks_4 == 0 { return -1 }
+    let dim: u32 = u32(cm_cfg[2])
+    let hdim: u32 = u32(cm_cfg[3])
+    let n_layers: u64 = cm_cfg[4]
+    let n_heads: u32 = u32(cm_cfg[5])
+    let n_kv: u32 = u32(cm_cfg[6])
+    let hd: u32 = u32(cm_cfg[7])
+    let kv_dim: u32 = u32(cm_cfg[8])
+    let vocab: u32 = u32(cm_cfg[9])
+    let sin_base: u32 = u32(cm_cfg[10] * (cm_cfg[7] >> 1))
+    let rope_mode: u32 = u32(cm_cfg[11])
+    let eps_bits: u32 = u32(cm_cfg[12])
+    let inv_sd_bits: u32 = u32(cm_cfg[13])
+    let lay_kv_st: u64 = cm_cfg[18]
+    let lay_sum_st: u64 = cm_cfg[24]
+    let cull_margin_bits: u32 = if base_pos >= 64 { f32_to_bits(12.0) } else { 0 }
+
+    _ = ptr_write_u32(ptr_of(cm_sc) + 32, tok0 & 0xFFFFFFFF)
+    _ = ptr_write_u32(ptr_of(cm_sc) + 36, tok1 & 0xFFFFFFFF)
+    _ = ptr_write_u32(ptr_of(cm_sc) + 40, tok2 & 0xFFFFFFFF)
+    _ = ptr_write_u32(ptr_of(cm_sc) + 44, tok3 & 0xFFFFFFFF)
+    if cm_htod_async(cm_dptrs[14], ptr_of(cm_sc) + 32, 16) != 0 { return -2 }
+
+    let t: u32 = 0
+    loop {
+        if t >= 4 { break }
+        if cm_launch_turbo_embed_to(cm_dptrs[17] + u64(t) * u64(dim) * 4, t, dim) != 0 { return -3 }
+        t = t + 1
+    }
+    if cm_launch_turbo_rmsnorm_q8_rows(cm_dptrs[18], cm_dptrs[27], 0, cm_dptrs[17], cm_anorm_off[0], dim, eps_bits, 4) != 0 { return -4 }
+
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let lay_off: u64 = l * lay_kv_st
+        let sum_off: u64 = l * lay_sum_st
+
+        if cm_launch_turbo_gemm4(cm_wq_t[l], cm_dptrs[20], cm_dptrs[27], cm_dptrs[18], dim, dim, cm_wq_off[l]) != 0 { return -5 }
+        if cm_launch_turbo_gemm4(cm_wk_t[l], cm_dptrs[21], cm_dptrs[27], cm_dptrs[18], kv_dim, dim, cm_wk_off[l]) != 0 { return -6 }
+        if cm_launch_turbo_gemm4(cm_wv_t[l], cm_dptrs[22], cm_dptrs[27], cm_dptrs[18], kv_dim, dim, cm_wv_off[l]) != 0 { return -7 }
+
+        t = 0
+        loop {
+            if t >= 4 { break }
+            let pos_t: u32 = u32(base_pos) + t
+            let dq_t: u64 = cm_dptrs[20] + u64(t) * u64(dim) * 4
+            let dk_t: u64 = cm_dptrs[21] + u64(t) * u64(kv_dim) * 4
+            let dv_t: u64 = cm_dptrs[22] + u64(t) * u64(kv_dim) * 4
+            let do_t: u64 = cm_dptrs[18] + u64(t) * u64(dim) * 4
+            if cm_launch_turbo_rope_kv(dq_t, dk_t, dv_t, l, n_heads, n_kv, hd, pos_t, sin_base, rope_mode, lay_off) != 0 { return -8 }
+            if (pos_t & 15) == 15 {
+                if cm_launch_kv_summarize(pos_t >> 4, hd, n_kv, lay_off, sum_off) != 0 { return -9 }
+            }
+            if cm_launch_turbo_flash_attn(do_t, dq_t, n_heads, n_kv, hd, pos_t + 1, inv_sd_bits, cull_margin_bits, lay_off, sum_off) != 0 { return -10 }
+            t = t + 1
+        }
+
+        if cm_launch_turbo_quant_q8_rows(cm_dptrs[27], cm_dptrs[18], dim, 4) != 0 { return -11 }
+        if cm_launch_turbo_gemm4(cm_wo_t[l], cm_dptrs[19], cm_dptrs[27], cm_dptrs[18], dim, dim, cm_wo_off[l]) != 0 { return -12 }
+        if cm_launch_turbo_rmsnorm_q8_rows(cm_dptrs[18], cm_dptrs[27], cm_dptrs[17], cm_dptrs[19], cm_fnorm_off[l], dim, eps_bits, 4) != 0 { return -13 }
+
+        if cm_launch_turbo_gemm4(cm_wgate_t[l], cm_dptrs[23], cm_dptrs[27], cm_dptrs[18], hdim, dim, cm_wgate_off[l]) != 0 { return -14 }
+        if cm_launch_turbo_gemm4(cm_wup_t[l], cm_dptrs[24], cm_dptrs[27], cm_dptrs[18], hdim, dim, cm_wup_off[l]) != 0 { return -15 }
+        if cm_launch_swiglu(cm_dptrs[23], cm_dptrs[23], cm_dptrs[24], hdim * 4) != 0 { return -16 }
+        if cm_launch_turbo_quant_q8_rows(cm_dptrs[27], cm_dptrs[23], hdim, 4) != 0 { return -17 }
+        if cm_launch_turbo_gemm4(cm_wdown_t[l], cm_dptrs[19], cm_dptrs[27], cm_dptrs[23], dim, hdim, cm_wdown_off[l]) != 0 { return -18 }
+
+        let next_norm_off: u32 = if l + 1 < n_layers { cm_anorm_off[l + 1] } else { u32(cm_cfg[15]) }
+        if cm_launch_turbo_rmsnorm_q8_rows(cm_dptrs[18], cm_dptrs[27], cm_dptrs[17], cm_dptrs[19], next_norm_off, dim, eps_bits, 4) != 0 { return -19 }
+
+        l = l + 1
+    }
+
+    if cm_launch_turbo_gemm4(u32(cm_cfg[22]), cm_dptrs[25], cm_dptrs[27], cm_dptrs[18], vocab, dim, cm_cfg[16]) != 0 { return -20 }
+    t = 0
+    loop {
+        if t >= 4 { break }
+        if cm_launch_turbo_argmax_at(cm_dptrs[26] + u64(t) * 8, cm_dptrs[25] + u64(t) * u64(vocab) * 4, vocab) != 0 { return -21 }
+        t = t + 1
+    }
+    if cm_dtoh_async(ptr_of(cm_sc) + 48, cm_dptrs[26], 32) != 0 { return -22 }
+    if cm_stream_sync() != 0 { return -23 }
+
+    t = 0
+    loop {
+        if t >= 4 { break }
+        let win: u32 = ptr_read_u32(ptr_of(cm_sc) + 48 + u64(t) * 8)
+        _ = ptr_write_u32(out_toks_4 + u64(t) * 4, u64(win))
+        t = t + 1
+    }
+    0
+
+// Lossless (`diff == 0`) Hardware-`dp4a` GPU `--turbo --vfuse` speculative decode step!
+fn cm_vfuse_step_gpu_turbo(cur_tok: u32, pos: u64, max_emit: u64, out_toks_dst: u64) cap(io) -> u64 =
+    if max_emit == 0 or cm_cfg[0] == 0 { return 0 }
+    let kd: u32 = cm_vfuse_ngram_draft3(cur_tok)
+    if kd == 0 or max_emit == 1 or pos + 3 >= cm_cfg[10] {
+        let nxt: u64 = cm_forward_token_jit(u64(cur_tok), pos)
+        if nxt == 0xFFFFFFFFFFFFFFFF { return 0 }
+        _ = ptr_write_u32(out_toks_dst, nxt & 0xFFFFFFFF)
+        _ = cm_vfuse_push_tok(cur_tok)
+        cm_vf_meta[1] = cm_vf_meta[1] + 1
+        cm_vf_meta[4] = cm_vf_meta[4] + 1
+        return 1
+    }
+    let d0: u32 = cm_vf_draft[0]
+    let d1: u32 = if kd >= 2 { cm_vf_draft[1] } else { d0 }
+    let d2: u32 = if kd >= 3 { cm_vf_draft[2] } else { d1 }
+    if cm_forward_batch4_turbo(u64(cur_tok), u64(d0), u64(d1), u64(d2), pos, ptr_of(cm_vf_tgt4)) != 0 {
+        return 0
+    }
+    let t0: u32 = cm_vf_tgt4[0]
+    let t1: u32 = cm_vf_tgt4[1]
+    let t2: u32 = cm_vf_tgt4[2]
+    let t3: u32 = cm_vf_tgt4[3]
+    let acc: u32 = gmk_vfuse_accept_count_3(d0, t0, d1, t1, d2, t2, kd)
+    let want: u64 = u64(acc) + 1
+    if want > max_emit { want = max_emit }
+
     _ = cm_vfuse_push_tok(cur_tok)
     let e: u64 = 0
     loop {
@@ -2846,6 +3479,214 @@ fn cm_run_selftest_kernels() cap(io) -> u32 =
        and cm_stream_sync() == 0
        and cuda_memcpy_dtoh(ptr_of(cm_st_c), d_c, 4 * 4) == 0 {
         pass_cnt = pass_cnt + cm_st_check_vec("ptxt_q6_k_dp4a_gemv", ptr_of(cm_st_c), ptr_of(cm_st_ref), 4)
+    }
+
+    // --- Test 16: ptxjs_q4_0_gemv_2row (specialized nb=2, odd M=7, 2 rows/warp) ---
+    let b16: u64 = 0
+    loop {
+        if b16 >= 2 { break }
+        let k: u64 = 0
+        loop {
+            if k >= 31 { break }
+            cm_st_a[(b16 << 5) + k] = f32(i64(((b16 * 5 + k * 7) & 15)) - 7) * 0.0078125
+            k = k + 1
+        }
+        cm_st_a[(b16 << 5) + 31] = 127.0 * 0.0078125
+        b16 = b16 + 1
+    }
+    r = 0
+    loop {
+        if r >= 7 { break }
+        let acc: f32 = 0.0
+        let b: u64 = 0
+        loop {
+            if b >= 2 { break }
+            let boff: u64 = 32 + (r * 2 + b) * 18
+            let d_h16: u32 = if ((r + b) & 1) == 0 { 0x3800 } else { 0x3400 }
+            let d_f: f32 = if ((r + b) & 1) == 0 { 0.5 } else { 0.25 }
+            cm_st_w[boff] = u8(d_h16 & 255)
+            cm_st_w[boff + 1] = u8((d_h16 >> 8) & 255)
+            let bsum: f32 = 0.0
+            let k: u64 = 0
+            loop {
+                if k >= 16 { break }
+                let qlo: u32 = u32((r * 5 + b * 3 + k) & 15)
+                let qhi: u32 = u32((r * 7 + b * 11 + k * 3) & 15)
+                cm_st_w[boff + 2 + k] = u8(qlo | (qhi << 4))
+                bsum = bsum + f32(i64(qlo) - 8) * cm_st_a[(b << 5) + k]
+                bsum = bsum + f32(i64(qhi) - 8) * cm_st_a[(b << 5) + 16 + k]
+                k = k + 1
+            }
+            acc = acc + d_f * bsum
+            b = b + 1
+        }
+        cm_st_ref[r] = acc
+        r = r + 1
+    }
+    _ = cuda_memcpy_htod(d_a, ptr_of(cm_st_a), 64 * 4)
+    _ = cuda_memcpy_htod(d_w, ptr_of(cm_st_w), 32 + 7 * 2 * 18)
+    _ = cm_set_arg_u64(0, d_s)
+    _ = cm_set_arg_u64(1, d_a)
+    _ = cm_set_arg_u32(2, 2)
+    let q16_ok: u32 = if cuda_launch(cm_tfuncs[PTXT_K_QUANT_Q8_1], 1, 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr)) == 0 { 1 } else { 0 }
+    if q16_ok == 1 and cm_jit_load_js_slot(0, PTXJS_K_Q4_0_GEMV_2ROW, 2, 0) == 0 {
+        _ = cm_set_arg_u64(0, d_c)
+        _ = cm_set_arg_u64(1, d_w)
+        _ = cm_set_arg_u64(2, d_s)
+        _ = cm_set_arg_u32(3, 7)
+        _ = cm_set_arg_u64(4, 32)
+        if cuda_launch(cm_jsfuncs[0], ptxjs_grid_8rows(7), 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr)) == 0
+           and cm_stream_sync() == 0
+           and cuda_memcpy_dtoh(ptr_of(cm_st_c), d_c, 7 * 4) == 0 {
+            pass_cnt = pass_cnt + cm_st_check_vec("ptxjs_q4_0_gemv_2row", ptr_of(cm_st_c), ptr_of(cm_st_ref), 7)
+        }
+    }
+
+    // --- Test 17: ptxjs_qkv_fused_q4_0 (dim=64, kv_dim=32, single fused Q+K+V launch!) ---
+    let wq_off17: u64 = 0
+    let wk_off17: u64 = 64 * 2 * 18 // 2304
+    let wv_off17: u64 = wk_off17 + 32 * 2 * 18 // 3456 (fits in 4096B? 3456+1152=4608 -> use d_a/d_b! d_b is 24576B!)
+    let d_wbig: u64 = cuda_malloc(8192)
+    if d_wbig != 0 {
+        // Build Q (64 rows), K (32 rows), V (32 rows) in cm_pdesc_h (8192B host scratch!)
+        let tot17: u64 = 128
+        r = 0
+        loop {
+            if r >= tot17 { break }
+            let acc: f32 = 0.0
+            let b: u64 = 0
+            loop {
+                if b >= 2 { break }
+                let boff: u64 = (r * 2 + b) * 18
+                cm_pdesc_h[boff] = 0x00; cm_pdesc_h[boff + 1] = 0x34 // d = 0.25
+                let bsum: f32 = 0.0
+                let k: u64 = 0
+                loop {
+                    if k >= 16 { break }
+                    let qlo: u32 = u32((r * 3 + b * 5 + k) & 15)
+                    let qhi: u32 = u32((r * 7 + b * 11 + k * 3) & 15)
+                    cm_pdesc_h[boff + 2 + k] = u8(qlo | (qhi << 4))
+                    bsum = bsum + f32(i64(qlo) - 8) * cm_st_a[(b << 5) + k]
+                    bsum = bsum + f32(i64(qhi) - 8) * cm_st_a[(b << 5) + 16 + k]
+                    k = k + 1
+                }
+                acc = acc + 0.25 * bsum
+                b = b + 1
+            }
+            cm_st_ref[r] = acc
+            r = r + 1
+        }
+        _ = cuda_memcpy_htod(d_wbig, ptr_of(cm_pdesc_h), tot17 * 2 * 18)
+        if cm_jit_load_js_slot(8, PTXJS_K_QKV_FUSED_Q4_0, 64, 32) == 0 {
+            _ = cm_set_arg_u64(0, d_c)         // Q [64]
+            _ = cm_set_arg_u64(1, d_c + 256)   // K [32]
+            _ = cm_set_arg_u64(2, d_c + 384)   // V [32]
+            _ = cm_set_arg_u64(3, d_wbig)
+            _ = cm_set_arg_u64(4, d_s)         // Q8_1 from Test 16
+            _ = cm_set_arg_u64(5, wq_off17)
+            _ = cm_set_arg_u64(6, wk_off17)
+            _ = cm_set_arg_u64(7, wv_off17)
+            if cuda_launch(cm_jsfuncs[8], ptxjs_grid_4rows(128), 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr)) == 0
+               and cm_stream_sync() == 0
+               and cuda_memcpy_dtoh(ptr_of(cm_st_c), d_c, 128 * 4) == 0 {
+                pass_cnt = pass_cnt + cm_st_check_vec("ptxjs_qkv_fused_q4_0", ptr_of(cm_st_c), ptr_of(cm_st_ref), 128)
+            }
+        }
+        _ = cuda_free(d_wbig)
+    }
+
+    // --- Test 18: ptxjs_q4_k_dp4a_gemm4 (specialized n_sb=1, M=4, K=256, 4 tokens) ---
+    let t18: u64 = 0
+    loop {
+        if t18 >= 4 { break }
+        let b18: u64 = 0
+        loop {
+            if b18 >= 8 { break }
+            let k: u64 = 0
+            loop {
+                if k >= 31 { break }
+                cm_st_a[t18 * 256 + (b18 << 5) + k] = f32(i64(((t18 * 7 + b18 * 5 + k * 3) & 15)) - 7) * 0.0078125
+                k = k + 1
+            }
+            cm_st_a[t18 * 256 + (b18 << 5) + 31] = 127.0 * 0.0078125
+            b18 = b18 + 1
+        }
+        t18 = t18 + 1
+    }
+    r = 0
+    loop {
+        if r >= 4 { break }
+        let boff: u64 = 16 + r * 144
+        cm_st_w[boff] = 0x00; cm_st_w[boff + 1] = 0x34 // d = 0.25
+        cm_st_w[boff + 2] = 0x00; cm_st_w[boff + 3] = 0x30 // dmin = 0.125
+        let j: u64 = 0
+        loop {
+            if j >= 12 { break }
+            cm_st_w[boff + 4 + j] = u8(((r * 17 + j * 11 + 5) & 63) | (((j + r) & 3) << 6))
+            j = j + 1
+        }
+        j = 0
+        loop {
+            if j >= 128 { break }
+            let lo: u32 = u32((r * 7 + j * 3) & 15)
+            let hi: u32 = u32((r * 5 + j * 11 + 1) & 15)
+            cm_st_w[boff + 16 + j] = u8(lo | (hi << 4))
+            j = j + 1
+        }
+        t18 = 0
+        loop {
+            if t18 >= 4 { break }
+            let acc: f32 = 0.0
+            let sb_idx: u64 = 0
+            loop {
+                if sb_idx >= 8 { break }
+                let c: u64 = sb_idx >> 1
+                let hi: u64 = sb_idx & 1
+                let jj: u64 = sb_idx & 3
+                let b0: u32 = u32(cm_st_w[boff + 4 + jj])
+                let b1: u32 = u32(cm_st_w[boff + 8 + jj])
+                let b2: u32 = u32(cm_st_w[boff + 12 + jj])
+                let sc_u: u32 = if sb_idx < 4 { b0 & 63 } else { (b2 & 15) | ((b0 >> 6) << 4) }
+                let mn_u: u32 = if sb_idx < 4 { b1 & 63 } else { (b2 >> 4) | ((b1 >> 6) << 4) }
+                let d_eff: f32 = 0.25 * f32(i64(sc_u))
+                let m_eff: f32 = 0.125 * f32(i64(mn_u))
+                let sq: f32 = 0.0
+                let sx: f32 = 0.0
+                let l: u64 = 0
+                loop {
+                    if l >= 32 { break }
+                    let qb: u32 = u32(cm_st_w[boff + 16 + (c << 5) + l])
+                    let qn: u32 = if hi == 0 { qb & 15 } else { (qb >> 4) & 15 }
+                    let xv: f32 = cm_st_a[t18 * 256 + (sb_idx << 5) + l]
+                    sq = sq + f32(i64(qn)) * xv
+                    sx = sx + xv
+                    l = l + 1
+                }
+                acc = acc + (d_eff * sq - m_eff * sx)
+                sb_idx = sb_idx + 1
+            }
+            cm_st_ref[t18 * 4 + r] = acc
+            t18 = t18 + 1
+        }
+        r = r + 1
+    }
+    _ = cuda_memcpy_htod(d_a, ptr_of(cm_st_a), 1024 * 4)
+    _ = cuda_memcpy_htod(d_w, ptr_of(cm_st_w), 16 + 4 * 144)
+    _ = cm_set_arg_u64(0, d_s) // out_q8 (4 * 8 * 36 = 1152 B <= 4096 B!)
+    _ = cm_set_arg_u64(1, d_a)
+    _ = cm_set_arg_u32(2, 8)
+    let q18_ok: u32 = if cuda_launch(cm_tfuncs[PTXT_K_QUANT_Q8_1], 2, 4, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr)) == 0 { 1 } else { 0 }
+    if q18_ok == 1 and cm_jit_load_js_slot(10, PTXJS_K_Q4_K_DP4A_GEMM4, 1, 0) == 0 {
+        _ = cm_set_arg_u64(0, d_c)
+        _ = cm_set_arg_u64(1, d_w)
+        _ = cm_set_arg_u64(2, d_s)
+        _ = cm_set_arg_u32(3, 4)
+        _ = cm_set_arg_u64(4, 16)
+        if cuda_launch(cm_jsfuncs[10], ptxjs_grid_4rows(4), 1, 1, 128, 1, 1, 0, cm_dev_info[8], ptr_of(cm_arg_ptr)) == 0
+           and cm_stream_sync() == 0
+           and cuda_memcpy_dtoh(ptr_of(cm_st_c), d_c, 16 * 4) == 0 {
+            pass_cnt = pass_cnt + cm_st_check_vec("ptxjs_q4_k_dp4a_gemm4", ptr_of(cm_st_c), ptr_of(cm_st_ref), 16)
+        }
     }
 
     _ = cuda_free(d_a)
