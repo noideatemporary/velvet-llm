@@ -21,6 +21,7 @@ state k_swiglu_c:        [u32; 16].align(64)
 state k_wtile_pool:      [u8; 526336].align(64)   // 32 threads x 16448B (64B staggered!) L1d weight tile
 state k_dwtile_pool:     [f32; 16896].align(64)   // 32 threads x 2112B (64B staggered!) L1d scale tile
 state k_taily_pool:      [f32; 4096].align(64)    // 32 threads x 512B (+0..255 scratch, +256..383 acc4..7)
+state k_ns_pool:         [i32; 32768].align(64)   // 32 threads x 4096B (1024 i32s: Q4_0_8x8 / Q6_K neg-sum table)
 state k_f16_inited:      [u64; 1].align(64)
 state k_has_vnni:        [u64; 1].align(64)
 state k_vnni_inited:     [u64; 1].align(64)
@@ -275,10 +276,10 @@ fn quantize_f32_to_q8_1(x_ptr: u64, out_qs: u64, out_ds: u64, K: u64) cap(io) ->
     let pq: u64 = out_qs
     let pd: u64 = out_ds
     let rem: u64 = K >> 5
+    _ = simd_splat_i32(vabs, 0x7FFFFFFF)
+    _ = simd_load(vpack, p_pack)
     loop {
         if rem == 0 { break }
-        _ = simd_splat_i32(vabs, 0x7FFFFFFF)
-        _ = simd_load(vpack, p_pack)
         _ = simd_load(x0, px)
         _ = simd_load(x1, px + 32)
         _ = simd_load(x2, px + 64)
@@ -290,28 +291,18 @@ fn quantize_f32_to_q8_1(x_ptr: u64, out_qs: u64, out_ds: u64, K: u64) cap(io) ->
         _ = simd_max_f32(m0, m0, m1)
         _ = simd_and(m1, x3, vabs)
         _ = simd_max_f32(m0, m0, m1)
-        _ = simd_store(m0, ptmp)
-        _ = simd_end()
+        let amax: f32 = simd_hmax_f32(m0)
 
-        let amax: f32 = bits_to_f32(u32(ptr_read_u32(ptmp)))
-        let lane: u64 = 1
-        loop {
-            if lane >= 8 { break }
-            let fv: f32 = bits_to_f32(u32(ptr_read_u32(ptmp + (lane << 2))))
-            if fv > amax { amax = fv }
-            lane = lane + 1
-        }
         let d: f32 = amax * 0.007874015748031496
         let c127: f32 = 127.0
         let id: f32 = if amax > 0.0 { c127 / amax } else { 0.0 }
         _ = ptr_write_u32(ptmp + 124, u64(f32_to_bits(id)))
 
         _ = simd_bcast_f32(vid, ptmp + 124)
-        _ = simd_load(vpack, p_pack)
-        _ = simd_load(x0, px);      _ = simd_mul_f32(m0, x0, vid); _ = simd_cvt_f32_i32(q0, m0)
-        _ = simd_load(x1, px + 32); _ = simd_mul_f32(m0, x1, vid); _ = simd_cvt_f32_i32(q1, m0)
-        _ = simd_load(x2, px + 64); _ = simd_mul_f32(m0, x2, vid); _ = simd_cvt_f32_i32(q2, m0)
-        _ = simd_load(x3, px + 96); _ = simd_mul_f32(m0, x3, vid); _ = simd_cvt_f32_i32(q3, m0)
+        _ = simd_mul_f32(m0, x0, vid); _ = simd_cvt_f32_i32(q0, m0)
+        _ = simd_mul_f32(m0, x1, vid); _ = simd_cvt_f32_i32(q1, m0)
+        _ = simd_mul_f32(m0, x2, vid); _ = simd_cvt_f32_i32(q2, m0)
+        _ = simd_mul_f32(m0, x3, vid); _ = simd_cvt_f32_i32(q3, m0)
 
         _ = simd_add_i32(m0, q0, q1)
         _ = simd_add_i32(m1, q2, q3)
@@ -322,7 +313,6 @@ fn quantize_f32_to_q8_1(x_ptr: u64, out_qs: u64, out_ds: u64, K: u64) cap(io) ->
         _ = simd_shuffle_u8(q1, q1, vpack); _ = simd_store(q1, ptmp + 32)
         _ = simd_shuffle_u8(q2, q2, vpack); _ = simd_store(q2, ptmp + 64)
         _ = simd_shuffle_u8(q3, q3, vpack); _ = simd_store(q3, ptmp + 96)
-        _ = simd_end()
 
         _ = ptr_write_u32(pq,      ptr_read_u32(ptmp))
         _ = ptr_write_u32(pq + 4,  ptr_read_u32(ptmp + 16))
@@ -343,6 +333,7 @@ fn quantize_f32_to_q8_1(x_ptr: u64, out_qs: u64, out_ds: u64, K: u64) cap(io) ->
         pd = pd + 16
         rem = rem - 1
     }
+    _ = simd_end()
     0
 
 // Quantize one token's f32[K] vector directly into packed-8 panel slot `slot` (0..7).
@@ -532,14 +523,15 @@ fn rmsnorm_quantize_q8_1(out_f32: u64, out_qs: u64, out_ds: u64, x_ptr: u64, w_p
     let pq: u64 = out_qs
     let pd: u64 = out_ds
     let n_blk: u64 = dim >> 5
+    _ = simd_bcast_f32(sc, prb)
+    _ = simd_splat_i32(vabs, 0x7FFFFFFF)
+    _ = simd_load(vpack, p_pack)
     loop {
         if n_blk == 0 { break }
-        _ = simd_bcast_f32(sc, prb)
-        _ = simd_splat_i32(vabs, 0x7FFFFFFF)
-        _ = simd_load(x0, px);      _ = simd_load(w0, pw);      _ = simd_mul_f32(x0, x0, sc); _ = simd_mul_f32(x0, x0, w0); _ = simd_store(x0, pyt)
-        _ = simd_load(x1, px + 32); _ = simd_load(w0, pw + 32); _ = simd_mul_f32(x1, x1, sc); _ = simd_mul_f32(x1, x1, w0); _ = simd_store(x1, pyt + 32)
-        _ = simd_load(x2, px + 64); _ = simd_load(w0, pw + 64); _ = simd_mul_f32(x2, x2, sc); _ = simd_mul_f32(x2, x2, w0); _ = simd_store(x2, pyt + 64)
-        _ = simd_load(x3, px + 96); _ = simd_load(w0, pw + 96); _ = simd_mul_f32(x3, x3, sc); _ = simd_mul_f32(x3, x3, w0); _ = simd_store(x3, pyt + 96)
+        _ = simd_load(x0, px);      _ = simd_load(w0, pw);      _ = simd_mul_f32(x0, x0, sc); _ = simd_mul_f32(x0, x0, w0)
+        _ = simd_load(x1, px + 32); _ = simd_load(w0, pw + 32); _ = simd_mul_f32(x1, x1, sc); _ = simd_mul_f32(x1, x1, w0)
+        _ = simd_load(x2, px + 64); _ = simd_load(w0, pw + 64); _ = simd_mul_f32(x2, x2, sc); _ = simd_mul_f32(x2, x2, w0)
+        _ = simd_load(x3, px + 96); _ = simd_load(w0, pw + 96); _ = simd_mul_f32(x3, x3, sc); _ = simd_mul_f32(x3, x3, w0)
         if po != 0 {
             _ = simd_store(x0, po); _ = simd_store(x1, po + 32); _ = simd_store(x2, po + 64); _ = simd_store(x3, po + 96)
             po = po + 128
@@ -547,28 +539,18 @@ fn rmsnorm_quantize_q8_1(out_f32: u64, out_qs: u64, out_ds: u64, x_ptr: u64, w_p
         _ = simd_and(m0, x0, vabs); _ = simd_and(m1, x1, vabs); _ = simd_max_f32(m0, m0, m1)
         _ = simd_and(m1, x2, vabs); _ = simd_max_f32(m0, m0, m1)
         _ = simd_and(m1, x3, vabs); _ = simd_max_f32(m0, m0, m1)
-        _ = simd_store(m0, ptmp)
-        _ = simd_end()
+        let amax: f32 = simd_hmax_f32(m0)
 
-        let amax: f32 = bits_to_f32(u32(ptr_read_u32(ptmp)))
-        let lane: u64 = 1
-        loop {
-            if lane >= 8 { break }
-            let fv: f32 = bits_to_f32(u32(ptr_read_u32(ptmp + (lane << 2))))
-            if fv > amax { amax = fv }
-            lane = lane + 1
-        }
         let d: f32 = amax * 0.007874015748031496
         let c127: f32 = 127.0
         let id: f32 = if amax > 0.0 { c127 / amax } else { 0.0 }
         _ = ptr_write_u32(ptmp + 124, u64(f32_to_bits(id)))
 
         _ = simd_bcast_f32(m0, ptmp + 124)
-        _ = simd_load(vpack, p_pack)
-        _ = simd_load(x0, pyt);      _ = simd_mul_f32(a0, x0, m0); _ = simd_cvt_f32_i32(a0, a0)
-        _ = simd_load(x1, pyt + 32); _ = simd_mul_f32(a1, x1, m0); _ = simd_cvt_f32_i32(a1, a1)
-        _ = simd_load(x2, pyt + 64); _ = simd_mul_f32(a2, x2, m0); _ = simd_cvt_f32_i32(a2, a2)
-        _ = simd_load(x3, pyt + 96); _ = simd_mul_f32(a3, x3, m0); _ = simd_cvt_f32_i32(a3, a3)
+        _ = simd_mul_f32(a0, x0, m0); _ = simd_cvt_f32_i32(a0, a0)
+        _ = simd_mul_f32(a1, x1, m0); _ = simd_cvt_f32_i32(a1, a1)
+        _ = simd_mul_f32(a2, x2, m0); _ = simd_cvt_f32_i32(a2, a2)
+        _ = simd_mul_f32(a3, x3, m0); _ = simd_cvt_f32_i32(a3, a3)
         _ = simd_add_i32(m0, a0, a1)
         _ = simd_add_i32(m1, a2, a3)
         let slo: i64 = i64(simd_hsum_i32(m0))
@@ -577,7 +559,6 @@ fn rmsnorm_quantize_q8_1(out_f32: u64, out_qs: u64, out_ds: u64, x_ptr: u64, w_p
         _ = simd_shuffle_u8(a1, a1, vpack); _ = simd_store(a1, ptmp + 32)
         _ = simd_shuffle_u8(a2, a2, vpack); _ = simd_store(a2, ptmp + 64)
         _ = simd_shuffle_u8(a3, a3, vpack); _ = simd_store(a3, ptmp + 96)
-        _ = simd_end()
 
         _ = ptr_write_u32(pq,      ptr_read_u32(ptmp))
         _ = ptr_write_u32(pq + 4,  ptr_read_u32(ptmp + 16))
@@ -596,6 +577,7 @@ fn rmsnorm_quantize_q8_1(out_f32: u64, out_qs: u64, out_ds: u64, x_ptr: u64, w_p
         px = px + 128; pw = pw + 128; pq = pq + 32; pd = pd + 16
         n_blk = n_blk - 1
     }
+    _ = simd_end()
     0
 
 // Fused optional Residual-Add (`bx += res`) + RMSNorm + Packed-8 Q8_1 Quantize for 1 token!
@@ -773,24 +755,16 @@ fn quantize_f32_to_pack6_slot(x_ptr: u64, pqs_panel: u64, pds_panel: u64, slot: 
     let pq: u64 = pqs_panel + (slot << 5)
     let pd: u64 = pds_panel
     let rem: u64 = K >> 5
+    _ = simd_splat_i32(vabs, 0x7FFFFFFF)
+    _ = simd_load(vpack, p_pack)
     loop {
         if rem == 0 { break }
-        _ = simd_splat_i32(vabs, 0x7FFFFFFF)
         _ = simd_load(x0, px); _ = simd_load(x1, px + 32); _ = simd_load(x2, px + 64); _ = simd_load(x3, px + 96)
         _ = simd_and(m0, x0, vabs); _ = simd_and(m1, x1, vabs); _ = simd_max_f32(m0, m0, m1)
         _ = simd_and(m1, x2, vabs); _ = simd_max_f32(m0, m0, m1)
         _ = simd_and(m1, x3, vabs); _ = simd_max_f32(m0, m0, m1)
-        _ = simd_store(m0, ptmp)
-        _ = simd_end()
+        let amax: f32 = simd_hmax_f32(m0)
 
-        let amax: f32 = bits_to_f32(u32(ptr_read_u32(ptmp)))
-        let lane: u64 = 1
-        loop {
-            if lane >= 8 { break }
-            let fv: f32 = bits_to_f32(u32(ptr_read_u32(ptmp + (lane << 2))))
-            if fv > amax { amax = fv }
-            lane = lane + 1
-        }
         let d: f32 = amax * 0.007874015748031496
         let c127: f32 = 127.0
         let id: f32 = if amax > 0.0 { c127 / amax } else { 0.0 }
@@ -798,18 +772,16 @@ fn quantize_f32_to_pack6_slot(x_ptr: u64, pqs_panel: u64, pds_panel: u64, slot: 
         _ = ptr_write_u32(ptmp + 124, u64(f32_to_bits(id)))
 
         _ = simd_bcast_f32(vid, ptmp + 124)
-        _ = simd_load(vpack, p_pack)
-        _ = simd_load(x0, px);      _ = simd_mul_f32(m0, x0, vid); _ = simd_cvt_f32_i32(q0, m0)
-        _ = simd_load(x1, px + 32); _ = simd_mul_f32(m0, x1, vid); _ = simd_cvt_f32_i32(q1, m0)
-        _ = simd_load(x2, px + 64); _ = simd_mul_f32(m0, x2, vid); _ = simd_cvt_f32_i32(q2, m0)
-        _ = simd_load(x3, px + 96); _ = simd_mul_f32(m0, x3, vid); _ = simd_cvt_f32_i32(q3, m0)
+        _ = simd_mul_f32(m0, x0, vid); _ = simd_cvt_f32_i32(q0, m0)
+        _ = simd_mul_f32(m0, x1, vid); _ = simd_cvt_f32_i32(q1, m0)
+        _ = simd_mul_f32(m0, x2, vid); _ = simd_cvt_f32_i32(q2, m0)
+        _ = simd_mul_f32(m0, x3, vid); _ = simd_cvt_f32_i32(q3, m0)
         _ = simd_add_i32(m0, q0, q1); _ = simd_add_i32(m1, q2, q3); _ = simd_add_i32(m0, m0, m1)
         let neg8_sum: i64 = (0 - i64(simd_hsum_i32(m0))) << 3
         _ = simd_shuffle_u8(q0, q0, vpack); _ = simd_store(q0, ptmp)
         _ = simd_shuffle_u8(q1, q1, vpack); _ = simd_store(q1, ptmp + 32)
         _ = simd_shuffle_u8(q2, q2, vpack); _ = simd_store(q2, ptmp + 64)
         _ = simd_shuffle_u8(q3, q3, vpack); _ = simd_store(q3, ptmp + 96)
-        _ = simd_end()
 
         _ = ptr_write_u32(pq,      ptr_read_u32(ptmp));      _ = ptr_write_u32(pq + 4,  ptr_read_u32(ptmp + 16))
         _ = ptr_write_u32(pq + 8,  ptr_read_u32(ptmp + 32)); _ = ptr_write_u32(pq + 12, ptr_read_u32(ptmp + 48))
@@ -820,6 +792,7 @@ fn quantize_f32_to_pack6_slot(x_ptr: u64, pqs_panel: u64, pds_panel: u64, slot: 
 
         px = px + 128; pq = pq + 256; pd = pd + 64; rem = rem - 1
     }
+    _ = simd_end()
     0
 
 // Fused optional Residual-Add + RMSNorm + Compact Packed-8 Q8_1 Quantize for 1 token!
@@ -895,14 +868,15 @@ fn res_rmsnorm_quantize_pack6_slot(bx_t: u64, res_t: u64, w_ptr: u64, out_f32_t:
     let pq: u64 = pqs_panel + (slot << 5)
     let pd: u64 = pds_panel
     let n_blk: u64 = dim >> 5
+    _ = simd_bcast_f32(sc, prb)
+    _ = simd_splat_i32(vabs, 0x7FFFFFFF)
+    _ = simd_load(vpack, p_pack)
     loop {
         if n_blk == 0 { break }
-        _ = simd_bcast_f32(sc, prb)
-        _ = simd_splat_i32(vabs, 0x7FFFFFFF)
-        _ = simd_load(x0, px);      _ = simd_load(w0, pw);      _ = simd_mul_f32(x0, x0, sc); _ = simd_mul_f32(x0, x0, w0); _ = simd_store(x0, pyt)
-        _ = simd_load(x1, px + 32); _ = simd_load(w0, pw + 32); _ = simd_mul_f32(x1, x1, sc); _ = simd_mul_f32(x1, x1, w0); _ = simd_store(x1, pyt + 32)
-        _ = simd_load(x2, px + 64); _ = simd_load(w0, pw + 64); _ = simd_mul_f32(x2, x2, sc); _ = simd_mul_f32(x2, x2, w0); _ = simd_store(x2, pyt + 64)
-        _ = simd_load(x3, px + 96); _ = simd_load(w0, pw + 96); _ = simd_mul_f32(x3, x3, sc); _ = simd_mul_f32(x3, x3, w0); _ = simd_store(x3, pyt + 96)
+        _ = simd_load(x0, px);      _ = simd_load(w0, pw);      _ = simd_mul_f32(x0, x0, sc); _ = simd_mul_f32(x0, x0, w0)
+        _ = simd_load(x1, px + 32); _ = simd_load(w0, pw + 32); _ = simd_mul_f32(x1, x1, sc); _ = simd_mul_f32(x1, x1, w0)
+        _ = simd_load(x2, px + 64); _ = simd_load(w0, pw + 64); _ = simd_mul_f32(x2, x2, sc); _ = simd_mul_f32(x2, x2, w0)
+        _ = simd_load(x3, px + 96); _ = simd_load(w0, pw + 96); _ = simd_mul_f32(x3, x3, sc); _ = simd_mul_f32(x3, x3, w0)
         if po != 0 {
             _ = simd_store(x0, po); _ = simd_store(x1, po + 32); _ = simd_store(x2, po + 64); _ = simd_store(x3, po + 96)
             po = po + 128
@@ -910,17 +884,8 @@ fn res_rmsnorm_quantize_pack6_slot(bx_t: u64, res_t: u64, w_ptr: u64, out_f32_t:
         _ = simd_and(m0, x0, vabs); _ = simd_and(m1, x1, vabs); _ = simd_max_f32(m0, m0, m1)
         _ = simd_and(m1, x2, vabs); _ = simd_max_f32(m0, m0, m1)
         _ = simd_and(m1, x3, vabs); _ = simd_max_f32(m0, m0, m1)
-        _ = simd_store(m0, ptmp)
-        _ = simd_end()
+        let amax: f32 = simd_hmax_f32(m0)
 
-        let amax: f32 = bits_to_f32(u32(ptr_read_u32(ptmp)))
-        let lane: u64 = 1
-        loop {
-            if lane >= 8 { break }
-            let fv: f32 = bits_to_f32(u32(ptr_read_u32(ptmp + (lane << 2))))
-            if fv > amax { amax = fv }
-            lane = lane + 1
-        }
         let d: f32 = amax * 0.007874015748031496
         let c127: f32 = 127.0
         let id: f32 = if amax > 0.0 { c127 / amax } else { 0.0 }
@@ -928,18 +893,16 @@ fn res_rmsnorm_quantize_pack6_slot(bx_t: u64, res_t: u64, w_ptr: u64, out_f32_t:
         _ = ptr_write_u32(ptmp + 124, u64(f32_to_bits(id)))
 
         _ = simd_bcast_f32(m0, ptmp + 124)
-        _ = simd_load(vpack, p_pack)
-        _ = simd_load(x0, pyt);      _ = simd_mul_f32(a0, x0, m0); _ = simd_cvt_f32_i32(a0, a0)
-        _ = simd_load(x1, pyt + 32); _ = simd_mul_f32(a1, x1, m0); _ = simd_cvt_f32_i32(a1, a1)
-        _ = simd_load(x2, pyt + 64); _ = simd_mul_f32(a2, x2, m0); _ = simd_cvt_f32_i32(a2, a2)
-        _ = simd_load(x3, pyt + 96); _ = simd_mul_f32(a3, x3, m0); _ = simd_cvt_f32_i32(a3, a3)
+        _ = simd_mul_f32(a0, x0, m0); _ = simd_cvt_f32_i32(a0, a0)
+        _ = simd_mul_f32(a1, x1, m0); _ = simd_cvt_f32_i32(a1, a1)
+        _ = simd_mul_f32(a2, x2, m0); _ = simd_cvt_f32_i32(a2, a2)
+        _ = simd_mul_f32(a3, x3, m0); _ = simd_cvt_f32_i32(a3, a3)
         _ = simd_add_i32(m0, a0, a1); _ = simd_add_i32(m1, a2, a3); _ = simd_add_i32(m0, m0, m1)
         let neg8_sum: i64 = (0 - i64(simd_hsum_i32(m0))) << 3
         _ = simd_shuffle_u8(a0, a0, vpack); _ = simd_store(a0, ptmp)
         _ = simd_shuffle_u8(a1, a1, vpack); _ = simd_store(a1, ptmp + 32)
         _ = simd_shuffle_u8(a2, a2, vpack); _ = simd_store(a2, ptmp + 64)
         _ = simd_shuffle_u8(a3, a3, vpack); _ = simd_store(a3, ptmp + 96)
-        _ = simd_end()
 
         _ = ptr_write_u32(pq,      ptr_read_u32(ptmp));      _ = ptr_write_u32(pq + 4,  ptr_read_u32(ptmp + 16))
         _ = ptr_write_u32(pq + 8,  ptr_read_u32(ptmp + 32)); _ = ptr_write_u32(pq + 12, ptr_read_u32(ptmp + 48))
@@ -950,6 +913,7 @@ fn res_rmsnorm_quantize_pack6_slot(bx_t: u64, res_t: u64, w_ptr: u64, out_f32_t:
 
         px = px + 128; pw = pw + 128; pq = pq + 256; pd = pd + 64; n_blk = n_blk - 1
     }
+    _ = simd_end()
     0
 
 // Zero unused tail slots [slot_start..8) in a compact packed-8 panel
@@ -1081,27 +1045,106 @@ fn dequant_row_to_f32(w_ptr: u64, gtype: u64, row: u64, K: u64, out_f32: u64) ca
 // 4. 100% PURE-VEX Quantized GEMV Kernels (ZERO Legacy SSE Stalls!)
 // ---------------------------------------------------------------------------
 
-// Q8_0 2-row-per-iter CHUNK PURE-VEX AVX-VNNI / Pure-AVX2 kernel (1 simd_end per chunk!)
+// Q8_0 4-row-per-iter CHUNK PURE-VEX AVX-VNNI / Pure-AVX2 kernel (2x activation reuse, 4x MLP, 14 YMMs, 0 spills!)
 fn gemv_q8_0_chunk_ct[const VNNI: u64](pW: u64, pX: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n_blk: u64, p_lut: u64) cap(io) -> u64 =
     let acc0: Vec[f32, 8] = 0
     let acc1: Vec[f32, 8] = 0
+    let acc2: Vec[f32, 8] = 0
+    let acc3: Vec[f32, 8] = 0
     let vx: Vec[i8, 32] = 0
+    let vdx: Vec[f32, 8] = 0
     let vw0: Vec[i8, 32] = 0
     let vw1: Vec[i8, 32] = 0
     let va0: Vec[u8, 32] = 0
     let va1: Vec[u8, 32] = 0
-    let vsx0: Vec[i8, 32] = 0
-    let vsx1: Vec[i8, 32] = 0
     let z0: Vec[i32, 8] = 0
     let z1: Vec[i32, 8] = 0
-    let vdx: Vec[f32, 8] = 0
     let vdw: Vec[f32, 8] = 0
     let v_ones: Vec[i32, 8] = 0
     comptime if VNNI == 0 { _ = simd_splat_i32(v_ones, 0x00010001) }
     let r_bytes: u64 = n_blk * 34
     let r: u64 = r0
     loop {
-        if r + 1 >= r1 { break }
+        if r + 3 >= r1 { break }
+        let pw0: u64 = pW + r * r_bytes
+        let pw1: u64 = pw0 + r_bytes
+        let pw2: u64 = pw1 + r_bytes
+        let pw3: u64 = pw2 + r_bytes
+        let px: u64 = pX
+        let pxds: u64 = pXds
+        let rem: u64 = n_blk
+        _ = simd_xor(acc0, acc0, acc0)
+        _ = simd_xor(acc1, acc1, acc1)
+        _ = simd_xor(acc2, acc2, acc2)
+        _ = simd_xor(acc3, acc3, acc3)
+        loop {
+            if rem == 0 { break }
+            _ = simd_load(vx, px)
+            _ = simd_bcast_f32(vdx, pxds)
+
+            // Rows 0 & 1
+            _ = simd_load(vw0, pw0 + 2)
+            _ = simd_load(vw1, pw1 + 2)
+            _ = simd_sign_i8(va0, vw0, vw0); _ = simd_sign_i8(vw0, vx, vw0)
+            _ = simd_sign_i8(va1, vw1, vw1); _ = simd_sign_i8(vw1, vx, vw1)
+            comptime if VNNI == 1 {
+                _ = simd_xor(z0, z0, z0); _ = simd_xor(z1, z1, z1)
+                _ = simd_dpbusd(z0, va0, vw0)
+                _ = simd_dpbusd(z1, va1, vw1)
+            } else {
+                _ = simd_maddubs(z0, va0, vw0); _ = simd_madd_i16(z0, z0, v_ones)
+                _ = simd_maddubs(z1, va1, vw1); _ = simd_madd_i16(z1, z1, v_ones)
+            }
+            _ = simd_cvt_i32_f32(va0, z0)
+            _ = simd_cvt_i32_f32(va1, z1)
+            _ = simd_bcast_f32(vdw, p_lut + (u64(ptr_read_u16(pw0)) << 2))
+            _ = simd_mul_f32(vdw, vdw, vdx)
+            _ = simd_fma_f32(acc0, va0, vdw)
+            _ = simd_bcast_f32(vdw, p_lut + (u64(ptr_read_u16(pw1)) << 2))
+            _ = simd_mul_f32(vdw, vdw, vdx)
+            _ = simd_fma_f32(acc1, va1, vdw)
+
+            // Rows 2 & 3 (reusing vx and vdx!)
+            _ = simd_load(vw0, pw2 + 2)
+            _ = simd_load(vw1, pw3 + 2)
+            _ = simd_sign_i8(va0, vw0, vw0); _ = simd_sign_i8(vw0, vx, vw0)
+            _ = simd_sign_i8(va1, vw1, vw1); _ = simd_sign_i8(vw1, vx, vw1)
+            comptime if VNNI == 1 {
+                _ = simd_xor(z0, z0, z0); _ = simd_xor(z1, z1, z1)
+                _ = simd_dpbusd(z0, va0, vw0)
+                _ = simd_dpbusd(z1, va1, vw1)
+            } else {
+                _ = simd_maddubs(z0, va0, vw0); _ = simd_madd_i16(z0, z0, v_ones)
+                _ = simd_maddubs(z1, va1, vw1); _ = simd_madd_i16(z1, z1, v_ones)
+            }
+            _ = simd_cvt_i32_f32(va0, z0)
+            _ = simd_cvt_i32_f32(va1, z1)
+            _ = simd_bcast_f32(vdw, p_lut + (u64(ptr_read_u16(pw2)) << 2))
+            _ = simd_mul_f32(vdw, vdw, vdx)
+            _ = simd_fma_f32(acc2, va0, vdw)
+            _ = simd_bcast_f32(vdw, p_lut + (u64(ptr_read_u16(pw3)) << 2))
+            _ = simd_mul_f32(vdw, vdw, vdx)
+            _ = simd_fma_f32(acc3, va1, vdw)
+
+            pw0 = pw0 + 34
+            pw1 = pw1 + 34
+            pw2 = pw2 + 34
+            pw3 = pw3 + 34
+            px = px + 32
+            pxds = pxds + 16
+            rem = rem - 1
+        }
+        let s0: f32 = simd_hsum_f32(acc0)
+        let s1: f32 = simd_hsum_f32(acc1)
+        let s2: f32 = simd_hsum_f32(acc2)
+        let s3: f32 = simd_hsum_f32(acc3)
+        _ = ptr_write_u32(pY + (r << 2),       u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(pY + ((r + 1) << 2), u64(f32_to_bits(s1)))
+        _ = ptr_write_u32(pY + ((r + 2) << 2), u64(f32_to_bits(s2)))
+        _ = ptr_write_u32(pY + ((r + 3) << 2), u64(f32_to_bits(s3)))
+        r = r + 4
+    }
+    if r + 1 < r1 {
         let pw0: u64 = pW + r * r_bytes
         let pw1: u64 = pw0 + r_bytes
         let px: u64 = pX
@@ -1112,21 +1155,21 @@ fn gemv_q8_0_chunk_ct[const VNNI: u64](pW: u64, pX: u64, pXds: u64, pY: u64, r0:
         loop {
             if rem == 0 { break }
             _ = simd_load(vx, px)
+            _ = simd_bcast_f32(vdx, pxds)
             _ = simd_load(vw0, pw0 + 2)
             _ = simd_load(vw1, pw1 + 2)
-            _ = simd_sign_i8(va0, vw0, vw0); _ = simd_sign_i8(vsx0, vx, vw0)
-            _ = simd_sign_i8(va1, vw1, vw1); _ = simd_sign_i8(vsx1, vx, vw1)
+            _ = simd_sign_i8(va0, vw0, vw0); _ = simd_sign_i8(vw0, vx, vw0)
+            _ = simd_sign_i8(va1, vw1, vw1); _ = simd_sign_i8(vw1, vx, vw1)
             comptime if VNNI == 1 {
                 _ = simd_xor(z0, z0, z0); _ = simd_xor(z1, z1, z1)
-                _ = simd_dpbusd(z0, va0, vsx0)
-                _ = simd_dpbusd(z1, va1, vsx1)
+                _ = simd_dpbusd(z0, va0, vw0)
+                _ = simd_dpbusd(z1, va1, vw1)
             } else {
-                _ = simd_maddubs(z0, va0, vsx0); _ = simd_madd_i16(z0, z0, v_ones)
-                _ = simd_maddubs(z1, va1, vsx1); _ = simd_madd_i16(z1, z1, v_ones)
+                _ = simd_maddubs(z0, va0, vw0); _ = simd_madd_i16(z0, z0, v_ones)
+                _ = simd_maddubs(z1, va1, vw1); _ = simd_madd_i16(z1, z1, v_ones)
             }
             _ = simd_cvt_i32_f32(va0, z0)
             _ = simd_cvt_i32_f32(va1, z1)
-            _ = simd_bcast_f32(vdx, pxds)
             _ = simd_bcast_f32(vdw, p_lut + (u64(ptr_read_u16(pw0)) << 2))
             _ = simd_mul_f32(vdw, vdw, vdx)
             _ = simd_fma_f32(acc0, va0, vdw)
@@ -1141,7 +1184,7 @@ fn gemv_q8_0_chunk_ct[const VNNI: u64](pW: u64, pX: u64, pXds: u64, pY: u64, r0:
         }
         let s0: f32 = simd_hsum_f32(acc0)
         let s1: f32 = simd_hsum_f32(acc1)
-        _ = ptr_write_u32(pY + (r << 2),     u64(f32_to_bits(s0)))
+        _ = ptr_write_u32(pY + (r << 2),       u64(f32_to_bits(s0)))
         _ = ptr_write_u32(pY + ((r + 1) << 2), u64(f32_to_bits(s1)))
         r = r + 2
     }
@@ -1155,12 +1198,12 @@ fn gemv_q8_0_chunk_ct[const VNNI: u64](pW: u64, pX: u64, pXds: u64, pY: u64, r0:
             if rem == 0 { break }
             _ = simd_load(vx, px)
             _ = simd_load(vw0, pw0 + 2)
-            _ = simd_sign_i8(va0, vw0, vw0); _ = simd_sign_i8(vsx0, vx, vw0)
+            _ = simd_sign_i8(va0, vw0, vw0); _ = simd_sign_i8(vw0, vx, vw0)
             comptime if VNNI == 1 {
                 _ = simd_xor(z0, z0, z0)
-                _ = simd_dpbusd(z0, va0, vsx0)
+                _ = simd_dpbusd(z0, va0, vw0)
             } else {
-                _ = simd_maddubs(z0, va0, vsx0); _ = simd_madd_i16(z0, z0, v_ones)
+                _ = simd_maddubs(z0, va0, vw0); _ = simd_madd_i16(z0, z0, v_ones)
             }
             _ = simd_cvt_i32_f32(va0, z0)
             _ = simd_bcast_f32(vdx, pxds)
@@ -1499,131 +1542,157 @@ fn gemv_q4_0_1row(pw0: u64, px: u64, pxds: u64, n_blk: u64, p_lut: u64, py: u64)
     if k_has_vnni[0] == 1 { return gemv_q4_0_1row_ct[1](pw0, px, pxds, n_blk, p_lut, py) }
     gemv_q4_0_1row_ct[0](pw0, px, pxds, n_blk, p_lut, py)
 
-// Helper: precompute [-8*slo x 4, -8*shi x 4] (i32) for Q6_K GEMV (`n_sb <= 8`, 256B per superblock)
+// Helper: AVX2-vectorized precompute [-8*slo x 4, -8*shi x 4] (i32) for Q6_K GEMV (256B/superblock)
 fn k_q6k_prep_ns(pX: u64, n_sb: u64, p_ns_base: u64) cap(io) -> u64 =
+    let v_u1: Vec[u8, 32] = 0
+    let v_ones: Vec[i32, 8] = 0
+    let vx: Vec[i8, 32] = 0
+    let vt: Vec[i32, 8] = 0
+    _ = simd_splat_u8(v_u1, 1)
+    _ = simd_splat_i32(v_ones, 0x00010001)
     let n_b: u64 = n_sb << 3
+    let pxb: u64 = pX
+    let dst: u64 = p_ns_base
     let bi: u64 = 0
     loop {
         if bi >= n_b { break }
-        let pxb: u64 = pX + (bi << 5)
-        let slo: i64 = 0
-        let j: u64 = 0
-        loop {
-            if j >= 16 { break }
-            slo = slo + i64(i8(ptr_read_u8(pxb + j)))
-            j = j + 1
-        }
-        let shi: i64 = 0
-        loop {
-            if j >= 32 { break }
-            shi = shi + i64(i8(ptr_read_u8(pxb + j)))
-            j = j + 1
-        }
+        _ = simd_load_128(vx, pxb)
+        _ = simd_maddubs(vt, v_u1, vx)
+        _ = simd_madd_i16(vt, vt, v_ones)
+        let slo: i64 = i64(simd_hsum_i32(vt))
+        _ = simd_load_128(vx, pxb + 16)
+        _ = simd_maddubs(vt, v_u1, vx)
+        _ = simd_madd_i16(vt, vt, v_ones)
+        let shi: i64 = i64(simd_hsum_i32(vt))
         let nlo: u64 = u64(u32((0 - slo) << 3))
         let nhi: u64 = u64(u32((0 - shi) << 3))
         let plo64: u64 = nlo | (nlo << 32)
         let phi64: u64 = nhi | (nhi << 32)
-        let dst: u64 = p_ns_base + (bi << 5)
         _ = ptr_write_u64(dst,      plo64)
         _ = ptr_write_u64(dst + 8,  plo64)
         _ = ptr_write_u64(dst + 16, phi64)
         _ = ptr_write_u64(dst + 24, phi64)
+        pxb = pxb + 32
+        dst = dst + 32
         bi = bi + 1
     }
+    _ = simd_end()
     0
 
-// ZERO-SPILL, ZERO-rep-stosb Q6_K PURE-VEX AVX-VNNI / Pure-AVX2 inner core (uses precomputed `p_ns_base`!)
+// CONTIGUOUS-STREAM, UNROLLED-HALF, ZERO-RELOAD, 2-WAY-FMA Q6_K PURE-VEX AVX-VNNI / Pure-AVX2 Core!
+//   - Streams monotonically forward through contiguous superblocks (`0..210..420..1260..`) so
+//     Intel L1D/L2 hardware stream prefetchers stay 100% locked at peak DDR5 bandwidth!
+//   - ZERO `vql` reloads (loads each 32B ql vector ONCE for both lo & hi nibbles!)
+//   - Unrolled h=0,1 + 64-bit packed scale loads (`sc64`) + 2 independent FMA chains (`sb0`, `sb1`)!
+//   - 13 YMMs (zero spills), 100% bit-exact VNNI == Pure-AVX2 (max_err=0)!
 fn gemv_q6_k_ns_core_ct[const VNNI: u64](pW: u64, pX: u64, pXds: u64, p_ns_base: u64, pY: u64,
                      r0: u64, r1: u64, n_sb: u64, p_lut: u64) cap(io) -> u64 =
-    let tot_acc: Vec[f32, 8] = 0
+    let tot0: Vec[f32, 8] = 0
     let sb0: Vec[f32, 8] = 0
     let sb1: Vec[f32, 8] = 0
     let v0f: Vec[u8, 32] = 0
     let m30: Vec[u8, 32] = 0
+    let v_ones: Vec[i32, 8] = 0
     let vql: Vec[u8, 32] = 0
     let vqh: Vec[u8, 32] = 0
+    let vx: Vec[i8, 32] = 0
+    let vdx: Vec[f32, 8] = 0
     let vq: Vec[u8, 32] = 0
     let vh: Vec[u8, 32] = 0
-    let vx: Vec[i8, 32] = 0
     let vz: Vec[i32, 8] = 0
-    let vsc: Vec[f32, 8] = 0
-    let vdx: Vec[f32, 8] = 0
-    let v_ones: Vec[i32, 8] = 0
     comptime if VNNI == 0 { _ = simd_splat_i32(v_ones, 0x00010001) }
     _ = simd_splat_u8(v0f, 0x0F)
     _ = simd_splat_u8(m30, 0x30)
     let p_i8: u64 = ptr_of(k_i8_lut)
     let r_bytes: u64 = n_sb * 210
+    let pw: u64 = pW + r0 * r_bytes
     let r: u64 = r0
     loop {
         if r >= r1 { break }
-        let pw: u64 = pW + r * r_bytes
         let px: u64 = pX
         let pxds: u64 = pXds
         let pns: u64 = p_ns_base
         let rem: u64 = n_sb
-        _ = simd_xor(tot_acc, tot_acc, tot_acc)
+        _ = simd_xor(tot0, tot0, tot0)
         loop {
             if rem == 0 { break }
             _ = simd_xor(sb0, sb0, sb0); _ = simd_xor(sb1, sb1, sb1)
-            let h: u64 = 0
-            loop {
-                if h >= 2 { break }
-                let ql_p: u64 = pw + (h << 6)
-                let qh_p: u64 = pw + 128 + (h << 5)
-                let sc_p: u64 = pw + 192 + (h << 3)
-                _ = simd_load(vqh, qh_p)
 
-                _ = simd_load(vql, ql_p)
-                _ = simd_and(vq, vql, v0f); _ = simd_shl_u16(vh, vqh, 4); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
-                _ = simd_load(vx, px); _ = simd_load(vz, pns)
-                comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) }
-                else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
-                _ = simd_cvt_i32_f32(vq, vz)
-                _ = simd_bcast_f32(vsc, p_i8 + (u64(ptr_read_u8(sc_p)) << 2))
-                _ = simd_bcast_f32(vh,  p_i8 + (u64(ptr_read_u8(sc_p + 1)) << 2))
-                _ = simd_merge_128(vsc, vsc, vh)
-                _ = simd_bcast_f32(vdx, pxds); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb0, vq, vsc)
+            // ---- Half h = 0 (unrolled; 1x 64-bit scale load; 0 vql reloads!) ----
+            let sc64: u64 = ptr_read_u64(pw + 192)
+            _ = simd_load(vqh, pw + 128)
+            _ = simd_load(vql, pw)
+            _ = simd_and(vq, vql, v0f); _ = simd_shl_u16(vh, vqh, 4); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px); _ = simd_load(vz, pns)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 << 2) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 6) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb0, vq, vz)
 
-                _ = simd_shr_u16(vq, vql, 4); _ = simd_and(vq, vq, v0f); _ = simd_and(vh, vqh, m30); _ = simd_or(vq, vq, vh)
-                _ = simd_load(vx, px + 64); _ = simd_load(vz, pns + 64)
-                comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) }
-                else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
-                _ = simd_cvt_i32_f32(vq, vz)
-                _ = simd_bcast_f32(vsc, p_i8 + (u64(ptr_read_u8(sc_p + 4)) << 2))
-                _ = simd_bcast_f32(vh,  p_i8 + (u64(ptr_read_u8(sc_p + 5)) << 2))
-                _ = simd_merge_128(vsc, vsc, vh)
-                _ = simd_bcast_f32(vdx, pxds + 32); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb1, vq, vsc)
+            _ = simd_shr_u16(vq, vql, 4); _ = simd_and(vq, vq, v0f); _ = simd_and(vh, vqh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 64); _ = simd_load(vz, pns + 64)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 >> 30) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 38) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds + 32); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb1, vq, vz)
 
-                _ = simd_load(vql, ql_p + 32)
-                _ = simd_and(vq, vql, v0f); _ = simd_shl_u16(vh, vqh, 2); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
-                _ = simd_load(vx, px + 32); _ = simd_load(vz, pns + 32)
-                comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) }
-                else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
-                _ = simd_cvt_i32_f32(vq, vz)
-                _ = simd_bcast_f32(vsc, p_i8 + (u64(ptr_read_u8(sc_p + 2)) << 2))
-                _ = simd_bcast_f32(vh,  p_i8 + (u64(ptr_read_u8(sc_p + 3)) << 2))
-                _ = simd_merge_128(vsc, vsc, vh)
-                _ = simd_bcast_f32(vdx, pxds + 16); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb0, vq, vsc)
+            _ = simd_load(vql, pw + 32)
+            _ = simd_and(vq, vql, v0f); _ = simd_shl_u16(vh, vqh, 2); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 32); _ = simd_load(vz, pns + 32)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 >> 14) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 22) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds + 16); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb0, vq, vz)
 
-                _ = simd_shr_u16(vq, vql, 4); _ = simd_and(vq, vq, v0f); _ = simd_shr_u16(vh, vqh, 2); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
-                _ = simd_load(vx, px + 96); _ = simd_load(vz, pns + 96)
-                comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) }
-                else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
-                _ = simd_cvt_i32_f32(vq, vz)
-                _ = simd_bcast_f32(vsc, p_i8 + (u64(ptr_read_u8(sc_p + 6)) << 2))
-                _ = simd_bcast_f32(vh,  p_i8 + (u64(ptr_read_u8(sc_p + 7)) << 2))
-                _ = simd_merge_128(vsc, vsc, vh)
-                _ = simd_bcast_f32(vdx, pxds + 48); _ = simd_mul_f32(vsc, vsc, vdx); _ = simd_fma_f32(sb1, vq, vsc)
+            _ = simd_shr_u16(vq, vql, 4); _ = simd_and(vq, vq, v0f); _ = simd_shr_u16(vh, vqh, 2); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 96); _ = simd_load(vz, pns + 96)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 >> 46) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 54) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds + 48); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb1, vq, vz)
 
-                px = px + 128; pxds = pxds + 64; pns = pns + 128; h = h + 1
-            }
+            // ---- Half h = 1 (unrolled; 1x 64-bit scale load; 0 vql reloads!) ----
+            sc64 = ptr_read_u64(pw + 200)
+            _ = simd_load(vqh, pw + 160)
+            _ = simd_load(vql, pw + 64)
+            _ = simd_and(vq, vql, v0f); _ = simd_shl_u16(vh, vqh, 4); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 128); _ = simd_load(vz, pns + 128)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 << 2) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 6) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds + 64); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb0, vq, vz)
+
+            _ = simd_shr_u16(vq, vql, 4); _ = simd_and(vq, vq, v0f); _ = simd_and(vh, vqh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 192); _ = simd_load(vz, pns + 192)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 >> 30) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 38) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds + 96); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb1, vq, vz)
+
+            _ = simd_load(vql, pw + 96)
+            _ = simd_and(vq, vql, v0f); _ = simd_shl_u16(vh, vqh, 2); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 160); _ = simd_load(vz, pns + 160)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 >> 14) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 22) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds + 80); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb0, vq, vz)
+
+            _ = simd_shr_u16(vq, vql, 4); _ = simd_and(vq, vq, v0f); _ = simd_shr_u16(vh, vqh, 2); _ = simd_and(vh, vh, m30); _ = simd_or(vq, vq, vh)
+            _ = simd_load(vx, px + 224); _ = simd_load(vz, pns + 224)
+            comptime if VNNI == 1 { _ = simd_dpbusd(vz, vq, vx) } else { _ = simd_maddubs(vx, vq, vx); _ = simd_madd_i16(vx, vx, v_ones); _ = simd_add_i32(vz, vz, vx) }
+            _ = simd_cvt_i32_f32(vq, vz)
+            _ = simd_bcast_f32(vz, p_i8 + ((sc64 >> 46) & 1020)); _ = simd_bcast_f32(vh, p_i8 + ((sc64 >> 54) & 1020)); _ = simd_merge_128(vz, vz, vh)
+            _ = simd_bcast_f32(vdx, pxds + 112); _ = simd_mul_f32(vz, vz, vdx); _ = simd_fma_f32(sb1, vq, vz)
+
             _ = simd_add_f32(sb0, sb0, sb1)
             _ = simd_bcast_f32(vdx, p_lut + (u64(ptr_read_u16(pw + 208)) << 2))
-            _ = simd_fma_f32(tot_acc, sb0, vdx)
-            pw = pw + 210; rem = rem - 1
+            _ = simd_fma_f32(tot0, sb0, vdx)
+
+            pw = pw + 210
+            px = px + 256; pxds = pxds + 128; pns = pns + 256
+            rem = rem - 1
         }
-        let total: f32 = simd_hsum_f32(tot_acc)
+        let total: f32 = simd_hsum_f32(tot0)
         _ = ptr_write_u32(pY + (r << 2), u64(f32_to_bits(total)))
         r = r + 1
     }
@@ -3733,7 +3802,144 @@ fn repack_q4_0_to_8x8_range(pSrc: u64, pDst: u64, n_blk: u64, g0: u64, g1: u64) 
     }
     0
 
-// Q4_0_8x8 16-row (2-group) B=1 PURE-VEX AVX-VNNI / Pure-AVX2 GEMV (0 LUT, 1-insn F16C, 0 hsum, <=14 YMMs!)
+// Helper: AVX2-vectorized precompute of exact integer `(-8 * sum(q_x))` per 32-elem block
+// for 0-ULP B=1 == B>1 parity in `gemv_q4_0_8x8_ns_chunk_ct`!
+fn k_q4_8x8_prep_ns(pX: u64, n_blk: u64, p_ns: u64) cap(io) -> u64 =
+    let v_u1: Vec[u8, 32] = 0
+    let v_ones: Vec[i32, 8] = 0
+    let vx: Vec[i8, 32] = 0
+    let vt: Vec[i32, 8] = 0
+    _ = simd_splat_u8(v_u1, 1)
+    _ = simd_splat_i32(v_ones, 0x00010001)
+    let pxb: u64 = pX
+    let pdst: u64 = p_ns
+    let rem: u64 = n_blk
+    loop {
+        if rem == 0 { break }
+        _ = simd_load(vx, pxb)
+        _ = simd_maddubs(vt, v_u1, vx)
+        _ = simd_madd_i16(vt, vt, v_ones)
+        let s: i64 = i64(simd_hsum_i32(vt))
+        _ = ptr_write_u32(pdst, u64(u32((0 - s) << 3)))
+        pxb = pxb + 32
+        pdst = pdst + 4
+        rem = rem - 1
+    }
+    _ = simd_end()
+    0
+
+// Q4_0_8x8 MONOTONIC-STREAM 2-WAY-ILP B=1 PURE-VEX AVX-VNNI / Pure-AVX2 GEMV!
+//   - Streams 100% monotonically forward through contiguous 144B 8-row groups so Intel
+//     L1D/L2 hardware stream prefetchers stay locked at peak DDR5 bandwidth!
+//   - Splits each block's 8 dot-products across 2 independent integer accumulators (`z0`, `z1`)
+//     for 2x dpbusd/maddubs ILP while keeping EXACT 0-ULP integer associativity with B>1 GEMM!
+//   - Uses precomputed exact integer `-8 * sum(q_x)` (`p_ns`): 1 FMA/group, 0-ULP B=1 == B>1 parity!
+//   - 14 YMMs (pure vector -> 16 YMMs available -> ZERO spills, VNNI == Pure-AVX2 max_err=0!)
+fn gemv_q4_0_8x8_ns_chunk_ct[const VNNI: u64](pW8: u64, pX: u64, pXds: u64, p_ns: u64, pY: u64, r0: u64, r1: u64, n_blk: u64) cap(io) -> u64 =
+    let acc0: Vec[f32, 8] = 0
+    let z0: Vec[i32, 8] = 0
+    let z1: Vec[i32, 8] = 0
+    let v0f: Vec[u8, 32] = 0
+    let vraw0: Vec[u8, 32] = 0
+    let vraw1: Vec[u8, 32] = 0
+    let vw0: Vec[u8, 32] = 0
+    let vw1: Vec[u8, 32] = 0
+    let vx0: Vec[i8, 32] = 0
+    let vx1: Vec[i8, 32] = 0
+    let vdx: Vec[f32, 8] = 0
+    let vdw: Vec[f32, 8] = 0
+    let v_ones: Vec[i32, 8] = 0
+    comptime if VNNI == 0 { _ = simd_splat_i32(v_ones, 0x00010001) }
+    _ = simd_splat_u8(v0f, 0x0F)
+    let g_bytes: u64 = n_blk * 144
+    let pw: u64 = pW8 + (r0 >> 3) * g_bytes
+    let r: u64 = r0
+    loop {
+        if r + 8 > r1 { break }
+        let px: u64 = pX
+        let pd: u64 = pXds
+        let pns: u64 = p_ns
+        let rem: u64 = n_blk
+        _ = simd_xor(acc0, acc0, acc0)
+        loop {
+            if rem == 0 { break }
+            _ = simd_bcast_f32(z0, pns)
+            _ = simd_xor(z1, z1, z1)
+
+            // v0 (k=0,4) & v2 (k=2,6) in parallel across z0 & z1!
+            _ = simd_load(vraw0, pw)
+            _ = simd_load(vraw1, pw + 64)
+            _ = simd_and(vw0, vraw0, v0f); _ = simd_bcast_f32(vx0, px)
+            _ = simd_and(vw1, vraw1, v0f); _ = simd_bcast_f32(vx1, px + 8)
+            comptime if VNNI == 1 {
+                _ = simd_dpbusd(z0, vw0, vx0)
+                _ = simd_dpbusd(z1, vw1, vx1)
+            } else {
+                _ = simd_maddubs(vw0, vw0, vx0); _ = simd_madd_i16(vw0, vw0, v_ones); _ = simd_add_i32(z0, z0, vw0)
+                _ = simd_maddubs(vw1, vw1, vx1); _ = simd_madd_i16(vw1, vw1, v_ones); _ = simd_add_i32(z1, z1, vw1)
+            }
+            _ = simd_shr_u16(vw0, vraw0, 4); _ = simd_and(vw0, vw0, v0f); _ = simd_bcast_f32(vx0, px + 16)
+            _ = simd_shr_u16(vw1, vraw1, 4); _ = simd_and(vw1, vw1, v0f); _ = simd_bcast_f32(vx1, px + 24)
+            comptime if VNNI == 1 {
+                _ = simd_dpbusd(z0, vw0, vx0)
+                _ = simd_dpbusd(z1, vw1, vx1)
+            } else {
+                _ = simd_maddubs(vw0, vw0, vx0); _ = simd_madd_i16(vw0, vw0, v_ones); _ = simd_add_i32(z0, z0, vw0)
+                _ = simd_maddubs(vw1, vw1, vx1); _ = simd_madd_i16(vw1, vw1, v_ones); _ = simd_add_i32(z1, z1, vw1)
+            }
+
+            // v1 (k=1,5) & v3 (k=3,7) in parallel across z0 & z1!
+            _ = simd_load(vraw0, pw + 32)
+            _ = simd_load(vraw1, pw + 96)
+            _ = simd_and(vw0, vraw0, v0f); _ = simd_bcast_f32(vx0, px + 4)
+            _ = simd_and(vw1, vraw1, v0f); _ = simd_bcast_f32(vx1, px + 12)
+            comptime if VNNI == 1 {
+                _ = simd_dpbusd(z0, vw0, vx0)
+                _ = simd_dpbusd(z1, vw1, vx1)
+            } else {
+                _ = simd_maddubs(vw0, vw0, vx0); _ = simd_madd_i16(vw0, vw0, v_ones); _ = simd_add_i32(z0, z0, vw0)
+                _ = simd_maddubs(vw1, vw1, vx1); _ = simd_madd_i16(vw1, vw1, v_ones); _ = simd_add_i32(z1, z1, vw1)
+            }
+            _ = simd_shr_u16(vw0, vraw0, 4); _ = simd_and(vw0, vw0, v0f); _ = simd_bcast_f32(vx0, px + 20)
+            _ = simd_shr_u16(vw1, vraw1, 4); _ = simd_and(vw1, vw1, v0f); _ = simd_bcast_f32(vx1, px + 28)
+            comptime if VNNI == 1 {
+                _ = simd_dpbusd(z0, vw0, vx0)
+                _ = simd_dpbusd(z1, vw1, vx1)
+            } else {
+                _ = simd_maddubs(vw0, vw0, vx0); _ = simd_madd_i16(vw0, vw0, v_ones); _ = simd_add_i32(z0, z0, vw0)
+                _ = simd_maddubs(vw1, vw1, vx1); _ = simd_madd_i16(vw1, vw1, v_ones); _ = simd_add_i32(z1, z1, vw1)
+            }
+
+            _ = simd_add_i32(z0, z0, z1)
+            _ = simd_bcast_f32(vdx, pd)
+            _ = simd_load_f16x8(vdw, pw + 128)
+            _ = simd_mul_f32(vdw, vdx, vdw)
+            _ = simd_cvt_i32_f32(z0, z0)
+            _ = simd_fma_f32(acc0, z0, vdw)
+
+            pw = pw + 144; px = px + 32; pd = pd + 16; pns = pns + 4; rem = rem - 1
+        }
+        _ = simd_store(acc0, pY + (r << 2))
+        r = r + 8
+    }
+    _ = simd_end()
+    0
+
+fn gemv_q4_0_8x8_ns_chunk(pW8: u64, pX: u64, pXds: u64, p_ns: u64, pY: u64, r0: u64, r1: u64, n_blk: u64) cap(io) -> u64 =
+    if k_has_vnni[0] == 1 { return gemv_q4_0_8x8_ns_chunk_ct[1](pW8, pX, pXds, p_ns, pY, r0, r1, n_blk) }
+    gemv_q4_0_8x8_ns_chunk_ct[0](pW8, pX, pXds, p_ns, pY, r0, r1, n_blk)
+
+fn gemv_q4_0_8x8_chunk(pW8: u64, pX: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n_blk: u64) cap(io) -> u64 =
+    if n_blk <= 512 {
+        let q4_ns: [i32; 512]
+        let p_ns: u64 = ptr_of(q4_ns)
+        _ = k_q4_8x8_prep_ns(pX, n_blk, p_ns)
+        return gemv_q4_0_8x8_ns_chunk(pW8, pX, pXds, p_ns, pY, r0, r1, n_blk)
+    }
+    if k_has_vnni[0] == 1 { return gemv_q4_0_8x8_chunk_ct[1](pW8, pX, pXds, pY, r0, r1, n_blk) }
+    gemv_q4_0_8x8_chunk_ct[0](pW8, pX, pXds, pY, r0, r1, n_blk)
+
+// Fallback Q4_0_8x8 B=1 GEMV for K > 16384 (n_blk > 512)
 fn gemv_q4_0_8x8_chunk_ct[const VNNI: u64](pW8: u64, pX: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n_blk: u64) cap(io) -> u64 =
     let acc0: Vec[f32, 8] = 0
     let acc1: Vec[f32, 8] = 0
@@ -3902,10 +4108,6 @@ fn gemv_q4_0_8x8_chunk_ct[const VNNI: u64](pW8: u64, pX: u64, pXds: u64, pY: u64
     }
     _ = simd_end()
     0
-
-fn gemv_q4_0_8x8_chunk(pW8: u64, pX: u64, pXds: u64, pY: u64, r0: u64, r1: u64, n_blk: u64) cap(io) -> u64 =
-    if k_has_vnni[0] == 1 { return gemv_q4_0_8x8_chunk_ct[1](pW8, pX, pXds, pY, r0, r1, n_blk) }
-    gemv_q4_0_8x8_chunk_ct[0](pW8, pX, pXds, pY, r0, r1, n_blk)
 
 // Pure-AVX2 Q4_0_8x8 8-Row x NT-Token (NT in 1..4, HALF in 0..1) Core (13 YMMs, ZERO spills!)
 fn gemm_q4_0_8x8_r8_avx2_ct[const NT: u64, const ACC: u64, const HALF: u64](
@@ -4818,6 +5020,7 @@ fn k_linear_range(pW: u64, gtype: u64, pBias: u64, pXqs: u64, pXds: u64, pXf32: 
     0
 
 fn k_gemv_worker(tid: u64, cb: u64) cap(io) -> u64 =
+    let active_nt: u64 = ptr_read_u64(cb + 264)
     let total_rows: u64 = ptr_read_u64(cb + 272)
     let chunk: u64 = ptr_read_u64(cb + 280)
     let pW: u64 = ptr_read_u64(cb + 288)
@@ -4828,14 +5031,99 @@ fn k_gemv_worker(tid: u64, cb: u64) cap(io) -> u64 =
     let K: u64 = ptr_read_u64(cb + 328)
     let gtype: u64 = ptr_read_u64(cb + 336)
     let pXf32: u64 = ptr_read_u64(cb + 344)
-    if gtype == 14 and (K >> 8) <= 8 {
-        // Precompute Q6_K integer [-8*slo, -8*shi] ONCE per thread (ZERO rep stosb, ZERO redundant loops!)
+    let base: u64 = active_nt * chunk
+    if gtype == 102 and (K >> 5) <= 1024 {
+        // Precompute exact Q4_0_8x8 (-8 * sum(q_x)) ONCE per thread in 4KB .bss slot (ZERO rep stosb!)
+        let n_blk: u64 = K >> 5
+        let p_ns: u64 = ptr_of(k_ns_pool) + ((tid & 31) << 12)
+        _ = k_q4_8x8_prep_ns(pXqs, n_blk, p_ns)
+        if active_nt <= 6 and (total_rows & 7) == 0 {
+            // Homogeneous P-core zero-atomic contiguous slice (1 unbroken DDR5 stream per core!)
+            let units: u64 = total_rows >> 3
+            let bu: u64 = units / active_nt
+            let ru: u64 = units - bu * active_nt
+            let my_u: u64 = bu + (if tid < ru { 1 } else { 0 })
+            let st_u: u64 = tid * bu + (if tid < ru { tid } else { ru })
+            let r0: u64 = st_u << 3
+            let r1: u64 = (st_u + my_u) << 3
+            if r0 < r1 {
+                _ = gemv_q4_0_8x8_ns_chunk(pW, pXqs, pXds, p_ns, pY, r0, r1, n_blk)
+                if pBias != 0 {
+                    let r: u64 = r0
+                    loop {
+                        if r >= r1 { break }
+                        let off: u64 = r << 2
+                        let yv: f32 = bits_to_f32(u32(ptr_read_u32(pY + off))) + bits_to_f32(u32(ptr_read_u32(pBias + off)))
+                        _ = ptr_write_u32(pY + off, u64(f32_to_bits(yv)))
+                        r = r + 1
+                    }
+                }
+            }
+            return 0
+        }
+        let r0: u64 = tid * chunk
+        let first: u64 = 1
+        loop {
+            if first == 1 {
+                first = 0
+            } else {
+                if base >= total_rows { break }
+                r0 = base + tp_steal_chunk(chunk)
+            }
+            if r0 >= total_rows { break }
+            let r1: u64 = r0 + chunk
+            if r1 > total_rows { r1 = total_rows }
+            _ = gemv_q4_0_8x8_ns_chunk(pW, pXqs, pXds, p_ns, pY, r0, r1, n_blk)
+            if pBias != 0 {
+                let r: u64 = r0
+                loop {
+                    if r >= r1 { break }
+                    let off: u64 = r << 2
+                    let yv: f32 = bits_to_f32(u32(ptr_read_u32(pY + off))) + bits_to_f32(u32(ptr_read_u32(pBias + off)))
+                    _ = ptr_write_u32(pY + off, u64(f32_to_bits(yv)))
+                    r = r + 1
+                }
+            }
+        }
+        return 0
+    }
+    if gtype == 14 and (K >> 8) <= 16 {
+        // Precompute Q6_K integer [-8*slo, -8*shi] ONCE per thread in 4KB .bss slot (ZERO rep stosb!)
         let n_sb: u64 = K >> 8
-        let p_ns: u64 = ptr_of(k_dwtile_pool) + (tid & 31) * 2112
+        let p_ns: u64 = ptr_of(k_ns_pool) + ((tid & 31) << 12)
         let p_lut: u64 = ptr_of(k_f16_lut)
         _ = k_q6k_prep_ns(pXqs, n_sb, p_ns)
+        if active_nt <= 6 {
+            // Homogeneous P-core zero-atomic contiguous slice (32MB unbroken DDR5 stream per core!)
+            let bu: u64 = total_rows / active_nt
+            let ru: u64 = total_rows - bu * active_nt
+            let my_u: u64 = bu + (if tid < ru { 1 } else { 0 })
+            let r0: u64 = tid * bu + (if tid < ru { tid } else { ru })
+            let r1: u64 = r0 + my_u
+            if r0 < r1 {
+                _ = gemv_q6_k_ns_core(pW, pXqs, pXds, p_ns, pY, r0, r1, n_sb, p_lut)
+                if pBias != 0 {
+                    let r: u64 = r0
+                    loop {
+                        if r >= r1 { break }
+                        let off: u64 = r << 2
+                        let yv: f32 = bits_to_f32(u32(ptr_read_u32(pY + off))) + bits_to_f32(u32(ptr_read_u32(pBias + off)))
+                        _ = ptr_write_u32(pY + off, u64(f32_to_bits(yv)))
+                        r = r + 1
+                    }
+                }
+            }
+            return 0
+        }
+        let r0: u64 = tid * chunk
+        let first: u64 = 1
         loop {
-            let r0: u64 = tp_steal_chunk(chunk)
+            if first == 1 {
+                first = 0
+            } else {
+                if base >= total_rows { break }
+                r0 = base + tp_steal_chunk(chunk)
+            }
             if r0 >= total_rows { break }
             let r1: u64 = r0 + chunk
             if r1 > total_rows { r1 = total_rows }
@@ -4853,8 +5141,29 @@ fn k_gemv_worker(tid: u64, cb: u64) cap(io) -> u64 =
         }
         return 0
     }
+    if active_nt <= 6 and (total_rows & 7) == 0 {
+        // Homogeneous P-core zero-atomic contiguous slice for Q8_0 / Q4_0 / K-quants / F32!
+        let units: u64 = total_rows >> 3
+        let bu: u64 = units / active_nt
+        let ru: u64 = units - bu * active_nt
+        let my_u: u64 = bu + (if tid < ru { 1 } else { 0 })
+        let st_u: u64 = tid * bu + (if tid < ru { tid } else { ru })
+        let r0: u64 = st_u << 3
+        let r1: u64 = (st_u + my_u) << 3
+        if r0 < r1 {
+            _ = k_linear_range(pW, gtype, pBias, pXqs, pXds, pXf32, pY, total_rows, K, 1, r0, r1)
+        }
+        return 0
+    }
+    let r0: u64 = tid * chunk
+    let first: u64 = 1
     loop {
-        let r0: u64 = tp_steal_chunk(chunk)
+        if first == 1 {
+            first = 0
+        } else {
+            if base >= total_rows { break }
+            r0 = base + tp_steal_chunk(chunk)
+        }
         if r0 >= total_rows { break }
         let r1: u64 = r0 + chunk
         if r1 > total_rows { r1 = total_rows }
@@ -5212,12 +5521,12 @@ fn swiglu_quantize_q8_1(gate_ptr: u64, up_ptr: u64, out_qs: u64, out_ds: u64, n:
     let pq: u64 = out_qs
     let pd: u64 = out_ds
     let rem: u64 = n >> 5
+    _ = simd_bcast_f32(v_sign,  p_sc)
+    _ = simd_bcast_f32(v_one,   p_sc + 44)
+    _ = simd_bcast_f32(v_log2e, p_sc + 12)
+    _ = simd_bcast_f32(v_abs,   p_sc + 52)
     loop {
         if rem == 0 { break }
-        _ = simd_bcast_f32(v_sign,  p_sc)
-        _ = simd_bcast_f32(v_one,   p_sc + 44)
-        _ = simd_bcast_f32(v_log2e, p_sc + 12)
-        _ = simd_bcast_f32(v_abs,   p_sc + 52)
         _ = simd_xor(m0, m0, m0)
         let sub: u64 = 0
         loop {
@@ -5247,24 +5556,15 @@ fn swiglu_quantize_q8_1(gate_ptr: u64, up_ptr: u64, out_qs: u64, out_ds: u64, n:
             _ = simd_and(vr, vg, v_abs); _ = simd_max_f32(m0, m0, vr)
             sub = sub + 1
         }
-        _ = simd_store(m0, ptmp)
-        _ = simd_end()
+        let amax: f32 = simd_hmax_f32(m0)
 
-        let amax: f32 = bits_to_f32(u32(ptr_read_u32(ptmp)))
-        let lane: u64 = 1
-        loop {
-            if lane >= 8 { break }
-            let fv: f32 = bits_to_f32(u32(ptr_read_u32(ptmp + (lane << 2))))
-            if fv > amax { amax = fv }
-            lane = lane + 1
-        }
         let d: f32 = amax * 0.007874015748031496
         let c127: f32 = 127.0
         let id: f32 = if amax > 0.0 { c127 / amax } else { 0.0 }
         _ = ptr_write_u32(ptmp + 124, u64(f32_to_bits(id)))
 
         _ = simd_bcast_f32(vc, ptmp + 124)
-        _ = simd_load(v_sign, p_pack)
+        _ = simd_load(m0, p_pack)
         _ = simd_load(vg, pyt);      _ = simd_mul_f32(vg, vg, vc); _ = simd_cvt_f32_i32(vg, vg)
         _ = simd_load(vu, pyt + 32); _ = simd_mul_f32(vu, vu, vc); _ = simd_cvt_f32_i32(vu, vu)
         _ = simd_load(vx, pyt + 64); _ = simd_mul_f32(vx, vx, vc); _ = simd_cvt_f32_i32(vx, vx)
@@ -5273,11 +5573,10 @@ fn swiglu_quantize_q8_1(gate_ptr: u64, up_ptr: u64, out_qs: u64, out_ds: u64, n:
         _ = simd_add_i32(vki, vx, vr)
         let slo: i64 = i64(simd_hsum_i32(vp))
         let shi: i64 = i64(simd_hsum_i32(vki))
-        _ = simd_shuffle_u8(vg, vg, v_sign); _ = simd_store(vg, ptmp)
-        _ = simd_shuffle_u8(vu, vu, v_sign); _ = simd_store(vu, ptmp + 32)
-        _ = simd_shuffle_u8(vx, vx, v_sign); _ = simd_store(vx, ptmp + 64)
-        _ = simd_shuffle_u8(vr, vr, v_sign); _ = simd_store(vr, ptmp + 96)
-        _ = simd_end()
+        _ = simd_shuffle_u8(vg, vg, m0); _ = simd_store(vg, ptmp)
+        _ = simd_shuffle_u8(vu, vu, m0); _ = simd_store(vu, ptmp + 32)
+        _ = simd_shuffle_u8(vx, vx, m0); _ = simd_store(vx, ptmp + 64)
+        _ = simd_shuffle_u8(vr, vr, m0); _ = simd_store(vr, ptmp + 96)
 
         _ = ptr_write_u32(pq,      ptr_read_u32(ptmp))
         _ = ptr_write_u32(pq + 4,  ptr_read_u32(ptmp + 16))
@@ -5296,6 +5595,7 @@ fn swiglu_quantize_q8_1(gate_ptr: u64, up_ptr: u64, out_qs: u64, out_ds: u64, n:
         pg = pg + 128; pu = pu + 128; pq = pq + 32; pd = pd + 16
         rem = rem - 1
     }
+    _ = simd_end()
     0
 
 // Fused 1-pass AVX2 SwiGLU + Packed-8 Q8_1 Quantization for 1 token slot (`cnt` multiple of 32)
@@ -5442,12 +5742,12 @@ fn swiglu_quantize_pack6_slot(gate_ptr: u64, up_ptr: u64, pqs_blk0: u64, pds_blk
     let pq: u64 = pqs_blk0 + (slot << 5)
     let pd: u64 = pds_blk0
     let rem: u64 = cnt >> 5
+    _ = simd_bcast_f32(v_sign,  p_sc)
+    _ = simd_bcast_f32(v_one,   p_sc + 44)
+    _ = simd_bcast_f32(v_log2e, p_sc + 12)
+    _ = simd_bcast_f32(v_abs,   p_sc + 52)
     loop {
         if rem == 0 { break }
-        _ = simd_bcast_f32(v_sign,  p_sc)
-        _ = simd_bcast_f32(v_one,   p_sc + 44)
-        _ = simd_bcast_f32(v_log2e, p_sc + 12)
-        _ = simd_bcast_f32(v_abs,   p_sc + 52)
         _ = simd_xor(m0, m0, m0)
         let sub: u64 = 0
         loop {
@@ -5474,17 +5774,8 @@ fn swiglu_quantize_pack6_slot(gate_ptr: u64, up_ptr: u64, pqs_blk0: u64, pds_blk
             _ = simd_and(vr, vg, v_abs); _ = simd_max_f32(m0, m0, vr)
             sub = sub + 1
         }
-        _ = simd_store(m0, ptmp)
-        _ = simd_end()
+        let amax: f32 = simd_hmax_f32(m0)
 
-        let amax: f32 = bits_to_f32(u32(ptr_read_u32(ptmp)))
-        let lane: u64 = 1
-        loop {
-            if lane >= 8 { break }
-            let fv: f32 = bits_to_f32(u32(ptr_read_u32(ptmp + (lane << 2))))
-            if fv > amax { amax = fv }
-            lane = lane + 1
-        }
         let d: f32 = amax * 0.007874015748031496
         let c127: f32 = 127.0
         let id: f32 = if amax > 0.0 { c127 / amax } else { 0.0 }
@@ -5492,18 +5783,17 @@ fn swiglu_quantize_pack6_slot(gate_ptr: u64, up_ptr: u64, pqs_blk0: u64, pds_blk
         _ = ptr_write_u32(ptmp + 124, u64(f32_to_bits(id)))
 
         _ = simd_bcast_f32(vc, ptmp + 124)
-        _ = simd_load(v_sign, p_pack)
+        _ = simd_load(m0, p_pack)
         _ = simd_load(vg, pyt);      _ = simd_mul_f32(vg, vg, vc); _ = simd_cvt_f32_i32(vg, vg)
         _ = simd_load(vu, pyt + 32); _ = simd_mul_f32(vu, vu, vc); _ = simd_cvt_f32_i32(vu, vu)
         _ = simd_load(vx, pyt + 64); _ = simd_mul_f32(vx, vx, vc); _ = simd_cvt_f32_i32(vx, vx)
         _ = simd_load(vr, pyt + 96); _ = simd_mul_f32(vr, vr, vc); _ = simd_cvt_f32_i32(vr, vr)
         _ = simd_add_i32(vp, vg, vu); _ = simd_add_i32(vki, vx, vr); _ = simd_add_i32(vp, vp, vki)
         let neg8_sum: i64 = (0 - i64(simd_hsum_i32(vp))) << 3
-        _ = simd_shuffle_u8(vg, vg, v_sign); _ = simd_store(vg, ptmp)
-        _ = simd_shuffle_u8(vu, vu, v_sign); _ = simd_store(vu, ptmp + 32)
-        _ = simd_shuffle_u8(vx, vx, v_sign); _ = simd_store(vx, ptmp + 64)
-        _ = simd_shuffle_u8(vr, vr, v_sign); _ = simd_store(vr, ptmp + 96)
-        _ = simd_end()
+        _ = simd_shuffle_u8(vg, vg, m0); _ = simd_store(vg, ptmp)
+        _ = simd_shuffle_u8(vu, vu, m0); _ = simd_store(vu, ptmp + 32)
+        _ = simd_shuffle_u8(vx, vx, m0); _ = simd_store(vx, ptmp + 64)
+        _ = simd_shuffle_u8(vr, vr, m0); _ = simd_store(vr, ptmp + 96)
 
         _ = ptr_write_u32(pq,      ptr_read_u32(ptmp));      _ = ptr_write_u32(pq + 4,  ptr_read_u32(ptmp + 16))
         _ = ptr_write_u32(pq + 8,  ptr_read_u32(ptmp + 32)); _ = ptr_write_u32(pq + 12, ptr_read_u32(ptmp + 48))
@@ -5514,6 +5804,7 @@ fn swiglu_quantize_pack6_slot(gate_ptr: u64, up_ptr: u64, pqs_blk0: u64, pds_blk
 
         pg = pg + 128; pu = pu + 128; pq = pq + 256; pd = pd + 64; rem = rem - 1
     }
+    _ = simd_end()
     0
 
 // ---------------------------------------------------------------------------
@@ -5634,7 +5925,8 @@ fn paged_attn_one_head(q_ptr: u64, out_ptr: u64, kv_pool: u64, blk_st: u64, lay_
     _ = simd_end()
     0
 
-fn k_paged_attn_worker(cb: u64) cap(io) -> u64 =
+fn k_paged_attn_worker(tid: u64, cb: u64) cap(io) -> u64 =
+    let active_nt: u64 = ptr_read_u64(cb + 264)
     let total_tasks: u64 = ptr_read_u64(cb + 272)
     let desc: u64 = ptr_read_u64(cb + 288)
     let kv_pool: u64 = ptr_read_u64(desc)
@@ -5652,8 +5944,15 @@ fn k_paged_attn_worker(cb: u64) cap(io) -> u64 =
     let dim_b: u64 = (n_heads * head_dim) << 2
     let hd_b: u64 = head_dim << 2
 
+    let task: u64 = tid
+    let first: u64 = 1
     loop {
-        let task: u64 = tp_steal_chunk(1)
+        if first == 1 {
+            first = 0
+        } else {
+            if active_nt >= total_tasks { break }
+            task = active_nt + tp_steal_chunk(1)
+        }
         if task >= total_tasks { break }
         let b: u64 = task / n_heads
         let h: u64 = task - b * n_heads
@@ -5741,6 +6040,7 @@ fn k_quant_pack8_worker(cb: u64) cap(io) -> u64 =
 // Kind 10: Stage 25 Comptime-Specialized Packed/K-Quant GEMM Worker
 //   a0=pW, a1=pXqs/pPqs, a2=pXds/pPds, a3=pY, a4=pBias, a5=K, a6=(is_packed<<48)|(gtype<<32)|B, a7=pXf32
 fn k_gemm_fast_worker(tid: u64, cb: u64) cap(io) -> u64 =
+    let active_nt: u64 = ptr_read_u64(cb + 264)
     let total_rows: u64 = ptr_read_u64(cb + 272)
     let chunk: u64 = ptr_read_u64(cb + 280)
     let pW: u64 = ptr_read_u64(cb + 288)
@@ -5754,8 +6054,16 @@ fn k_gemm_fast_worker(tid: u64, cb: u64) cap(io) -> u64 =
     let gtype: u64 = (gb >> 32) & 0xFFFF
     let B: u64 = gb & 0xFFFFFFFF
     let pXf32: u64 = ptr_read_u64(cb + 344)
+    let base: u64 = active_nt * chunk
+    let r0: u64 = tid * chunk
+    let first: u64 = 1
     loop {
-        let r0: u64 = tp_steal_chunk(chunk)
+        if first == 1 {
+            first = 0
+        } else {
+            if base >= total_rows { break }
+            r0 = base + tp_steal_chunk(chunk)
+        }
         if r0 >= total_rows { break }
         let r1: u64 = r0 + chunk
         if r1 > total_rows { r1 = total_rows }
@@ -5765,6 +6073,7 @@ fn k_gemm_fast_worker(tid: u64, cb: u64) cap(io) -> u64 =
 
 // Kind 11: Fused Q+K+V Packed/Comptime Worker (d+152 = is_packed)
 fn k_qkv_fast_worker(tid: u64, cb: u64) cap(io) -> u64 =
+    let active_nt: u64 = ptr_read_u64(cb + 264)
     let total_rows: u64 = ptr_read_u64(cb + 272)
     let chunk: u64 = ptr_read_u64(cb + 280)
     let d: u64 = ptr_read_u64(cb + 288)
@@ -5777,27 +6086,104 @@ fn k_qkv_fast_worker(tid: u64, cb: u64) cap(io) -> u64 =
     let pXf32: u64 = ptr_read_u64(d + 144)
     let is_packed: u64 = ptr_read_u64(d + 152)
     let dim_kv: u64 = dim + kv_dim
+    let eff_chunk: u64 = if B == 1 and chunk == 16 and total_rows >= 512 and (dim & 31) == 0 and (kv_dim & 31) == 0 { 32 } else { chunk }
+    let base: u64 = active_nt * eff_chunk
+    let tq: u64 = ptr_read_u64(d + 8)
+    let tk: u64 = ptr_read_u64(d + 40)
+    let tv: u64 = ptr_read_u64(d + 72)
+    let use_q4_ns: u64 = if B == 1 and (K >> 5) <= 1024 and (tq == 102 or tk == 102 or tv == 102) { 1 } else { 0 }
+    let p_ns: u64 = ptr_of(k_ns_pool) + ((tid & 31) << 12)
+    let n_blk: u64 = K >> 5
+    if use_q4_ns == 1 {
+        _ = k_q4_8x8_prep_ns(pXqs, n_blk, p_ns)
+    }
+    let s0: u64 = tid * eff_chunk
+    let first: u64 = 1
+    let static_mode: u64 = if B == 1 and active_nt <= 6 and (total_rows & 7) == 0 { 1 } else { 0 }
+    if static_mode == 1 {
+        let units: u64 = total_rows >> 3
+        let bu: u64 = units / active_nt
+        let ru: u64 = units - bu * active_nt
+        let my_u: u64 = bu + (if tid < ru { 1 } else { 0 })
+        let st_u: u64 = tid * bu + (if tid < ru { tid } else { ru })
+        s0 = st_u << 3
+        eff_chunk = my_u << 3
+        base = total_rows
+    }
     loop {
-        let s0: u64 = tp_steal_chunk(chunk)
-        if s0 >= total_rows { break }
-        let s1: u64 = s0 + chunk
+        if first == 1 {
+            first = 0
+        } else {
+            if base >= total_rows { break }
+            s0 = base + tp_steal_chunk(eff_chunk)
+        }
+        if s0 >= total_rows or eff_chunk == 0 { break }
+        let s1: u64 = s0 + eff_chunk
         if s1 > total_rows { s1 = total_rows }
         if s0 < dim {
             let e: u64 = if s1 < dim { s1 } else { dim }
-            _ = k_linear_range_fast(ptr_read_u64(d), ptr_read_u64(d + 8), ptr_read_u64(d + 16),
-                                    pXqs, pXds, pXf32, ptr_read_u64(d + 112), dim, K, B, s0, e, is_packed, tid)
+            if use_q4_ns == 1 and tq == 102 {
+                let pYq: u64 = ptr_read_u64(d + 112)
+                let pBq: u64 = ptr_read_u64(d + 16)
+                _ = gemv_q4_0_8x8_ns_chunk(ptr_read_u64(d), pXqs, pXds, p_ns, pYq, s0, e, n_blk)
+                if pBq != 0 {
+                    let r: u64 = s0
+                    loop {
+                        if r >= e { break }
+                        let off: u64 = r << 2
+                        let yv: f32 = bits_to_f32(u32(ptr_read_u32(pYq + off))) + bits_to_f32(u32(ptr_read_u32(pBq + off)))
+                        _ = ptr_write_u32(pYq + off, u64(f32_to_bits(yv)))
+                        r = r + 1
+                    }
+                }
+            } else {
+                _ = k_linear_range_fast(ptr_read_u64(d), tq, ptr_read_u64(d + 16),
+                                        pXqs, pXds, pXf32, ptr_read_u64(d + 112), dim, K, B, s0, e, is_packed, tid)
+            }
         }
         if s1 > dim and s0 < dim_kv {
             let ks0: u64 = if s0 > dim { s0 - dim } else { 0 }
             let ks1: u64 = (if s1 < dim_kv { s1 } else { dim_kv }) - dim
-            _ = k_linear_range_fast(ptr_read_u64(d + 32), ptr_read_u64(d + 40), ptr_read_u64(d + 48),
-                                    pXqs, pXds, pXf32, ptr_read_u64(d + 120), kv_dim, K, B, ks0, ks1, is_packed, tid)
+            if use_q4_ns == 1 and tk == 102 {
+                let pYk: u64 = ptr_read_u64(d + 120)
+                let pBk: u64 = ptr_read_u64(d + 48)
+                _ = gemv_q4_0_8x8_ns_chunk(ptr_read_u64(d + 32), pXqs, pXds, p_ns, pYk, ks0, ks1, n_blk)
+                if pBk != 0 {
+                    let r: u64 = ks0
+                    loop {
+                        if r >= ks1 { break }
+                        let off: u64 = r << 2
+                        let yv: f32 = bits_to_f32(u32(ptr_read_u32(pYk + off))) + bits_to_f32(u32(ptr_read_u32(pBk + off)))
+                        _ = ptr_write_u32(pYk + off, u64(f32_to_bits(yv)))
+                        r = r + 1
+                    }
+                }
+            } else {
+                _ = k_linear_range_fast(ptr_read_u64(d + 32), tk, ptr_read_u64(d + 48),
+                                        pXqs, pXds, pXf32, ptr_read_u64(d + 120), kv_dim, K, B, ks0, ks1, is_packed, tid)
+            }
         }
         if s1 > dim_kv {
             let vs0: u64 = if s0 > dim_kv { s0 - dim_kv } else { 0 }
             let vs1: u64 = s1 - dim_kv
-            _ = k_linear_range_fast(ptr_read_u64(d + 64), ptr_read_u64(d + 72), ptr_read_u64(d + 80),
-                                    pXqs, pXds, pXf32, ptr_read_u64(d + 128), kv_dim, K, B, vs0, vs1, is_packed, tid)
+            if use_q4_ns == 1 and tv == 102 {
+                let pYv: u64 = ptr_read_u64(d + 128)
+                let pBv: u64 = ptr_read_u64(d + 80)
+                _ = gemv_q4_0_8x8_ns_chunk(ptr_read_u64(d + 64), pXqs, pXds, p_ns, pYv, vs0, vs1, n_blk)
+                if pBv != 0 {
+                    let r: u64 = vs0
+                    loop {
+                        if r >= vs1 { break }
+                        let off: u64 = r << 2
+                        let yv: f32 = bits_to_f32(u32(ptr_read_u32(pYv + off))) + bits_to_f32(u32(ptr_read_u32(pBv + off)))
+                        _ = ptr_write_u32(pYv + off, u64(f32_to_bits(yv)))
+                        r = r + 1
+                    }
+                }
+            } else {
+                _ = k_linear_range_fast(ptr_read_u64(d + 64), tv, ptr_read_u64(d + 80),
+                                        pXqs, pXds, pXf32, ptr_read_u64(d + 128), kv_dim, K, B, vs0, vs1, is_packed, tid)
+            }
         }
     }
     0
@@ -5809,6 +6195,7 @@ fn k_qkv_fast_worker(tid: u64, cb: u64) cap(io) -> u64 =
 //   [7]=pGate, [8]=pUp, [9]=B, [10]=pXf32, [11]=in_packed,
 //   [12]=out_qs, [13]=out_ds, [14]=out_mode (0=f32 only, 1=SoA Q8_1, 2=Packed-8 Q8_1)
 fn k_gate_up_swiglu_quant_worker(tid: u64, cb: u64) cap(io) -> u64 =
+    let active_nt: u64 = ptr_read_u64(cb + 264)
     let hdim: u64 = ptr_read_u64(cb + 272)
     let chunk: u64 = ptr_read_u64(cb + 280)
     let d: u64 = ptr_read_u64(cb + 288)
@@ -5832,13 +6219,46 @@ fn k_gate_up_swiglu_quant_worker(tid: u64, cb: u64) cap(io) -> u64 =
     let out_ds_st: u64 = h_blks << 4
     let pqs_st: u64 = h_blks << 8
     let pds_st: u64 = h_blks << 6
+    let base: u64 = active_nt * chunk
+    let n_blk: u64 = K >> 5
+    let use_q4_ns: u64 = if B == 1 and n_blk <= 1024 and (tWg == 102 or tWu == 102) { 1 } else { 0 }
+    let p_ns: u64 = ptr_of(k_ns_pool) + ((tid & 31) << 12)
+    if use_q4_ns == 1 {
+        _ = k_q4_8x8_prep_ns(in_qs, n_blk, p_ns)
+    }
+    let r0: u64 = tid * chunk
+    let eff_ch: u64 = chunk
+    let first: u64 = 1
+    if B == 1 and active_nt <= 6 and (hdim & 31) == 0 {
+        let units: u64 = hdim >> 5
+        let bu: u64 = units / active_nt
+        let ru: u64 = units - bu * active_nt
+        let my_u: u64 = bu + (if tid < ru { 1 } else { 0 })
+        let st_u: u64 = tid * bu + (if tid < ru { tid } else { ru })
+        r0 = st_u << 5
+        eff_ch = my_u << 5
+        base = hdim
+    }
     loop {
-        let r0: u64 = tp_steal_chunk(chunk)
-        if r0 >= hdim { break }
-        let r1: u64 = r0 + chunk
+        if first == 1 {
+            first = 0
+        } else {
+            if base >= hdim { break }
+            r0 = base + tp_steal_chunk(eff_ch)
+        }
+        if r0 >= hdim or eff_ch == 0 { break }
+        let r1: u64 = r0 + eff_ch
         if r1 > hdim { r1 = hdim }
-        _ = k_linear_range_fast(pWg, tWg, 0, in_qs, in_ds, pXf32, pGate, hdim, K, B, r0, r1, in_pk, tid)
-        _ = k_linear_range_fast(pWu, tWu, 0, in_qs, in_ds, pXf32, pUp,   hdim, K, B, r0, r1, in_pk, tid)
+        if use_q4_ns == 1 and tWg == 102 {
+            _ = gemv_q4_0_8x8_ns_chunk(pWg, in_qs, in_ds, p_ns, pGate, r0, r1, n_blk)
+        } else {
+            _ = k_linear_range_fast(pWg, tWg, 0, in_qs, in_ds, pXf32, pGate, hdim, K, B, r0, r1, in_pk, tid)
+        }
+        if use_q4_ns == 1 and tWu == 102 {
+            _ = gemv_q4_0_8x8_ns_chunk(pWu, in_qs, in_ds, p_ns, pUp, r0, r1, n_blk)
+        } else {
+            _ = k_linear_range_fast(pWu, tWu, 0, in_qs, in_ds, pXf32, pUp,   hdim, K, B, r0, r1, in_pk, tid)
+        }
         let cnt: u64 = r1 - r0
         let blk0: u64 = r0 >> 5
         if out_mode == 2 {
@@ -6010,7 +6430,7 @@ fn k_paged_attn_pack8_worker(cb: u64) cap(io) -> u64 =
 fn tp_exec_task(tid: u64, kind: u64, cb: u64) cap(io) -> u64 =
     if kind == 1 { return k_gemv_worker(tid, cb) }
     if kind == 2 { return k_gemm_worker(cb) }
-    if kind == 3 { return k_paged_attn_worker(cb) }
+    if kind == 3 { return k_paged_attn_worker(tid, cb) }
     if kind == 4 { return k_swiglu_worker(cb) }
     if kind == 5 { return k_qkv_worker(cb) }
     if kind == 6 { return k_gate_up_swiglu_worker(cb) }
@@ -6039,9 +6459,58 @@ fn sample_rng_f32() cap(io) -> f32 =
     f32(i64(r >> 40)) * 5.960464477539063e-8
 
 fn sample_argmax(logits: u64, vocab: u64) cap(io) -> u64 =
+    if vocab == 0 { return 0 }
     let best_i: u64 = 0
     let best_v: f32 = bits_to_f32(u32(ptr_read_u32(logits)))
-    let i: u64 = 1
+    let i: u64 = 0
+    if vocab >= 256 {
+        let m0: Vec[f32, 8] = 0
+        let m1: Vec[f32, 8] = 0
+        let m2: Vec[f32, 8] = 0
+        let m3: Vec[f32, 8] = 0
+        let x0: Vec[f32, 8] = 0
+        let x1: Vec[f32, 8] = 0
+        let x2: Vec[f32, 8] = 0
+        let x3: Vec[f32, 8] = 0
+        loop {
+            if i + 256 > vocab { break }
+            let p: u64 = logits + (i << 2)
+            _ = simd_load(m0, p)
+            _ = simd_load(m1, p + 32)
+            _ = simd_load(m2, p + 64)
+            _ = simd_load(m3, p + 96)
+            let q: u64 = p + 128
+            let k: u64 = 1
+            loop {
+                if k >= 8 { break }
+                _ = simd_load(x0, q);      _ = simd_max_f32(m0, m0, x0)
+                _ = simd_load(x1, q + 32); _ = simd_max_f32(m1, m1, x1)
+                _ = simd_load(x2, q + 64); _ = simd_max_f32(m2, m2, x2)
+                _ = simd_load(x3, q + 96); _ = simd_max_f32(m3, m3, x3)
+                q = q + 128
+                k = k + 1
+            }
+            _ = simd_max_f32(m0, m0, m1)
+            _ = simd_max_f32(m2, m2, m3)
+            _ = simd_max_f32(m0, m0, m2)
+            let cm: f32 = simd_hmax_f32(m0)
+            if cm > best_v {
+                let j: u64 = i
+                let end: u64 = i + 256
+                loop {
+                    if j >= end { break }
+                    let v: f32 = bits_to_f32(u32(ptr_read_u32(logits + (j << 2))))
+                    if v > best_v {
+                        best_v = v
+                        best_i = j
+                    }
+                    j = j + 1
+                }
+            }
+            i = i + 256
+        }
+        _ = simd_end()
+    }
     loop {
         if i >= vocab { break }
         let v: f32 = bits_to_f32(u32(ptr_read_u32(logits + (i << 2))))

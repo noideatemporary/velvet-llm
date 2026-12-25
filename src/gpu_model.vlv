@@ -1,6 +1,7 @@
 // ===========================================================================
-// Velvet-LLM 100% Resident End-to-End Vulkan 1.3 GPU Transformer Engine
-// (`src/gpu_model.vlv`) — Unified Stage 25 `with GPU(spirv)` Shaders!
+// Velvet-LLM Turbo End-to-End Vulkan 1.3 GPU Transformer Engine
+// (`src/gpu_model.vlv`) — 11 Ultra-Lean Fused Single-Pass Mega-Kernels
+//                         + Batched GEMM4 Prefill + 4-Byte GPU Argmax!
 // ---------------------------------------------------------------------------
 // Expects caller to include:
 //   `std/linux.vlv`, `std/arena.vlv`, `std/simd.vlv`,
@@ -9,25 +10,719 @@
 //   `velvetc/vlv_spirv_backend.vlv`, `gpu/vk_compute.vlv`,
 //   `gpu/spirv_llm_kernels.vlv`.
 //
-// Supported 100% GPU-Resident Model Families (Zero Per-Layer CPU Round-Trips!):
-//   - SmolLM2-135M-Instruct-Q8_0 (Llama arch, Q8_0 weights, interleaved RoPE, tied LM head)
-//   - Qwen2.5-0.5B-Instruct-Q8_0 (Qwen2 arch, Q8_0 weights + F32 QKV bias, NeoX RoPE)
-//   - Qwen2.5-1.5B-Instruct-Q4_0 (Qwen2 arch, Q4_0 embed & layers + F32 QKV bias + Q6_K LM head, NeoX RoPE)
+// Supported 100% GPU-Resident Quant Formats:
+//   Q8_0 (8), Q4_0 (2), Q4_K (12), Q6_K (14), F16 (1), BF16 (30)
+//   (SmolLM2-135M-Q8_0, Qwen2.5-0.5B-Q8_0, Qwen2.5-1.5B-Q4_0, Q4_K_M, F16, BF16)
 //
-// Unified Stage 25 Single-Source GPU Pipelines (`@gpu_blob(...)` via `gku_m`):
-//   12 of 13 Vulkan pipelines are compiler-emitted `.rodata` SPIR-V 1.3 blobs
-//   from `src/gpu_kernels_unified.vlv` (`vk_embed_q8_0`, `vk_embed_q4_0`,
-//   `vk_rmsnorm_sq`, `vk_rmsnorm`, `vk_rope`, `vk_kv_scatter`, `vk_swiglu`,
-//   `vk_vec_add_off`, `vk_q8_0_gemv`, `vk_q4_0_gemv`, `vk_q6_k_gemv`,
-//   `vk_splitk_reduce`), paired with `gm_emit_paged_attention_off()` for
-//   dynamic-length GQA Online-Softmax Flash PagedAttention!
+// Turbo Vulkan 1.3 Optimizations (10 Ultra-Lean `with GPU(spirv)` Kernels
+//                                 + 1 Batched Causal Flash PagedAttention):
+//   1. GPU-Side 2-Stage Parallel Argmax (`gm_k_argmax`):
+//        `gpu_model_forward_greedy(tok_id, pos)` & `gpu_model_prefill_greedy(...)`
+//        execute 64-WG -> 1-WG argmax inside the SAME command buffer and read
+//        back ONLY 4 bytes (u32 token ID) instead of 200 KB–600 KB logits!
+//   2. Fused Residual Add + RMSNorm (`gm_k_res_rmsnorm`):
+//        Replaces 4 dispatches + 4 barriers per half-layer with 1 dispatch!
+//        Also handles plain RMSNorm (Layer 0 entry) via zero-bound `b_zero`.
+//   3. Unified Dual-Mode Single-Pass 2-Row Fused-Bias GEMV + Fused FFN SwiGLU
+//      (`gm_k_q8_0_dual`, `gm_k_q4_0_dual`):
+//        Mode 0: 2-row-per-WG single-pass GEMV with fused optional F32 bias!
+//        Mode 1: Fused FFN Gate + Up + SwiGLU in 1 dispatch (reads `xb` ONCE)!
+//        Exact normal+subnormal FP16 scale decode, aligned-load skip & `-8*x_sum`!
+//   4. Single-Pass 2-Row Q6_K (`gm_k_q6_k_gemv`), Q4_K (`gm_k_q4_k_gemv`),
+//      and F16/BF16 (`gm_k_f16_bf16_gemv`):
+//        Eliminates Split-K partial VRAM traffic & `vk_splitk_reduce` dispatches!
+//   5. Unified Batched RoPE Q + Fused RoPE K & K-Scatter + V-Scatter (`gm_k_rope_kv`),
+//      and Register-Resident Batched Causal GQA Flash PagedAttention (`gm_k_flash_attn`).
+//   6. Single-Pass Batched 4-Token GPU Prefill (`gm_k_q8_0_gemm4`, `gm_k_q4_0_gemm4`):
+//        Reads weights ONCE for 4 prompt tokens in a single command buffer,
+//        and skips redundant Attn/Wo/FFN on non-final prompt tokens at Layer L-1!
 // ===========================================================================
 
 include "gpu_kernels_unified.vlv"
 
+// ===========================================================================
+// PART 1: 10 Ultra-Lean Embedded Turbo SPIR-V 1.3 Kernels (`with GPU(spirv)`)
+//         LocalSize 64x1x1, <= 6 ABI params, smem[0..255], pure 32-bit math.
+// ===========================================================================
+
+// 0. Fused Residual Add + RMSNorm (1-pass, supports rows=1 & rows=4; bind b_zero for plain RMSNorm)
+//    SSBOs: b0=y, b1=res, b2=x, b3=w; PC: pc[0]=dim_eps, pc[1]=w_off
+//    Dispatch: (1, rows, 1)
+fn gm_k_res_rmsnorm(y_p: u64, res_p: u64, x_p: u64, w_p: u64, dim_eps: u32, w_off: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_y()
+    let dim: u32 = dim_eps & 65535
+    let eps: f32 = bits_to_f32(dim_eps & 0xFFFF0000)
+    let rbase: u32 = row * dim
+    let ss: f32 = 0.0
+    let i: u32 = tid
+    loop {
+        if i >= dim { break }
+        let idx: u64 = u64(rbase + i)
+        let v: f32 = gpu_load_f32(res_p, idx) + gpu_load_f32(x_p, idx)
+        _ = gpu_store_f32(res_p, idx, v)
+        ss = gpu_fma_f32(v, v, ss)
+        i = i + 64
+    }
+    _ = gpu_smem_store_f32(tid, ss)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid) + gpu_smem_load_f32(tid + step))
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let inv: f32 = gpu_rsqrt_f32(gpu_smem_load_f32(0) / gpu_i32_to_f32(i32(dim)) + eps)
+        _ = gpu_smem_store_f32(64, inv)
+    }
+    _ = gpu_bar_sync()
+    let inv_r: f32 = gpu_smem_load_f32(64)
+    i = tid
+    loop {
+        if i >= dim { break }
+        let idx: u64 = u64(rbase + i)
+        _ = gpu_store_f32(y_p, idx, gpu_load_f32(res_p, idx) * inv_r * gpu_load_f32(w_p, u64(w_off + i)))
+        i = i + 64
+    }
+    0
+
+// 1. Unified Q8_0 Dual-Mode Mega-Kernel:
+//      Mode 0 (nb_mode bit31==0): 2-Row-per-WG Single-Pass GEMV + optional F32 bias (`p2`)
+//      Mode 1 (nb_mode bit31==1): Fused FFN Gate(`p1`) + Up(`p2`) + SwiGLU!
+//    SSBOs: b0=out(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=nb_mode, pc[1]=p1(w_off or wg_off), pc[2]=p2(bias_off or wu_off)
+fn gm_k_q8_0_dual(out_p: u64, w_p: u64, x_p: u64, nb_mode: u32, p1: u32, p2: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let cid: u32 = gpu_ctaid_x()
+    let is_ffn: u32 = nb_mode >> 31
+    let nb: u32 = nb_mode & 0x7FFFFFFF
+    let row0: u32 = if is_ffn != 0 { cid } else { cid << 1 }
+    let row_bytes: u32 = nb * 34
+    let base0: u32 = p1 + row0 * row_bytes
+    let base1: u32 = if is_ffn != 0 { p2 + row0 * row_bytes } else { base0 + row_bytes }
+    let g4: u32 = (tid & 7) << 2
+    let acc0: f32 = 0.0
+    let acc1: f32 = 0.0
+    let b: u32 = tid >> 3
+    loop {
+        if b >= nb { break }
+        let xb: u32 = (b << 5) + g4
+        let x0: f32 = gpu_load_f32(x_p, u64(xb))
+        let x1: f32 = gpu_load_f32(x_p, u64(xb + 1))
+        let x2: f32 = gpu_load_f32(x_p, u64(xb + 2))
+        let x3: f32 = gpu_load_f32(x_p, u64(xb + 3))
+        let b34: u32 = b * 34
+        let r: u32 = 0
+        loop {
+            if r >= 2 { break }
+            let boff: u32 = (if r == 0 { base0 } else { base1 }) + b34
+            let h: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(boff >> 2))) >> ((boff & 2) << 3)) & 65535
+            let hm: u32 = h & 32767
+            let sg: u32 = (h & 32768) << 16
+            let ng: u32 = (0 - (hm >> 10)) >> 31
+            let d_sc: f32 = bits_to_f32(((sg + ((hm + 114688) << 13)) & (0 - ng)) + ((sg + f32_to_bits(gpu_i32_to_f32(i32(hm)) * 0.00000005960464477539063)) & (ng - 1)))
+            let qoff: u32 = boff + 2 + g4
+            let qw0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(qoff >> 2)))
+            let qw1: u32 = f32_to_bits(gpu_load_f32(w_p, u64((qoff >> 2) + 1)))
+            let qodd: u32 = (qoff >> 1) & 1
+            let pk: u32 = (qw0 & (qodd - 1)) + (((qw0 >> 16) + (qw1 << 16)) & (0 - qodd))
+            let b0: u32 = pk & 255
+            let b1: u32 = (pk >> 8) & 255
+            let b2: u32 = (pk >> 16) & 255
+            let b3: u32 = (pk >> 24) & 255
+            let dot: f32 = gpu_i32_to_f32(i32(b0 - ((b0 & 128) << 1))) * x0
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32(b1 - ((b1 & 128) << 1))), x1, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32(b2 - ((b2 & 128) << 1))), x2, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32(b3 - ((b3 & 128) << 1))), x3, dot)
+            if r == 0 { acc0 = gpu_fma_f32(d_sc, dot, acc0) } else { acc1 = gpu_fma_f32(d_sc, dot, acc1) }
+            r = r + 1
+        }
+        b = b + 8
+    }
+    _ = gpu_smem_store_f32(tid, acc0)
+    _ = gpu_smem_store_f32(tid + 64, acc1)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid) + gpu_smem_load_f32(tid + step))
+            _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(tid + 64 + step))
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let v0: f32 = gpu_smem_load_f32(0)
+        let v1: f32 = gpu_smem_load_f32(64)
+        if is_ffn != 0 {
+            let ev: f32 = gpu_ex2_f32((0.0 - v0) * 1.44269504)
+            _ = gpu_store_f32(out_p, u64(row0), (v0 / (1.0 + ev)) * v1)
+        } else {
+            if p2 != 0xFFFFFFFF {
+                v0 = v0 + gpu_load_f32(w_p, u64(p2 + row0))
+                v1 = v1 + gpu_load_f32(w_p, u64(p2 + row0 + 1))
+            }
+            _ = gpu_store_f32(out_p, u64(row0), v0)
+            _ = gpu_store_f32(out_p, u64(row0 + 1), v1)
+        }
+    }
+    0
+
+// 2. Unified Q4_0 Dual-Mode Mega-Kernel:
+//      Mode 0 (nb_mode bit31==0): 2-Row-per-WG Single-Pass GEMV + optional F32 bias (`p2`)
+//      Mode 1 (nb_mode bit31==1): Fused FFN Gate(`p1`) + Up(`p2`) + SwiGLU!
+//    Hoists xl0..3, xh0..3 & `xsum_n8` + exact FP16 decode + aligned-load skip!
+//    SSBOs: b0=out(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=nb_mode, pc[1]=p1(w_off or wg_off), pc[2]=p2(bias_off or wu_off)
+fn gm_k_q4_0_dual(out_p: u64, w_p: u64, x_p: u64, nb_mode: u32, p1: u32, p2: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let cid: u32 = gpu_ctaid_x()
+    let is_ffn: u32 = nb_mode >> 31
+    let nb: u32 = nb_mode & 0x7FFFFFFF
+    let row0: u32 = if is_ffn != 0 { cid } else { cid << 1 }
+    let row_bytes: u32 = nb * 18
+    let base0: u32 = p1 + row0 * row_bytes
+    let base1: u32 = if is_ffn != 0 { p2 + row0 * row_bytes } else { base0 + row_bytes }
+    let g4: u32 = (tid & 3) << 2
+    let acc0: f32 = 0.0
+    let acc1: f32 = 0.0
+    let b: u32 = tid >> 2
+    loop {
+        if b >= nb { break }
+        let xlo: u32 = (b << 5) + g4
+        let xhi: u32 = xlo + 16
+        let xl0: f32 = gpu_load_f32(x_p, u64(xlo))
+        let xl1: f32 = gpu_load_f32(x_p, u64(xlo + 1))
+        let xl2: f32 = gpu_load_f32(x_p, u64(xlo + 2))
+        let xl3: f32 = gpu_load_f32(x_p, u64(xlo + 3))
+        let xh0: f32 = gpu_load_f32(x_p, u64(xhi))
+        let xh1: f32 = gpu_load_f32(x_p, u64(xhi + 1))
+        let xh2: f32 = gpu_load_f32(x_p, u64(xhi + 2))
+        let xh3: f32 = gpu_load_f32(x_p, u64(xhi + 3))
+        let xsum_n8: f32 = (0.0 - 8.0) * (((xl0 + xh0) + (xl1 + xh1)) + ((xl2 + xh2) + (xl3 + xh3)))
+        let b18: u32 = b * 18
+        let r: u32 = 0
+        loop {
+            if r >= 2 { break }
+            let boff: u32 = (if r == 0 { base0 } else { base1 }) + b18
+            let h: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(boff >> 2))) >> ((boff & 2) << 3)) & 65535
+            let hm: u32 = h & 32767
+            let sg: u32 = (h & 32768) << 16
+            let ng: u32 = (0 - (hm >> 10)) >> 31
+            let d_sc: f32 = bits_to_f32(((sg + ((hm + 114688) << 13)) & (0 - ng)) + ((sg + f32_to_bits(gpu_i32_to_f32(i32(hm)) * 0.00000005960464477539063)) & (ng - 1)))
+            let qoff: u32 = boff + 2 + g4
+            let qw0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(qoff >> 2)))
+            let qw1: u32 = f32_to_bits(gpu_load_f32(w_p, u64((qoff >> 2) + 1)))
+            let qodd: u32 = (qoff >> 1) & 1
+            let pk: u32 = (qw0 & (qodd - 1)) + (((qw0 >> 16) + (qw1 << 16)) & (0 - qodd))
+            let dot: f32 = gpu_fma_f32(gpu_i32_to_f32(i32(pk & 15)), xl0, xsum_n8)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32((pk >> 4) & 15)), xh0, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32((pk >> 8) & 15)), xl1, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32((pk >> 12) & 15)), xh1, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32((pk >> 16) & 15)), xl2, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32((pk >> 20) & 15)), xh2, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32((pk >> 24) & 15)), xl3, dot)
+            dot = gpu_fma_f32(gpu_i32_to_f32(i32((pk >> 28) & 15)), xh3, dot)
+            if r == 0 { acc0 = gpu_fma_f32(d_sc, dot, acc0) } else { acc1 = gpu_fma_f32(d_sc, dot, acc1) }
+            r = r + 1
+        }
+        b = b + 16
+    }
+    _ = gpu_smem_store_f32(tid, acc0)
+    _ = gpu_smem_store_f32(tid + 64, acc1)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid) + gpu_smem_load_f32(tid + step))
+            _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(tid + 64 + step))
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let v0: f32 = gpu_smem_load_f32(0)
+        let v1: f32 = gpu_smem_load_f32(64)
+        if is_ffn != 0 {
+            let ev: f32 = gpu_ex2_f32((0.0 - v0) * 1.44269504)
+            _ = gpu_store_f32(out_p, u64(row0), (v0 / (1.0 + ev)) * v1)
+        } else {
+            if p2 != 0xFFFFFFFF {
+                v0 = v0 + gpu_load_f32(w_p, u64(p2 + row0))
+                v1 = v1 + gpu_load_f32(w_p, u64(p2 + row0 + 1))
+            }
+            _ = gpu_store_f32(out_p, u64(row0), v0)
+            _ = gpu_store_f32(out_p, u64(row0 + 1), v1)
+        }
+    }
+    0
+
+// 3. Single-Pass 2-Row-per-WG Q6_K GEMV (210B / 256-elem super-block; 4 elems/thread/sb!)
+//    Exact normal+subnormal FP16 scale decode (critical for Q6_K LM heads!), 50x fewer WGs!
+//    SSBOs: b0=out(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=n_sb(K/256), pc[1]=w_byte_off, pc[2]=bias_f32_off
+//    Dispatch: (M >> 1, 1, 1)
+fn gm_k_q6_k_gemv(out_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u32, bias_off: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row0: u32 = gpu_ctaid_x() << 1
+    let blk32: u32 = tid >> 5
+    let qh_sh: u32 = blk32 << 1
+    let l: u32 = tid & 31
+    let row_bytes: u32 = n_sb * 210
+    let base0: u32 = w_byte_off + row0 * row_bytes
+    let base1: u32 = base0 + row_bytes
+    let acc0: f32 = 0.0
+    let acc1: f32 = 0.0
+    let sb: u32 = 0
+    loop {
+        if sb >= n_sb { break }
+        let sb_off: u32 = sb * 210
+        let xb0: u32 = (sb << 8) + tid
+        let x00: f32 = gpu_load_f32(x_p, u64(xb0))
+        let x01: f32 = gpu_load_f32(x_p, u64(xb0 + 64))
+        let x10: f32 = gpu_load_f32(x_p, u64(xb0 + 128))
+        let x11: f32 = gpu_load_f32(x_p, u64(xb0 + 192))
+        let r: u32 = 0
+        loop {
+            if r >= 2 { break }
+            let boff: u32 = (if r == 0 { base0 } else { base1 }) + sb_off
+            let doff: u32 = boff + 208
+            let dh: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(doff >> 2))) >> ((doff & 2) << 3)) & 65535
+            let dhm: u32 = dh & 32767
+            let ds: u32 = (dh & 32768) << 16
+            let dn: u32 = (0 - (dhm >> 10)) >> 31
+            let d_sc: f32 = bits_to_f32(((ds + ((dhm + 114688) << 13)) & (0 - dn)) + ((ds + f32_to_bits(gpu_i32_to_f32(i32(dhm)) * 0.00000005960464477539063)) & (dn - 1)))
+            let sb_sum: f32 = 0.0
+            let half_i: u32 = 0
+            loop {
+                if half_i >= 2 { break }
+                let p_ql: u32 = boff + (half_i << 6) + tid
+                let b_ql: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(p_ql >> 2))) >> ((p_ql & 3) << 3)) & 255
+                let p_qh: u32 = boff + 128 + (half_i << 5) + l
+                let b_qh: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(p_qh >> 2))) >> ((p_qh & 3) << 3)) & 255
+                let p_sc0: u32 = boff + 192 + (half_i << 3) + qh_sh + (l >> 4)
+                let sh_s: u32 = (p_sc0 & 3) << 3
+                let b_sc0: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(p_sc0 >> 2))) >> sh_s) & 255
+                let b_sc1: u32 = (f32_to_bits(gpu_load_f32(w_p, u64((p_sc0 >> 2) + 1))) >> sh_s) & 255
+                let fsc0: f32 = gpu_i32_to_f32(i32(b_sc0 - ((b_sc0 & 128) << 1)))
+                let fsc1: f32 = gpu_i32_to_f32(i32(b_sc1 - ((b_sc1 & 128) << 1)))
+                let qv0: f32 = gpu_i32_to_f32(i32(((b_ql & 15) + (((b_qh >> qh_sh) & 3) << 4)) - 32))
+                let qv1: f32 = gpu_i32_to_f32(i32((((b_ql >> 4) & 15) + (((b_qh >> (4 + qh_sh)) & 3) << 4)) - 32))
+                let xa: f32 = if half_i == 0 { x00 } else { x10 }
+                let xb: f32 = if half_i == 0 { x01 } else { x11 }
+                sb_sum = gpu_fma_f32(fsc0 * qv0, xa, sb_sum)
+                sb_sum = gpu_fma_f32(fsc1 * qv1, xb, sb_sum)
+                half_i = half_i + 1
+            }
+            if r == 0 { acc0 = gpu_fma_f32(d_sc, sb_sum, acc0) } else { acc1 = gpu_fma_f32(d_sc, sb_sum, acc1) }
+            r = r + 1
+        }
+        sb = sb + 1
+    }
+    _ = gpu_smem_store_f32(tid, acc0)
+    _ = gpu_smem_store_f32(tid + 64, acc1)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid) + gpu_smem_load_f32(tid + step))
+            _ = gpu_smem_store_f32(tid + 64, gpu_smem_load_f32(tid + 64) + gpu_smem_load_f32(tid + 64 + step))
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let v0: f32 = gpu_smem_load_f32(0)
+        let v1: f32 = gpu_smem_load_f32(64)
+        if bias_off != 0xFFFFFFFF {
+            v0 = v0 + gpu_load_f32(w_p, u64(bias_off + row0))
+            v1 = v1 + gpu_load_f32(w_p, u64(bias_off + row0 + 1))
+        }
+        _ = gpu_store_f32(out_p, u64(row0), v0)
+        _ = gpu_store_f32(out_p, u64(row0 + 1), v1)
+    }
+    0
+
+// 4. Single-Pass Fused-Bias Q4_K GEMV (144B / 256-elem super-block; enables Q4_K_M!)
+//    SSBOs: b0=out(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=n_sb(K/256), pc[1]=w_byte_off(4B-aligned), pc[2]=bias_f32_off
+fn gm_k_q4_k_gemv(out_p: u64, w_p: u64, x_p: u64, n_sb: u32, w_byte_off: u32, bias_off: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let sb_idx: u32 = tid >> 3
+    let g: u32 = tid & 7
+    let sh8: u32 = (sb_idx & 3) << 3
+    let is_hi4: u32 = sb_idx >> 2
+    let row_w: u32 = (w_byte_off >> 2) + row * n_sb * 36
+    let acc: f32 = 0.0
+    let sb: u32 = 0
+    loop {
+        if sb >= n_sb { break }
+        let wbase: u32 = row_w + sb * 36
+        let w_ddm: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase)))
+        let d_sc: f32 = 0.0
+        let dmin_sc: f32 = 0.0
+        let ii: u32 = 0
+        loop {
+            if ii >= 2 { break }
+            let h: u32 = (w_ddm >> (ii << 4)) & 65535
+            let hm: u32 = h & 32767
+            let sg: u32 = (h & 32768) << 16
+            let fv: f32 = 0.0
+            if hm >= 1024 { fv = bits_to_f32(sg + ((hm + 114688) << 13)) }
+            else { fv = bits_to_f32(sg + f32_to_bits(gpu_i32_to_f32(i32(hm)) * 0.00000005960464477539063)) }
+            if ii == 0 { d_sc = fv } else { dmin_sc = fv }
+            ii = ii + 1
+        }
+        let b0: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(wbase + 1))) >> sh8) & 255
+        let b1: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(wbase + 2))) >> sh8) & 255
+        let b2: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(wbase + 3))) >> sh8) & 255
+        let sc_u: u32 = if is_hi4 == 0 { b0 & 63 } else { (b2 & 15) + ((b0 >> 6) << 4) }
+        let mn_u: u32 = if is_hi4 == 0 { b1 & 63 } else { (b2 >> 4) + ((b1 >> 6) << 4) }
+        let qs_s: u32 = f32_to_bits(gpu_load_f32(w_p, u64(wbase + 4 + ((sb_idx >> 1) << 3) + g))) >> ((sb_idx & 1) << 2)
+        let xb: u32 = (sb << 8) + (sb_idx << 5) + (g << 2)
+        let sq: f32 = 0.0
+        let sx: f32 = 0.0
+        let j: u32 = 0
+        loop {
+            if j >= 4 { break }
+            let xv: f32 = gpu_load_f32(x_p, u64(xb + j))
+            sq = gpu_fma_f32(gpu_i32_to_f32(i32(qs_s & 15)), xv, sq)
+            sx = sx + xv
+            qs_s = qs_s >> 8
+            j = j + 1
+        }
+        acc = acc + (d_sc * gpu_i32_to_f32(i32(sc_u)) * sq - dmin_sc * gpu_i32_to_f32(i32(mn_u)) * sx)
+        sb = sb + 1
+    }
+    _ = gpu_smem_store_f32(tid, acc)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid) + gpu_smem_load_f32(tid + step))
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let v: f32 = gpu_smem_load_f32(0)
+        if bias_off != 0xFFFFFFFF { v = v + gpu_load_f32(w_p, u64(bias_off + row)) }
+        _ = gpu_store_f32(out_p, u64(row), v)
+    }
+    0
+
+// 5. Single-Pass Fused-Bias F16 & BF16 GEMV (mode bit 0: 0=F16, 1=BF16)
+//    SSBOs: b0=out(f32), b1=w(u32 as f32), b2=x(f32)
+//    PC: pc[0]=k_dim_mode (k_dim | mode_bit), pc[1]=w_byte_off, pc[2]=bias_f32_off
+fn gm_k_f16_bf16_gemv(out_p: u64, w_p: u64, x_p: u64, k_dim_mode: u32, w_byte_off: u32, bias_off: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let mode: u32 = k_dim_mode & 1
+    let k_dim: u32 = k_dim_mode & 0xFFFFFFFE
+    let acc: f32 = 0.0
+    let col: u32 = tid << 1
+    loop {
+        if col >= k_dim { break }
+        let pw: u32 = f32_to_bits(gpu_load_f32(w_p, u64((w_byte_off >> 2) + ((row * k_dim + col) >> 1))))
+        let j: u32 = 0
+        loop {
+            if j >= 2 { break }
+            let h: u32 = (pw >> (j << 4)) & 65535
+            let fv: f32 = 0.0
+            if mode == 1 {
+                fv = bits_to_f32(h << 16)
+            } else {
+                let hm: u32 = h & 32767
+                let sg: u32 = (h & 32768) << 16
+                if hm >= 1024 { fv = bits_to_f32(sg + ((hm + 114688) << 13)) }
+                else { fv = bits_to_f32(sg + f32_to_bits(gpu_i32_to_f32(i32(hm)) * 0.00000005960464477539063)) }
+            }
+            acc = gpu_fma_f32(fv, gpu_load_f32(x_p, u64(col + j)), acc)
+            j = j + 1
+        }
+        col = col + 128
+    }
+    _ = gpu_smem_store_f32(tid, acc)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            _ = gpu_smem_store_f32(tid, gpu_smem_load_f32(tid) + gpu_smem_load_f32(tid + step))
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let v: f32 = gpu_smem_load_f32(0)
+        if bias_off != 0xFFFFFFFF { v = v + gpu_load_f32(w_p, u64(bias_off + row)) }
+        _ = gpu_store_f32(out_p, u64(row), v)
+    }
+    0
+
+// 6. Single-Pass 4-Token Batched Q8_0 GEMM4 with Fused Bias!
+//    SSBOs: b0=out(4*M f32), b1=w(u32 as f32), b2=x(4*K f32)
+//    PC: pc[0]=nb(K/32), pc[1]=w_byte_off, pc[2]=bias_f32_off
+fn gm_k_q8_0_gemm4(out_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, bias_off: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let m_rows: u32 = gpu_nctaid_x()
+    let g4: u32 = (tid & 7) << 2
+    let k_dim: u32 = nb << 5
+    let row_base: u32 = w_byte_off + row * nb * 34
+    let a0: f32 = 0.0; let a1: f32 = 0.0; let a2: f32 = 0.0; let a3: f32 = 0.0
+    let b: u32 = tid >> 3
+    loop {
+        if b >= nb { break }
+        let boff: u32 = row_base + b * 34
+        let h: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(boff >> 2))) >> ((boff & 2) << 3)) & 65535
+        let hm: u32 = h & 32767
+        let sg: u32 = (h & 32768) << 16
+        let ng: u32 = (0 - (hm >> 10)) >> 31
+        let d_sc: f32 = bits_to_f32(((sg + ((hm + 114688) << 13)) & (0 - ng)) + ((sg + f32_to_bits(gpu_i32_to_f32(i32(hm)) * 0.00000005960464477539063)) & (ng - 1)))
+        let qoff: u32 = boff + 2 + g4
+        let qw0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(qoff >> 2)))
+        let qw1: u32 = f32_to_bits(gpu_load_f32(w_p, u64((qoff >> 2) + 1)))
+        let qodd: u32 = (qoff >> 1) & 1
+        let pk: u32 = (qw0 & (qodd - 1)) + (((qw0 >> 16) + (qw1 << 16)) & (0 - qodd))
+        let s0: f32 = 0.0; let s1: f32 = 0.0; let s2: f32 = 0.0; let s3: f32 = 0.0
+        let xb0: u32 = (b << 5) + g4
+        let j: u32 = 0
+        loop {
+            if j >= 4 { break }
+            let qb: u32 = pk & 255
+            let qf: f32 = gpu_i32_to_f32(i32(qb - ((qb & 128) << 1)))
+            let xb: u32 = xb0 + j
+            s0 = gpu_fma_f32(qf, gpu_load_f32(x_p, u64(xb)), s0); xb = xb + k_dim
+            s1 = gpu_fma_f32(qf, gpu_load_f32(x_p, u64(xb)), s1); xb = xb + k_dim
+            s2 = gpu_fma_f32(qf, gpu_load_f32(x_p, u64(xb)), s2); xb = xb + k_dim
+            s3 = gpu_fma_f32(qf, gpu_load_f32(x_p, u64(xb)), s3)
+            pk = pk >> 8
+            j = j + 1
+        }
+        a0 = gpu_fma_f32(d_sc, s0, a0); a1 = gpu_fma_f32(d_sc, s1, a1)
+        a2 = gpu_fma_f32(d_sc, s2, a2); a3 = gpu_fma_f32(d_sc, s3, a3)
+        b = b + 8
+    }
+    _ = gpu_smem_store_f32(tid, a0); _ = gpu_smem_store_f32(tid + 64, a1)
+    _ = gpu_smem_store_f32(tid + 128, a2); _ = gpu_smem_store_f32(tid + 192, a3)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            let tk: u32 = 0
+            loop {
+                if tk >= 4 { break }
+                let si: u32 = (tk << 6) + tid
+                _ = gpu_smem_store_f32(si, gpu_smem_load_f32(si) + gpu_smem_load_f32(si + step))
+                tk = tk + 1
+            }
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let bv: f32 = if bias_off != 0xFFFFFFFF { gpu_load_f32(w_p, u64(bias_off + row)) } else { 0.0 }
+        let tk: u32 = 0
+        loop {
+            if tk >= 4 { break }
+            _ = gpu_store_f32(out_p, u64(tk * m_rows + row), gpu_smem_load_f32(tk << 6) + bv)
+            tk = tk + 1
+        }
+    }
+    0
+
+// 7. Single-Pass 4-Token Batched Q4_0 GEMM4 with Fused Bias!
+//    SSBOs: b0=out(4*M f32), b1=w(u32 as f32), b2=x(4*K f32)
+//    PC: pc[0]=nb(K/32), pc[1]=w_byte_off, pc[2]=bias_f32_off
+fn gm_k_q4_0_gemm4(out_p: u64, w_p: u64, x_p: u64, nb: u32, w_byte_off: u32, bias_off: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let row: u32 = gpu_ctaid_x()
+    let m_rows: u32 = gpu_nctaid_x()
+    let g4: u32 = (tid & 3) << 2
+    let k_dim: u32 = nb << 5
+    let row_base: u32 = w_byte_off + row * nb * 18
+    let a0: f32 = 0.0; let a1: f32 = 0.0; let a2: f32 = 0.0; let a3: f32 = 0.0
+    let b: u32 = tid >> 2
+    loop {
+        if b >= nb { break }
+        let boff: u32 = row_base + b * 18
+        let h: u32 = (f32_to_bits(gpu_load_f32(w_p, u64(boff >> 2))) >> ((boff & 2) << 3)) & 65535
+        let hm: u32 = h & 32767
+        let sg: u32 = (h & 32768) << 16
+        let ng: u32 = (0 - (hm >> 10)) >> 31
+        let d_sc: f32 = bits_to_f32(((sg + ((hm + 114688) << 13)) & (0 - ng)) + ((sg + f32_to_bits(gpu_i32_to_f32(i32(hm)) * 0.00000005960464477539063)) & (ng - 1)))
+        let qoff: u32 = boff + 2 + g4
+        let qw0: u32 = f32_to_bits(gpu_load_f32(w_p, u64(qoff >> 2)))
+        let qw1: u32 = f32_to_bits(gpu_load_f32(w_p, u64((qoff >> 2) + 1)))
+        let qodd: u32 = (qoff >> 1) & 1
+        let pk: u32 = (qw0 & (qodd - 1)) + (((qw0 >> 16) + (qw1 << 16)) & (0 - qodd))
+        let s0: f32 = 0.0; let s1: f32 = 0.0; let s2: f32 = 0.0; let s3: f32 = 0.0
+        let xlo0: u32 = (b << 5) + g4
+        let j: u32 = 0
+        loop {
+            if j >= 4 { break }
+            let ql: f32 = gpu_i32_to_f32(i32((pk & 15) - 8))
+            let qh: f32 = gpu_i32_to_f32(i32(((pk >> 4) & 15) - 8))
+            let xl: u32 = xlo0 + j
+            s0 = gpu_fma_f32(qh, gpu_load_f32(x_p, u64(xl + 16)), gpu_fma_f32(ql, gpu_load_f32(x_p, u64(xl)), s0)); xl = xl + k_dim
+            s1 = gpu_fma_f32(qh, gpu_load_f32(x_p, u64(xl + 16)), gpu_fma_f32(ql, gpu_load_f32(x_p, u64(xl)), s1)); xl = xl + k_dim
+            s2 = gpu_fma_f32(qh, gpu_load_f32(x_p, u64(xl + 16)), gpu_fma_f32(ql, gpu_load_f32(x_p, u64(xl)), s2)); xl = xl + k_dim
+            s3 = gpu_fma_f32(qh, gpu_load_f32(x_p, u64(xl + 16)), gpu_fma_f32(ql, gpu_load_f32(x_p, u64(xl)), s3))
+            pk = pk >> 8
+            j = j + 1
+        }
+        a0 = gpu_fma_f32(d_sc, s0, a0); a1 = gpu_fma_f32(d_sc, s1, a1)
+        a2 = gpu_fma_f32(d_sc, s2, a2); a3 = gpu_fma_f32(d_sc, s3, a3)
+        b = b + 16
+    }
+    _ = gpu_smem_store_f32(tid, a0); _ = gpu_smem_store_f32(tid + 64, a1)
+    _ = gpu_smem_store_f32(tid + 128, a2); _ = gpu_smem_store_f32(tid + 192, a3)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            let tk: u32 = 0
+            loop {
+                if tk >= 4 { break }
+                let si: u32 = (tk << 6) + tid
+                _ = gpu_smem_store_f32(si, gpu_smem_load_f32(si) + gpu_smem_load_f32(si + step))
+                tk = tk + 1
+            }
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        let bv: f32 = if bias_off != 0xFFFFFFFF { gpu_load_f32(w_p, u64(bias_off + row)) } else { 0.0 }
+        let tk: u32 = 0
+        loop {
+            if tk >= 4 { break }
+            _ = gpu_store_f32(out_p, u64(tk * m_rows + row), gpu_smem_load_f32(tk << 6) + bv)
+            tk = tk + 1
+        }
+    }
+    0
+
+// 8. Unified Batched RoPE Q + Fused RoPE K & K-Scatter + V-Scatter + Offset Copy!
+//    - bit31(cfg)==1: Offset Vector Copy `out[lay_off + gid] = in[(cfg & 0x7FFF) * dim_row + gid]`
+//      where `cfg = 0x80000000 | (n & 65535) | ((src_row & 7) << 16)`, `lay_off = dst_off`!
+//    - bit31(cfg)==0 & lay_off==0xFFFFFFFF: in-place RoPE Q
+//    - bit31(cfg)==0 & lay_off!=0xFFFFFFFF & bit30==0: fused RoPE K + K-scatter
+//    - bit31(cfg)==0 & lay_off!=0xFFFFFFFF & bit30==1: V-scatter (2 elems/thread!)
+//    SSBOs: b0=out, b1=in, b2=rope, b3=blktbl; PC: pc[0]=cfg, pc[1]=lay_off
+fn gm_k_rope_kv(out_p: u64, in_p: u64, rope_p: u64, blktbl_p: u64, cfg: u32, lay_off: u32) with GPU(spirv) -> u32 =
+    let d: u32 = gpu_global_id_x()
+    if (cfg & 0x80000000) != 0 {
+        let n: u32 = cfg & 65535
+        if d < n {
+            let src_off: u32 = ((cfg >> 16) & 7) * n
+            _ = gpu_store_f32(out_p, u64(lay_off + d), gpu_load_f32(in_p, u64(src_off + d)))
+        }
+        return 0
+    }
+    let mode: u32 = cfg & 1
+    let half: u32 = (cfg >> 1) & 255
+    if d < half {
+        let hd: u32 = half << 1
+        let t: u32 = gpu_ctaid_z()
+        let pos: u32 = ((cfg >> 9) & 4095) + t
+        let h: u32 = gpu_ctaid_y()
+        let nh: u32 = gpu_nctaid_y()
+        let sbase: u32 = (t * nh + h) * hd
+        let dst: u32 = sbase
+        if lay_off != 0xFFFFFFFF {
+            let pblk: u32 = f32_to_bits(gpu_load_f32(blktbl_p, u64(pos >> 4)))
+            dst = lay_off + (((pblk * nh + h) << 4) + (pos & 15)) * hd
+        }
+        if (cfg & 0x40000000) != 0 {
+            _ = gpu_store_f32(out_p, u64(dst + d), gpu_load_f32(in_p, u64(sbase + d)))
+            _ = gpu_store_f32(out_p, u64(dst + d + half), gpu_load_f32(in_p, u64(sbase + d + half)))
+        } else {
+            let sin_base: u32 = (((cfg >> 21) & 255) << 4) * half
+            let tidx: u32 = pos * half + d
+            let cs: f32 = gpu_load_f32(rope_p, u64(tidx))
+            let sn: f32 = gpu_load_f32(rope_p, u64(sin_base + tidx))
+            let d0: u32 = d + mode * d
+            let d1: u32 = d0 + half - mode * (half - 1)
+            let x0: f32 = gpu_load_f32(in_p, u64(sbase + d0))
+            let x1: f32 = gpu_load_f32(in_p, u64(sbase + d1))
+            _ = gpu_store_f32(out_p, u64(dst + d0), x0 * cs - x1 * sn)
+            _ = gpu_store_f32(out_p, u64(dst + d1), x0 * sn + x1 * cs)
+        }
+    }
+    0
+
+// 9. Unified 2-Stage Parallel GPU Argmax (64 WGs -> 1 WG -> 4-byte token ID!)
+//    SSBOs: b0=out, b1=in; PC: pc[0]=n_mode (bit31==0: Stage 1; bit31==1: Stage 2)
+fn gm_k_argmax(out_p: u64, x_p: u64, n_mode: u32) with GPU(spirv) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let wg: u32 = gpu_ctaid_x()
+    let best_v: f32 = bits_to_f32(0xFF800000)
+    let best_i: u32 = 0xFFFFFFFF
+    if (n_mode & 0x80000000) == 0 {
+        let stride: u32 = gpu_nctaid_x() << 6
+        let i: u32 = (wg << 6) + tid
+        loop {
+            if i >= n_mode { break }
+            let xv: f32 = gpu_load_f32(x_p, u64(i))
+            let upd: u32 = 0
+            if best_i == 0xFFFFFFFF { upd = 1 }
+            if xv > best_v { upd = 1 }
+            if upd != 0 { best_v = xv; best_i = i }
+            i = i + stride
+        }
+    } else {
+        let n_wg: u32 = n_mode & 0x7FFFFFFF
+        if tid < n_wg {
+            best_i = f32_to_bits(gpu_load_f32(x_p, u64(tid << 1)))
+            best_v = gpu_load_f32(x_p, u64((tid << 1) + 1))
+        }
+    }
+    _ = gpu_smem_store_f32(tid, best_v)
+    _ = gpu_smem_store_u32(64 + tid, best_i)
+    _ = gpu_bar_sync()
+    let step: u32 = 32
+    loop {
+        if step == 0 { break }
+        if tid < step {
+            let v0: f32 = gpu_smem_load_f32(tid)
+            let i0: u32 = gpu_smem_load_u32(64 + tid)
+            let v1: f32 = gpu_smem_load_f32(tid + step)
+            let i1: u32 = gpu_smem_load_u32(64 + tid + step)
+            let tk: u32 = 0
+            if i0 == 0xFFFFFFFF { tk = 1 }
+            if v1 > v0 { tk = 1 }
+            if v1 == v0 { if i1 < i0 { tk = 1 } }
+            if i1 == 0xFFFFFFFF { tk = 0 }
+            if tk != 0 {
+                _ = gpu_smem_store_f32(tid, v1)
+                _ = gpu_smem_store_u32(64 + tid, i1)
+            }
+        }
+        _ = gpu_bar_sync()
+        step = step >> 1
+    }
+    if tid == 0 {
+        _ = gpu_store_f32(out_p, u64(wg << 1), bits_to_f32(gpu_smem_load_u32(64)))
+        _ = gpu_store_f32(out_p, u64((wg << 1) + 1), gpu_smem_load_f32(0))
+    }
+    0
+
 // ---------------------------------------------------------------------------
-// 1. Layer-Offset-Aware GQA Flash PagedAttention SPIR-V 1.3 Shader
-//    (Dynamic `0..seq_len` online-softmax loop; supports head_dim <= 256)
+// 1b. Batched Causal GQA Flash PagedAttention SPIR-V 1.3 (0 B .rodata, hd <= 256!)
+//     Dispatch: (n_heads, n_batch, 1) — `t_b = wg.y`, causal `my_seq = seq_len0 + t_b`!
 // ---------------------------------------------------------------------------
 fn gm_emit_paged_attention_off() cap(io) -> u32 =
     _ = kc_begin_compute(0x00010300, 64, 1, 1, 5, 16, 1, 0, 528)
@@ -40,48 +735,40 @@ fn gm_emit_paged_attention_off() cap(io) -> u32 =
     let v_rk: u32 = spv_var(kc[KC_T_PTR_FN_U32], 7)
 
     let h: u32 = kc_wg_comp(0)
+    let t_b: u32 = kc_wg_comp(1)
     let lid: u32 = kc_lidx()
     let n_heads: u32 = kc_pc(0)
     let n_kv: u32 = kc_pc(1)
     let hd: u32 = kc_pc(2)
     let bsz: u32 = kc_pc(3)
-    let seq_len: u32 = kc_pc(4)
+    let seq_len: u32 = spv_binop(128, kc[KC_T_U32], kc_pc(4), t_b)
     let inv_sd: u32 = kc_pc_f32(5)
     let lay_off: u32 = kc_pc(6)
     let gqa_grp: u32 = spv_binop(134, kc[KC_T_U32], n_heads, n_kv)
     let kv_h: u32 = spv_binop(134, kc[KC_T_U32], h, gqa_grp)
-    let q_base: u32 = spv_binop(132, kc[KC_T_U32], h, hd)
+    let q_head: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], t_b, n_heads), h)
+    let q_base: u32 = spv_binop(132, kc[KC_T_U32], q_head, hd)
 
-    // Load Q[h, 0..hd) -> q_smem[0..hd), zero o_smem[256..256+hd)
     _ = spv_store(v_d, lid)
     let lq_h: u32 = spv_id(); let lq_b: u32 = spv_id(); let lq_c: u32 = spv_id(); let lq_e: u32 = spv_id()
-    _ = spv_br(lq_h)
-    _ = spv_label_id(lq_h)
+    _ = spv_br(lq_h); _ = spv_label_id(lq_h)
     let d0: u32 = spv_load(kc[KC_T_U32], v_d)
     let c_lq: u32 = spv_binop(176, kc[KC_T_BOOL], d0, hd)
-    _ = spv_loop_merge(lq_e, lq_c, 0)
-    _ = spv_br_cond(c_lq, lq_b, lq_e)
+    _ = spv_loop_merge(lq_e, lq_c, 0); _ = spv_br_cond(c_lq, lq_b, lq_e)
     _ = spv_label_id(lq_b)
     _ = kc_smem_st(d0, kc_sb_ld_f32(1, spv_binop(128, kc[KC_T_U32], q_base, d0)))
     _ = kc_smem_st(spv_binop(128, kc[KC_T_U32], kc[KC_C_U256], d0), kc[KC_C_F0])
-    _ = spv_br(lq_c)
-    _ = spv_label_id(lq_c)
+    _ = spv_br(lq_c); _ = spv_label_id(lq_c)
     _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], d0, kc[KC_C_U64]))
-    _ = spv_br(lq_h)
-    _ = spv_label_id(lq_e)
+    _ = spv_br(lq_h); _ = spv_label_id(lq_e)
     _ = kc_barrier()
 
-    // Online FlashAttention softmax loop over t = 0..seq_len-1
-    _ = spv_store(v_m, kc[KC_C_FNEG_INF])
-    _ = spv_store(v_l, kc[KC_C_F0])
-    _ = spv_store(v_t, kc_pc_idx[0])
+    _ = spv_store(v_m, kc[KC_C_FNEG_INF]); _ = spv_store(v_l, kc[KC_C_F0]); _ = spv_store(v_t, kc_pc_idx[0])
     let lt_h: u32 = spv_id(); let lt_b: u32 = spv_id(); let lt_c: u32 = spv_id(); let lt_e: u32 = spv_id()
-    _ = spv_br(lt_h)
-    _ = spv_label_id(lt_h)
+    _ = spv_br(lt_h); _ = spv_label_id(lt_h)
     let t: u32 = spv_load(kc[KC_T_U32], v_t)
     let c_lt: u32 = spv_binop(176, kc[KC_T_BOOL], t, seq_len)
-    _ = spv_loop_merge(lt_e, lt_c, 0)
-    _ = spv_br_cond(c_lt, lt_b, lt_e)
+    _ = spv_loop_merge(lt_e, lt_c, 0); _ = spv_br_cond(c_lt, lt_b, lt_e)
     _ = spv_label_id(lt_b)
 
     let lblk: u32 = spv_binop(134, kc[KC_T_U32], t, bsz)
@@ -91,24 +778,19 @@ fn gm_emit_paged_attention_off() cap(io) -> u32 =
     let s2: u32 = spv_binop(128, kc[KC_T_U32], spv_binop(132, kc[KC_T_U32], s1, bsz), slot)
     let kv_base: u32 = spv_binop(128, kc[KC_T_U32], lay_off, spv_binop(132, kc[KC_T_U32], s2, hd))
 
-    _ = spv_store(v_dot, kc[KC_C_F0])
-    _ = spv_store(v_d, lid)
+    _ = spv_store(v_dot, kc[KC_C_F0]); _ = spv_store(v_d, lid)
     let lk_h: u32 = spv_id(); let lk_b: u32 = spv_id(); let lk_c: u32 = spv_id(); let lk_e: u32 = spv_id()
-    _ = spv_br(lk_h)
-    _ = spv_label_id(lk_h)
+    _ = spv_br(lk_h); _ = spv_label_id(lk_h)
     let dk: u32 = spv_load(kc[KC_T_U32], v_d)
     let c_lk: u32 = spv_binop(176, kc[KC_T_BOOL], dk, hd)
-    _ = spv_loop_merge(lk_e, lk_c, 0)
-    _ = spv_br_cond(c_lk, lk_b, lk_e)
+    _ = spv_loop_merge(lk_e, lk_c, 0); _ = spv_br_cond(c_lk, lk_b, lk_e)
     _ = spv_label_id(lk_b)
     let qv: u32 = kc_smem_ld(dk)
     let kv: u32 = kc_sb_ld_f32(2, spv_binop(128, kc[KC_T_U32], kv_base, dk))
     _ = spv_store(v_dot, spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, qv, kv, spv_load(kc[KC_T_F32], v_dot)))
-    _ = spv_br(lk_c)
-    _ = spv_label_id(lk_c)
+    _ = spv_br(lk_c); _ = spv_label_id(lk_c)
     _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], dk, kc[KC_C_U64]))
-    _ = spv_br(lk_h)
-    _ = spv_label_id(lk_e)
+    _ = spv_br(lk_h); _ = spv_label_id(lk_e)
 
     let qk: u32 = kc_wg_reduce_sum(spv_load(kc[KC_T_F32], v_dot), kc[KC_C_U512], v_rsum, v_rk)
     let score: u32 = spv_binop(133, kc[KC_T_F32], qk, inv_sd)
@@ -117,74 +799,109 @@ fn gm_emit_paged_attention_off() cap(io) -> u32 =
     let alpha: u32 = spv_ext1(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_EXP, spv_binop(131, kc[KC_T_F32], m_old, m_new))
     let beta: u32 = spv_ext1(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_EXP, spv_binop(131, kc[KC_T_F32], score, m_new))
     let l_new: u32 = spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, spv_load(kc[KC_T_F32], v_l), alpha, beta)
-    _ = spv_store(v_m, m_new)
-    _ = spv_store(v_l, l_new)
+    _ = spv_store(v_m, m_new); _ = spv_store(v_l, l_new)
 
     _ = spv_store(v_d, lid)
     let lv_h: u32 = spv_id(); let lv_b: u32 = spv_id(); let lv_c: u32 = spv_id(); let lv_e: u32 = spv_id()
-    _ = spv_br(lv_h)
-    _ = spv_label_id(lv_h)
+    _ = spv_br(lv_h); _ = spv_label_id(lv_h)
     let dv: u32 = spv_load(kc[KC_T_U32], v_d)
     let c_lv: u32 = spv_binop(176, kc[KC_T_BOOL], dv, hd)
-    _ = spv_loop_merge(lv_e, lv_c, 0)
-    _ = spv_br_cond(c_lv, lv_b, lv_e)
+    _ = spv_loop_merge(lv_e, lv_c, 0); _ = spv_br_cond(c_lv, lv_b, lv_e)
     _ = spv_label_id(lv_b)
     let oidx: u32 = spv_binop(128, kc[KC_T_U32], kc[KC_C_U256], dv)
     let ov: u32 = spv_binop(133, kc[KC_T_F32], kc_smem_ld(oidx), alpha)
     let vv: u32 = kc_sb_ld_f32(3, spv_binop(128, kc[KC_T_U32], kv_base, dv))
     _ = kc_smem_st(oidx, spv_ext3(kc[KC_T_F32], kc[KC_GLSL], SPV_GLSL_FMA, beta, vv, ov))
-    _ = spv_br(lv_c)
-    _ = spv_label_id(lv_c)
+    _ = spv_br(lv_c); _ = spv_label_id(lv_c)
     _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], dv, kc[KC_C_U64]))
-    _ = spv_br(lv_h)
-    _ = spv_label_id(lv_e)
+    _ = spv_br(lv_h); _ = spv_label_id(lv_e)
 
-    _ = spv_br(lt_c)
-    _ = spv_label_id(lt_c)
+    _ = spv_br(lt_c); _ = spv_label_id(lt_c)
     _ = spv_store(v_t, spv_binop(128, kc[KC_T_U32], t, kc_pc_idx[1]))
-    _ = spv_br(lt_h)
-    _ = spv_label_id(lt_e)
+    _ = spv_br(lt_h); _ = spv_label_id(lt_e)
 
     let inv_l: u32 = spv_binop(136, kc[KC_T_F32], kc[KC_C_F1], spv_load(kc[KC_T_F32], v_l))
     _ = spv_store(v_d, lid)
     let lo_h: u32 = spv_id(); let lo_b: u32 = spv_id(); let lo_c: u32 = spv_id(); let lo_e: u32 = spv_id()
-    _ = spv_br(lo_h)
-    _ = spv_label_id(lo_h)
+    _ = spv_br(lo_h); _ = spv_label_id(lo_h)
     let do0: u32 = spv_load(kc[KC_T_U32], v_d)
     let c_lo: u32 = spv_binop(176, kc[KC_T_BOOL], do0, hd)
-    _ = spv_loop_merge(lo_e, lo_c, 0)
-    _ = spv_br_cond(c_lo, lo_b, lo_e)
+    _ = spv_loop_merge(lo_e, lo_c, 0); _ = spv_br_cond(c_lo, lo_b, lo_e)
     _ = spv_label_id(lo_b)
     let o_fin: u32 = spv_binop(133, kc[KC_T_F32], kc_smem_ld(spv_binop(128, kc[KC_T_U32], kc[KC_C_U256], do0)), inv_l)
     _ = kc_sb_st_f32(0, spv_binop(128, kc[KC_T_U32], q_base, do0), o_fin)
-    _ = spv_br(lo_c)
-    _ = spv_label_id(lo_c)
+    _ = spv_br(lo_c); _ = spv_label_id(lo_c)
     _ = spv_store(v_d, spv_binop(128, kc[KC_T_U32], do0, kc[KC_C_U64]))
-    _ = spv_br(lo_h)
-    _ = spv_label_id(lo_e)
+    _ = spv_br(lo_h); _ = spv_label_id(lo_e)
     kc_end_compute()
 
-// ---------------------------------------------------------------------------
-// 2. Resident GPU Model State, SSBO Handles & Pre-Bound Descriptor Sets
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// PART 2: Turbo Blob Accessors, Resident GPU State & Pre-Bound Descriptors
+// ===========================================================================
 
-// gm_cfg:
-//   [0]=loaded, [1]=arch_id, [2]=dim, [3]=hidden_dim, [4]=n_layers,
-//   [5]=n_heads, [6]=n_kv_heads, [7]=head_dim, [8]=kv_dim, [9]=vocab_size,
-//   [10]=max_ctx, [11]=rope_mode(0=NeoX,1=interleaved), [12]=eps_bits,
-//   [13]=inv_sqrt_d_bits, [14]=embd_byte_off, [15]=out_norm_f32_off,
-//   [16]=lm_head_byte_off, [17]=max_kv_blks, [18]=layer_kv_elems,
-//   [19]=weight_bytes, [20]=upload_ns, [21]=vk_inited, [22]=bos_id, [23]=eos_id
+fn gm_turbo_kernel_count() -> u32 = 10
+
+fn gm_turbo_blob_ptr(kind: u32) cap(io) -> u64 =
+    if kind == 0  { @gpu_blob(gm_k_res_rmsnorm) }
+    else if kind == 1  { @gpu_blob(gm_k_q8_0_dual) }
+    else if kind == 2  { @gpu_blob(gm_k_q4_0_dual) }
+    else if kind == 3  { @gpu_blob(gm_k_q6_k_gemv) }
+    else if kind == 4  { @gpu_blob(gm_k_q4_k_gemv) }
+    else if kind == 5  { @gpu_blob(gm_k_f16_bf16_gemv) }
+    else if kind == 6  { @gpu_blob(gm_k_q8_0_gemm4) }
+    else if kind == 7  { @gpu_blob(gm_k_q4_0_gemm4) }
+    else if kind == 8  { @gpu_blob(gm_k_rope_kv) }
+    else if kind == 9  { @gpu_blob(gm_k_argmax) }
+    else { 0 }
+
+fn gm_turbo_blob_len(kind: u32) cap(io) -> u64 =
+    if kind == 0  { @gpu_blob_len(gm_k_res_rmsnorm) }
+    else if kind == 1  { @gpu_blob_len(gm_k_q8_0_dual) }
+    else if kind == 2  { @gpu_blob_len(gm_k_q4_0_dual) }
+    else if kind == 3  { @gpu_blob_len(gm_k_q6_k_gemv) }
+    else if kind == 4  { @gpu_blob_len(gm_k_q4_k_gemv) }
+    else if kind == 5  { @gpu_blob_len(gm_k_f16_bf16_gemv) }
+    else if kind == 6  { @gpu_blob_len(gm_k_q8_0_gemm4) }
+    else if kind == 7  { @gpu_blob_len(gm_k_q4_0_gemm4) }
+    else if kind == 8  { @gpu_blob_len(gm_k_rope_kv) }
+    else if kind == 9  { @gpu_blob_len(gm_k_argmax) }
+    else { 0 }
+
+fn gm_turbo_total_spirv_bytes() cap(io) -> u64 =
+    let s: u64 = 0
+    let k: u32 = 0
+    loop {
+        if k >= 10 { break }
+        s = s + gm_turbo_blob_len(k)
+        k = k + 1
+    }
+    s
+
+fn gm_build_turbo_pipe(kind: u32) cap(io) -> u64 =
+    let p: u64 = gm_turbo_blob_ptr(kind)
+    let n: u64 = gm_turbo_blob_len(kind)
+    if p == 0 or n < 20 or (n & 3) != 0 { return 0 }
+    let nw: u64 = n >> 2
+    if nw > 16384 { return 0 }
+    let wi: u64 = 0
+    loop {
+        if wi >= nw { break }
+        let b0: u32 = u32(ptr_read_u8(p + (wi << 2) + 0))
+        let b1: u32 = u32(ptr_read_u8(p + (wi << 2) + 1))
+        let b2: u32 = u32(ptr_read_u8(p + (wi << 2) + 2))
+        let b3: u32 = u32(ptr_read_u8(p + (wi << 2) + 3))
+        gku_spv_aligned[wi] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        wi = wi + 1
+    }
+    if gku_spv_aligned[0] != 0x07230203 or gku_spv_aligned[1] != 0x00010300 { return 0 }
+    vkc_create_pipeline(ptr_of(gku_spv_aligned), n)
+
 state gm_cfg:         [u64; 24].align(64)
-// gm_cfg2:
-//   [0]=emb_type(2=Q4_0,8=Q8_0), [1]=lm_head_type(2=Q4_0,8=Q8_0,14=Q6_K),
-//   [2]=has_qkv_bias(0/1)
 state gm_cfg2:        [u64; 8].align(64)
 
-// Per-layer offsets & types into the resident weight SSBO (up to 64 layers)
-state gm_anorm_off:   [u32; 64].align(64) // f32 element offsets
-state gm_fnorm_off:   [u32; 64].align(64) // f32 element offsets
-state gm_wq_off:      [u32; 64].align(64) // byte offsets
+state gm_anorm_off:   [u32; 64].align(64)
+state gm_fnorm_off:   [u32; 64].align(64)
+state gm_wq_off:      [u32; 64].align(64)
 state gm_wk_off:      [u32; 64].align(64)
 state gm_wv_off:      [u32; 64].align(64)
 state gm_wo_off:      [u32; 64].align(64)
@@ -192,7 +909,6 @@ state gm_wgate_off:   [u32; 64].align(64)
 state gm_wup_off:     [u32; 64].align(64)
 state gm_wdown_off:   [u32; 64].align(64)
 
-// Per-layer GGML weight types (2=Q4_0, 8=Q8_0, 14=Q6_K)
 state gm_wq_t:        [u32; 64].align(64)
 state gm_wk_t:        [u32; 64].align(64)
 state gm_wv_t:        [u32; 64].align(64)
@@ -201,32 +917,20 @@ state gm_wgate_t:     [u32; 64].align(64)
 state gm_wup_t:       [u32; 64].align(64)
 state gm_wdown_t:     [u32; 64].align(64)
 
-// Per-layer optional F32 QKV bias offsets (f32 elems into weights SSBO; 0xFFFFFFFF = none)
 state gm_bq_off:      [u32; 64].align(64)
 state gm_bk_off:      [u32; 64].align(64)
 state gm_bv_off:      [u32; 64].align(64)
 
-// Vulkan Pipelines (14 total; 13 unified `@gpu_blob(...)` + 1 dynamic PagedAttention):
-//   [0]=vk_embed_q8_0, [1]=vk_rmsnorm_sq, [2]=vk_rmsnorm, [3]=vk_rope,
-//   [4]=vk_kv_scatter, [5]=paged_attn_off, [6]=vk_swiglu, [7]=vk_vec_add_off,
-//   [8]=vk_q8_0_gemv, [9]=vk_q4_0_gemv, [10]=vk_q6_k_gemv, [11]=vk_splitk_reduce,
-//   [12]=vk_embed_q4_0, [13]=vk_rmsnorm_inv
-state gm_pipes:       [u64; 16].align(64)
-
-// Resident SSBO Slot IDs (20 total out of VKC_MAX_BUFS=64):
-//   [0]=weights, [1]=x, [2]=xb, [3]=xb2, [4]=q, [5]=k, [6]=v, [7]=gate,
-//   [8]=up, [9]=logits, [10]=kcache, [11]=vcache, [12]=blktbl, [13]=rope, [14]=tok,
-//   [15]=part0, [16]=part1, [17]=part2, [18]=rmspart, [19]=rmsinv
+// Vulkan Pipelines (15 total):
+//   [0]=vk_embed_q8_0, [1]=vk_embed_q4_0, [2]=vk_swiglu, [3]=vk_vec_add_off,
+//   [4]=batched_causal_paged_attn(hd<=256, 0B .rodata!),
+//   [5]=gm_k_res_rmsnorm, [6]=gm_k_q8_0_dual, [7]=gm_k_q4_0_dual,
+//   [8]=gm_k_q6_k_gemv, [9]=gm_k_q4_k_gemv, [10]=gm_k_f16_bf16_gemv,
+//   [11]=gm_k_q8_0_gemm4, [12]=gm_k_q4_0_gemm4, [13]=gm_k_rope_kv,
+//   [14]=gm_k_argmax
+state gm_pipes:       [u64; 24].align(64)
 state gm_bufs:        [u32; 20].align(64)
-
-// Pre-bound Static Descriptor Sets (30 total out of 64 pool sets):
-//   0=embed, 1=rmsnorm_sq, 2=rmsnorm, 3=wq_tile, 4=wq_red, 5=wk_tile, 6=wk_red,
-//   7=wv_tile, 8=wv_red, 9=bias_q, 10=bias_k, 11=bias_v, 12=rope_q, 13=rope_k,
-//   14=kv_scat_k, 15=attn, 16=wo_tile, 17=wo_red, 18=res, 19=wgate_tile, 20=wgate_red,
-//   21=wup_tile, 22=wup_red, 23=swiglu, 24=wdown_tile, 25=wdown_red,
-//   26=lmhead_tile, 27=lmhead_red, 28=rmsnorm_inv, 29=kv_scat_v
 state gm_dsets:       [u64; 32].align(64)
-
 state gm_pc:          [u32; 16].align(64)
 state gm_tname:       [u8; 64].align(64)
 state gm_logits_cpu:  [u64; 2].align(64)
@@ -279,12 +983,7 @@ fn gm_build_unified_pipe(kind: u32) cap(io) -> u64 =
     vkc_create_pipeline(sp, sn)
 
 fn gm_wtype_ok(t: u64) -> u32 =
-    if t == 2 or t == 8 or t == 14 { 1 } else { 0 }
-
-fn gm_tiles_for(wtype: u32, k: u32) -> u32 =
-    if wtype == 8 { ((k >> 5) + 7) / 8 }
-    else if wtype == 2 { ((k >> 5) + 15) / 16 }
-    else { (k >> 8) * 4 } // Q6_K: 4 quarter-tiles per 256-elem super-block
+    if t == 1 or t == 2 or t == 8 or t == 12 or t == 14 or t == 30 { 1 } else { 0 }
 
 fn gm_build_and_upload_rope(b_rope: u32, max_ctx: u64, head_dim: u64, theta_bits: u64) cap(io) -> i64 =
     let half: u64 = head_dim >> 1
@@ -330,9 +1029,9 @@ fn gm_build_and_upload_rope(b_rope: u32, max_ctx: u64, head_dim: u64, theta_bits
     _ = sys_munmap(base, aligned)
     if urc == 0 { 0 } else { -2 }
 
-// ---------------------------------------------------------------------------
-// 3. Load Model 100% Resident onto Vulkan 1.3 GPU & Teardown
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// PART 3: Load Model 100% Resident onto Vulkan 1.3 GPU & Teardown
+// ===========================================================================
 
 fn gpu_model_close() cap(io) -> u64 =
     if gm_logits_cpu[0] != 0 and gm_logits_cpu[1] > 0 {
@@ -343,7 +1042,7 @@ fn gpu_model_close() cap(io) -> u64 =
     if gm_cfg[21] == 1 {
         let p: u64 = 0
         loop {
-            if p >= 14 { break }
+            if p >= 24 { break }
             if gm_pipes[p] != 0 {
                 _ = vkc_destroy_pipeline(gm_pipes[p])
                 gm_pipes[p] = 0
@@ -366,12 +1065,10 @@ fn gpu_model_close() cap(io) -> u64 =
     gm_cfg[0] = 0
     0
 
-// Load any Q8_0 / Q4_0 / Q6_K GGUF model (SmolLM2-135M, Qwen2.5-0.5B, Qwen2.5-1.5B)
-// 100% resident onto the Vulkan 1.3 GPU using Stage 25 `@gpu_blob(...)` kernels!
 fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     for i in 0..24 { gm_cfg[i] = 0 }
     for i in 0..8  { gm_cfg2[i] = 0 }
-    for i in 0..16 { gm_pipes[i] = 0 }
+    for i in 0..24 { gm_pipes[i] = 0 }
     for i in 0..20 { gm_bufs[i] = VKC_BUF_NONE }
     for i in 0..32 { gm_dsets[i] = 0 }
     _ = kernels_init()
@@ -391,18 +1088,17 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     let head_dim: u64 = if gguf_meta[13] > 0 { gguf_meta[13] } else { dim / n_heads }
     if n_layers == 0 or n_layers > 64 or dim == 0 or vocab == 0 { return -300 }
 
-    let max_ctx: u64 = if max_ctx_req == 0 { 1024 } else if max_ctx_req > 2048 { 2048 } else { max_ctx_req }
-    let max_kv_blks: u64 = (max_ctx + 15) / 16
+    let max_ctx_raw: u64 = if max_ctx_req == 0 { 1024 } else if max_ctx_req > 2048 { 2048 } else { max_ctx_req }
+    let max_ctx: u64 = ((max_ctx_raw + 15) / 16) * 16
+    let max_kv_blks: u64 = max_ctx >> 4
     let kv_dim: u64 = n_kv_heads * head_dim
 
-    // Verify tensor data fits inside <= 2 GiB SSBO shard (Wall-1 `vkc_shard_ok`)
     let data_off: u64 = gguf_meta[4]
     let file_sz: u64 = gguf_file[1]
     if file_sz <= data_off { return -301 }
     let w_bytes: u64 = file_sz - data_off
     if vkc_shard_ok(w_bytes + 64) == 0 { return -302 }
 
-    // Resolve global tensors (Q8_0 or Q4_0 embeddings; Q8_0, Q4_0, or Q6_K LM head!)
     let i_emb: i64 = gguf_find_tensor(ptr_of(GM_TN_EMBD), GM_TN_EMBD.len)
     let i_onrm: i64 = gguf_find_tensor(ptr_of(GM_TN_OUT_NORM), GM_TN_OUT_NORM.len)
     if i_emb < 0 or i_onrm < 0 { return -303 }
@@ -418,6 +1114,7 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     gm_cfg2[1] = lm_t
 
     let has_bias: u64 = 0
+    let can_b4: u64 = if head_dim <= 128 and n_kv_heads <= 63 and (n_heads / n_kv_heads) <= 63 { 1 } else { 0 }
     let l: u64 = 0
     loop {
         if l >= n_layers { break }
@@ -456,8 +1153,15 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
            or gm_wtype_ok(u64(gm_wdown_t[l])) == 0 {
             return -311
         }
+        let ok4_q: u32 = if gm_wq_t[l] == 8 or gm_wq_t[l] == 2 { 1 } else { 0 }
+        let ok4_k: u32 = if gm_wk_t[l] == 8 or gm_wk_t[l] == 2 { 1 } else { 0 }
+        let ok4_v: u32 = if gm_wv_t[l] == 8 or gm_wv_t[l] == 2 { 1 } else { 0 }
+        let ok4_o: u32 = if gm_wo_t[l] == 8 or gm_wo_t[l] == 2 { 1 } else { 0 }
+        let ok4_g: u32 = if gm_wgate_t[l] == 8 or gm_wgate_t[l] == 2 { 1 } else { 0 }
+        let ok4_u: u32 = if gm_wup_t[l] == 8 or gm_wup_t[l] == 2 { 1 } else { 0 }
+        let ok4_d: u32 = if gm_wdown_t[l] == 8 or gm_wdown_t[l] == 2 { 1 } else { 0 }
+        if (ok4_q & ok4_k & ok4_v & ok4_o & ok4_g & ok4_u & ok4_d) == 0 { can_b4 = 0 }
 
-        // Optional QKV bias (Qwen2.5-0.5B, Qwen2.5-1.5B)
         let ibq: i64 = gm_find_blk(l, ptr_of(GM_TN_BQ), GM_TN_BQ.len)
         let ibk: i64 = gm_find_blk(l, ptr_of(GM_TN_BK), GM_TN_BK.len)
         let ibv: i64 = gm_find_blk(l, ptr_of(GM_TN_BV), GM_TN_BV.len)
@@ -467,30 +1171,28 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
         l = l + 1
     }
     gm_cfg2[2] = has_bias
+    gm_cfg2[3] = can_b4
+    gm_cfg2[4] = if head_dim <= 128 and n_kv_heads <= 63 and (n_heads / n_kv_heads) <= 63 { 1 } else { 0 }
 
-    // Initialize Vulkan 1.3 compute runtime
     let vrc: u32 = vkc_init()
     if vrc != 0 { return -400 - i64(vrc) }
     gm_cfg[21] = 1
 
-    // Create all 14 Vulkan pipelines (13 unified `@gpu_blob(...)` + 1 dynamic PagedAttention)
+    // Build all 15 Vulkan compute pipelines (4 from gpu_kernels_unified + 1 batched FlashAttn + 10 turbo!)
     gm_pipes[0]  = gm_build_unified_pipe(11) // vk_embed_q8_0
-    gm_pipes[1]  = gm_build_unified_pipe(4)  // vk_rmsnorm_sq
-    gm_pipes[2]  = gm_build_unified_pipe(6)  // vk_rmsnorm
-    gm_pipes[3]  = gm_build_unified_pipe(3)  // vk_rope
-    gm_pipes[4]  = gm_build_unified_pipe(13) // vk_kv_scatter
-    gm_pipes[5]  = gm_build_pipe(gm_emit_paged_attention_off())
-    gm_pipes[6]  = gm_build_unified_pipe(2)  // vk_swiglu
-    gm_pipes[7]  = gm_build_unified_pipe(1)  // vk_vec_add_off (residual + QKV bias!)
-    gm_pipes[8]  = gm_build_unified_pipe(7)  // vk_q8_0_gemv
-    gm_pipes[9]  = gm_build_unified_pipe(8)  // vk_q4_0_gemv
-    gm_pipes[10] = gm_build_unified_pipe(9)  // vk_q6_k_gemv
-    gm_pipes[11] = gm_build_unified_pipe(10) // vk_splitk_reduce
-    gm_pipes[12] = gm_build_unified_pipe(12) // vk_embed_q4_0
-    gm_pipes[13] = gm_build_unified_pipe(5)  // vk_rmsnorm_inv
+    gm_pipes[1]  = gm_build_unified_pipe(12) // vk_embed_q4_0
+    gm_pipes[2]  = gm_build_unified_pipe(2)  // vk_swiglu
+    gm_pipes[3]  = gm_build_unified_pipe(1)  // vk_vec_add_off
+    gm_pipes[4]  = gm_build_pipe(gm_emit_paged_attention_off())
+    let tk: u32 = 0
+    loop {
+        if tk >= 10 { break }
+        gm_pipes[5 + u64(tk)] = gm_build_turbo_pipe(tk)
+        tk = tk + 1
+    }
     let pi: u64 = 0
     loop {
-        if pi >= 14 { break }
+        if pi >= 15 { break }
         if gm_pipes[pi] == 0 {
             _ = gpu_model_close()
             return -420 - i64(pi)
@@ -498,43 +1200,31 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
         pi = pi + 1
     }
 
-    // Compute exact Split-K partial buffer sizes
-    let lm_tiles: u64 = u64(gm_tiles_for(u32(lm_t), u32(dim)))
-    let p0_lm: u64 = vocab * lm_tiles
-    let p0_hd: u64 = hdim * 64
-    let p0_elems: u64 = if p0_lm > p0_hd { p0_lm } else { p0_hd }
-    let p1_elems: u64 = hdim * 32
-    let p2_elems: u64 = kv_dim * 32
-
-    // Allocate ALL 19 resident GPU SSBOs
     let layer_kv_elems: u64 = max_kv_blks * n_kv_heads * 16 * head_dim
     let total_kv_bytes: u64 = n_layers * layer_kv_elems * 4
     let rope_bytes: u64 = max_ctx * (head_dim >> 1) * 2 * 4
 
-    gm_bufs[0]  = vkc_buf_alloc(w_bytes + 64, 0)         // ALL model weights (resident!)
-    gm_bufs[1]  = vkc_buf_alloc(dim * 4, 0)              // x
-    gm_bufs[2]  = vkc_buf_alloc(dim * 4, 0)              // xb
-    gm_bufs[3]  = vkc_buf_alloc(dim * 4, 0)              // xb2
-    gm_bufs[4]  = vkc_buf_alloc(dim * 4, 0)              // q
-    gm_bufs[5]  = vkc_buf_alloc(kv_dim * 4, 0)           // k
-    gm_bufs[6]  = vkc_buf_alloc(kv_dim * 4, 0)           // v
-    gm_bufs[7]  = vkc_buf_alloc(hdim * 4, 0)             // gate
-    gm_bufs[8]  = vkc_buf_alloc(hdim * 4, 0)             // up
-    gm_bufs[9]  = vkc_buf_alloc(vocab * 4, 1)            // logits (host-visible zero-copy!)
-    gm_bufs[10] = vkc_buf_alloc(total_kv_bytes, 0)       // k_cache (all layers)
-    gm_bufs[11] = vkc_buf_alloc(total_kv_bytes, 0)       // v_cache (all layers)
-    gm_bufs[12] = vkc_buf_alloc(max_kv_blks * 4 + 64, 1) // block_table
-    gm_bufs[13] = vkc_buf_alloc(rope_bytes, 0)           // precomputed RoPE cos/sin table
-    gm_bufs[14] = vkc_buf_alloc(256, 1)                  // token IDs (up to 64 u32s)
-    gm_bufs[15] = vkc_buf_alloc(p0_elems * 4 + 64, 0)    // split-K partial 0 (Q/Wo/Gate/Down/LM)
-    gm_bufs[16] = vkc_buf_alloc(p1_elems * 4 + 64, 0)    // split-K partial 1 (K/Up)
-    gm_bufs[17] = vkc_buf_alloc(p2_elems * 4 + 64, 0)    // split-K partial 2 (V)
-    gm_bufs[18] = vkc_buf_alloc(256, 0)                  // RMSNorm partial sums (64 f32s)
-    gm_bufs[19] = vkc_buf_alloc(64, 0)                   // RMSNorm inv_rms scalar
+    gm_bufs[0]  = vkc_buf_alloc(w_bytes + 64, 0)
+    gm_bufs[1]  = vkc_buf_alloc(4 * dim * 4, 0)
+    gm_bufs[2]  = vkc_buf_alloc(4 * dim * 4, 0)
+    gm_bufs[3]  = vkc_buf_alloc(4 * dim * 4, 0)
+    gm_bufs[4]  = vkc_buf_alloc(4 * dim * 4, 0)
+    gm_bufs[5]  = vkc_buf_alloc(4 * kv_dim * 4, 0)
+    gm_bufs[6]  = vkc_buf_alloc(4 * kv_dim * 4, 0)
+    gm_bufs[7]  = vkc_buf_alloc(4 * hdim * 4, 0)
+    gm_bufs[8]  = vkc_buf_alloc(4 * hdim * 4, 0)
+    gm_bufs[9]  = vkc_buf_alloc(vocab * 4, 1)
+    gm_bufs[10] = vkc_buf_alloc(total_kv_bytes, 0)
+    gm_bufs[11] = vkc_buf_alloc(total_kv_bytes, 0)
+    gm_bufs[12] = vkc_buf_alloc(max_kv_blks * 4 + 64, 1)
+    gm_bufs[13] = vkc_buf_alloc(rope_bytes, 0)
+    gm_bufs[14] = vkc_buf_alloc(256, 1)
+    gm_bufs[15] = vkc_buf_alloc(4 * dim * 4, 0)
+    gm_bufs[16] = vkc_buf_alloc(1024, 1)
 
     let bi: u64 = 0
     loop {
-        if bi >= 20 { break }
+        if bi >= 17 { break }
         if gm_bufs[bi] == VKC_BUF_NONE {
             _ = gpu_model_close()
             return -440 - i64(bi)
@@ -542,7 +1232,6 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
         bi = bi + 1
     }
 
-    // Upload ALL weights ONCE + upload RoPE cos/sin table + initialize page table
     let tu0: u64 = now_ns()
     if vkc_buf_upload(gm_bufs[0], gguf_file[0] + data_off, w_bytes) != 0 {
         _ = gpu_model_close()
@@ -552,6 +1241,13 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
         _ = gpu_model_close()
         return -461
     }
+    let zsz: u64 = ((4 * dim * 4 + 4095) / 4096) * 4096
+    let zmp: i64 = sys_mmap_anon_rw(zsz)
+    if zmp < 0 { _ = gpu_model_close(); return -462 }
+    let zurc: u32 = vkc_buf_upload(gm_bufs[15], u64(zmp), 4 * dim * 4)
+    _ = sys_munmap(u64(zmp), zsz)
+    if zurc != 0 { _ = gpu_model_close(); return -463 }
+
     let bt_ptr: u64 = vkc_buf_ptr(gm_bufs[12])
     let kb: u64 = 0
     loop {
@@ -561,10 +1257,9 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     }
     let tu1: u64 = now_ns()
 
-    // Allocate & pre-bind ALL 30 static DescriptorSets ONCE!
     let di: u64 = 0
     loop {
-        if di >= 30 { break }
+        if di >= 24 { break }
         gm_dsets[di] = vkc_alloc_dset()
         if gm_dsets[di] == 0 {
             _ = gpu_model_close()
@@ -573,36 +1268,30 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
         di = di + 1
     }
     let N: u32 = VKC_BUF_NONE
-    _ = vkc_bind_dset6(gm_dsets[0],  gm_bufs[1],  gm_bufs[0],  gm_bufs[14], N, N, N) // embed: (x, W, tok)
-    _ = vkc_bind_dset6(gm_dsets[1],  gm_bufs[18], gm_bufs[1],  N, N, N, N)           // rmsnorm_sq: (rmspart, x)
-    _ = vkc_bind_dset6(gm_dsets[28], gm_bufs[19], gm_bufs[18], N, N, N, N)           // rmsnorm_inv: (rmsinv, rmspart)
-    _ = vkc_bind_dset6(gm_dsets[2],  gm_bufs[2],  gm_bufs[1],  gm_bufs[0],  gm_bufs[19], N, N) // rmsnorm: (xb, x, W, rmsinv)
-    _ = vkc_bind_dset6(gm_dsets[3],  gm_bufs[15], gm_bufs[0],  gm_bufs[2],  N, N, N) // wq_tile: (part0, W, xb)
-    _ = vkc_bind_dset6(gm_dsets[4],  gm_bufs[4],  gm_bufs[15], N, N, N, N)           // wq_red: (q, part0)
-    _ = vkc_bind_dset6(gm_dsets[5],  gm_bufs[16], gm_bufs[0],  gm_bufs[2],  N, N, N) // wk_tile: (part1, W, xb)
-    _ = vkc_bind_dset6(gm_dsets[6],  gm_bufs[5],  gm_bufs[16], N, N, N, N)           // wk_red: (k, part1)
-    _ = vkc_bind_dset6(gm_dsets[7],  gm_bufs[17], gm_bufs[0],  gm_bufs[2],  N, N, N) // wv_tile: (part2, W, xb)
-    _ = vkc_bind_dset6(gm_dsets[8],  gm_bufs[6],  gm_bufs[17], N, N, N, N)           // wv_red: (v, part2)
-    _ = vkc_bind_dset6(gm_dsets[9],  gm_bufs[4],  gm_bufs[0],  N, N, N, N)           // bias_q: (q, W)
-    _ = vkc_bind_dset6(gm_dsets[10], gm_bufs[5],  gm_bufs[0],  N, N, N, N)           // bias_k: (k, W)
-    _ = vkc_bind_dset6(gm_dsets[11], gm_bufs[6],  gm_bufs[0],  N, N, N, N)           // bias_v: (v, W)
-    _ = vkc_bind_dset6(gm_dsets[12], gm_bufs[4],  gm_bufs[13], N, N, N, N)           // rope_q: (q, rope)
-    _ = vkc_bind_dset6(gm_dsets[13], gm_bufs[5],  gm_bufs[13], N, N, N, N)           // rope_k: (k, rope)
-    _ = vkc_bind_dset6(gm_dsets[14], gm_bufs[10], gm_bufs[5],  gm_bufs[12], N, N, N) // kv_scat_k: (kcache, k, blktbl)
-    _ = vkc_bind_dset6(gm_dsets[29], gm_bufs[11], gm_bufs[6],  gm_bufs[12], N, N, N) // kv_scat_v: (vcache, v, blktbl)
-    _ = vkc_bind_dset6(gm_dsets[15], gm_bufs[2],  gm_bufs[4],  gm_bufs[10], gm_bufs[11], gm_bufs[12], N) // attn
-    _ = vkc_bind_dset6(gm_dsets[16], gm_bufs[15], gm_bufs[0],  gm_bufs[2],  N, N, N) // wo_tile: (part0, W, xb)
-    _ = vkc_bind_dset6(gm_dsets[17], gm_bufs[3],  gm_bufs[15], N, N, N, N)           // wo_red: (xb2, part0)
-    _ = vkc_bind_dset6(gm_dsets[18], gm_bufs[1],  gm_bufs[3],  N, N, N, N)           // res: (x, xb2)
-    _ = vkc_bind_dset6(gm_dsets[19], gm_bufs[15], gm_bufs[0],  gm_bufs[2],  N, N, N) // wgate_tile: (part0, W, xb)
-    _ = vkc_bind_dset6(gm_dsets[20], gm_bufs[7],  gm_bufs[15], N, N, N, N)           // wgate_red: (gate, part0)
-    _ = vkc_bind_dset6(gm_dsets[21], gm_bufs[16], gm_bufs[0],  gm_bufs[2],  N, N, N) // wup_tile: (part1, W, xb)
-    _ = vkc_bind_dset6(gm_dsets[22], gm_bufs[8],  gm_bufs[16], N, N, N, N)           // wup_red: (up, part1)
-    _ = vkc_bind_dset6(gm_dsets[23], gm_bufs[7],  gm_bufs[7],  gm_bufs[8],  N, N, N) // swiglu: (gate, gate, up)
-    _ = vkc_bind_dset6(gm_dsets[24], gm_bufs[15], gm_bufs[0],  gm_bufs[7],  N, N, N) // wdown_tile: (part0, W, gate)
-    _ = vkc_bind_dset6(gm_dsets[25], gm_bufs[3],  gm_bufs[15], N, N, N, N)           // wdown_red: (xb2, part0)
-    _ = vkc_bind_dset6(gm_dsets[26], gm_bufs[15], gm_bufs[0],  gm_bufs[2],  N, N, N) // lmhead_tile: (part0, W, xb)
-    _ = vkc_bind_dset6(gm_dsets[27], gm_bufs[9],  gm_bufs[15], N, N, N, N)           // lmhead_red: (logits, part0)
+    _ = vkc_bind_dset6(gm_dsets[0],  gm_bufs[1],  gm_bufs[0],  gm_bufs[14], N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[1],  gm_bufs[3],  gm_bufs[0],  gm_bufs[14], N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[2],  gm_bufs[1],  gm_bufs[3],  gm_bufs[13], gm_bufs[12], N, N) // copy xb2 -> x via gm_k_rope_kv
+    _ = vkc_bind_dset6(gm_dsets[3],  gm_bufs[1],  gm_bufs[1],  gm_bufs[13], gm_bufs[12], N, N) // copy x[3*dim] -> x[0]
+    _ = vkc_bind_dset6(gm_dsets[4],  gm_bufs[2],  gm_bufs[2],  gm_bufs[13], gm_bufs[12], N, N) // copy xb[3*dim] -> xb[0]
+    _ = vkc_bind_dset6(gm_dsets[5],  gm_bufs[2],  gm_bufs[1],  gm_bufs[15], gm_bufs[0], N, N)
+    _ = vkc_bind_dset6(gm_dsets[6],  gm_bufs[2],  gm_bufs[1],  gm_bufs[3],  gm_bufs[0], N, N)
+    _ = vkc_bind_dset6(gm_dsets[7],  gm_bufs[4],  gm_bufs[0],  gm_bufs[2],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[8],  gm_bufs[5],  gm_bufs[0],  gm_bufs[2],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[9],  gm_bufs[6],  gm_bufs[0],  gm_bufs[2],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[10], gm_bufs[4],  gm_bufs[4],  gm_bufs[13], gm_bufs[12], N, N)
+    _ = vkc_bind_dset6(gm_dsets[11], gm_bufs[10], gm_bufs[5],  gm_bufs[13], gm_bufs[12], N, N)
+    _ = vkc_bind_dset6(gm_dsets[12], gm_bufs[11], gm_bufs[6],  gm_bufs[13], gm_bufs[12], N, N)
+    _ = vkc_bind_dset6(gm_dsets[13], gm_bufs[2],  gm_bufs[4],  gm_bufs[10], gm_bufs[11], N, N)
+    _ = vkc_bind_dset6(gm_dsets[14], gm_bufs[2],  gm_bufs[4],  gm_bufs[10], gm_bufs[11], gm_bufs[12], N)
+    _ = vkc_bind_dset6(gm_dsets[15], gm_bufs[3],  gm_bufs[0],  gm_bufs[2],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[16], gm_bufs[7],  gm_bufs[0],  gm_bufs[2],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[17], gm_bufs[8],  gm_bufs[0],  gm_bufs[2],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[18], gm_bufs[7],  gm_bufs[7],  gm_bufs[8],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[19], gm_bufs[3],  gm_bufs[0],  gm_bufs[7],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[20], gm_bufs[9],  gm_bufs[0],  gm_bufs[2],  N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[21], gm_bufs[16], gm_bufs[9],  N, N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[22], gm_bufs[16], gm_bufs[16], N, N, N, N)
+    _ = vkc_bind_dset6(gm_dsets[23], gm_bufs[1],  gm_bufs[3],  N, N, N, N)
 
     let inv_sd: f32 = 1.0 / f32_sqrt(f32(i64(head_dim)))
     gm_cfg[1]  = arch
@@ -615,7 +1304,7 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     gm_cfg[8]  = kv_dim
     gm_cfg[9]  = vocab
     gm_cfg[10] = max_ctx
-    gm_cfg[11] = if arch == 2 { 0 } else { 1 } // 0=NeoX (Qwen2), 1=interleaved (Llama/SmolLM2)
+    gm_cfg[11] = if arch == 2 { 0 } else { 1 }
     gm_cfg[12] = gguf_meta[15]
     gm_cfg[13] = u64(f32_to_bits(inv_sd))
     gm_cfg[14] = emb_off
@@ -630,46 +1319,54 @@ fn gpu_model_load(path_cstr: u64, max_ctx_req: u64) cap(io) -> i64 =
     gm_cfg[0]  = 1
     0
 
-// ---------------------------------------------------------------------------
-// 4. Single-Command-Buffer Full GPU Forward Pass (Zero Round-Trips!)
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// PART 4: Single-Command-Buffer Turbo Dispatch Helpers & Forward Passes
+// ===========================================================================
 
-// Helper: record unified 3-stage RMSNorm (b_x -> b_xb using weight at w_f32_off)
-fn gm_cmd_rmsnorm(dim: u32, wg_dim: u32, eps_bits: u32, w_f32_off: u32) cap(io) -> u32 =
+fn gm_cmd_gemv1(wtype: u32, dset: u64, m: u32, k: u32, w_off: u32, bias_off: u32) cap(io) -> u32 =
     let p_pc: u64 = ptr_of(gm_pc)
-    gm_pc[0] = dim
-    _ = vkc_cmd_dispatch(gm_pipes[1], gm_dsets[1], p_pc, 4, wg_dim, 1, 1)
-    _ = vkc_cmd_barrier()
-    gm_pc[0] = dim; gm_pc[1] = eps_bits
-    _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[28], p_pc, 8, 1, 1, 1)
-    _ = vkc_cmd_barrier()
-    gm_pc[0] = dim; gm_pc[1] = w_f32_off
-    _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[2], p_pc, 8, wg_dim, 1, 1)
-    _ = vkc_cmd_barrier()
+    if wtype == 8 {
+        gm_pc[0] = k >> 5; gm_pc[1] = w_off; gm_pc[2] = bias_off
+        _ = vkc_cmd_dispatch(gm_pipes[6], dset, p_pc, 12, m >> 1, 1, 1)
+    } else if wtype == 2 {
+        gm_pc[0] = k >> 5; gm_pc[1] = w_off; gm_pc[2] = bias_off
+        _ = vkc_cmd_dispatch(gm_pipes[7], dset, p_pc, 12, m >> 1, 1, 1)
+    } else if wtype == 14 {
+        gm_pc[0] = k >> 8; gm_pc[1] = w_off; gm_pc[2] = bias_off
+        _ = vkc_cmd_dispatch(gm_pipes[8], dset, p_pc, 12, m >> 1, 1, 1)
+    } else if wtype == 12 {
+        gm_pc[0] = k >> 8; gm_pc[1] = w_off; gm_pc[2] = bias_off
+        _ = vkc_cmd_dispatch(gm_pipes[9], dset, p_pc, 12, m, 1, 1)
+    } else {
+        let mode: u32 = if wtype == 30 { 1 } else { 0 }
+        gm_pc[0] = (k & 0xFFFFFFFE) | mode; gm_pc[1] = w_off; gm_pc[2] = bias_off
+        _ = vkc_cmd_dispatch(gm_pipes[10], dset, p_pc, 12, m, 1, 1)
+    }
     0
 
-// Helper: record tile dispatch for Q8_0 (8), Q4_0 (2), or Q6_K (14) GEMV
-fn gm_cmd_gemv_tile(wtype: u32, dset_tile: u64, m: u32, k: u32, w_off: u32) cap(io) -> u32 =
+fn gm_cmd_gemm4(wtype: u32, dset: u64, m: u32, k: u32, w_off: u32, bias_off: u32) cap(io) -> u32 =
     let p_pc: u64 = ptr_of(gm_pc)
-    let nt: u32 = gm_tiles_for(wtype, k)
-    let pipe: u64 =
-        if wtype == 8 { gm_pipes[8] }
-        else if wtype == 2 { gm_pipes[9] }
-        else { gm_pipes[10] }
-    let param0: u32 = if wtype == 14 { k >> 8 } else { k >> 5 }
-    gm_pc[0] = param0; gm_pc[1] = w_off; gm_pc[2] = nt
-    _ = vkc_cmd_dispatch(pipe, dset_tile, p_pc, 12, m, nt, 1)
-    nt
-
-fn gm_cmd_gemv_red(dset_red: u64, m: u32, nt: u32) cap(io) -> u32 =
-    let p_pc: u64 = ptr_of(gm_pc)
-    gm_pc[0] = nt; gm_pc[1] = nt
-    _ = vkc_cmd_dispatch(gm_pipes[11], dset_red, p_pc, 8, m, 1, 1)
+    let pipe: u64 = if wtype == 8 { gm_pipes[11] } else { gm_pipes[12] }
+    gm_pc[0] = k >> 5; gm_pc[1] = w_off; gm_pc[2] = bias_off
+    _ = vkc_cmd_dispatch(pipe, dset, p_pc, 12, m, 1, 1)
     0
 
-// Record ALL transformer layers (+ optional final RMSNorm & LM Head) for
-// token `b_tok[tok_idx]` at sequence position `pos` into the currently open
-// Vulkan command buffer.
+fn gm_cmd_lmhead_and_argmax(do_argmax: u64) cap(io) -> u32 =
+    let dim: u32 = u32(gm_cfg[2])
+    let vocab: u32 = u32(gm_cfg[9])
+    let p_pc: u64 = ptr_of(gm_pc)
+    _ = gm_cmd_gemv1(u32(gm_cfg2[1]), gm_dsets[20], vocab, dim, u32(gm_cfg[16]), 0xFFFFFFFF)
+    if do_argmax != 0 {
+        _ = vkc_cmd_barrier()
+        gm_pc[0] = vocab
+        _ = vkc_cmd_dispatch(gm_pipes[14], gm_dsets[21], p_pc, 4, 64, 1, 1)
+        _ = vkc_cmd_barrier()
+        gm_pc[0] = 0x80000040
+        _ = vkc_cmd_dispatch(gm_pipes[14], gm_dsets[22], p_pc, 4, 1, 1, 1)
+    }
+    0
+
+// Record ONE token through ALL layers (only 12 dispatches & 8 barriers per layer!)
 fn gm_record_token_layers(tok_idx: u32, pos: u32, compute_logits: u64) cap(io) -> u32 =
     let dim: u32 = u32(gm_cfg[2])
     let hdim: u32 = u32(gm_cfg[3])
@@ -678,137 +1375,255 @@ fn gm_record_token_layers(tok_idx: u32, pos: u32, compute_logits: u64) cap(io) -
     let n_kv: u32 = u32(gm_cfg[6])
     let hd: u32 = u32(gm_cfg[7])
     let kv_dim: u32 = u32(gm_cfg[8])
-    let vocab: u32 = u32(gm_cfg[9])
-    let sin_base: u32 = u32(gm_cfg[10] * (gm_cfg[7] >> 1))
+    let max_ctx_d16: u32 = u32(gm_cfg[10] >> 4)
     let rope_mode: u32 = u32(gm_cfg[11])
     let eps_bits: u32 = u32(gm_cfg[12])
     let inv_sd_bits: u32 = u32(gm_cfg[13])
     let lay_kv_st: u32 = u32(gm_cfg[18])
-    let nb_dim: u32 = dim >> 5
+    let dim_eps: u32 = (dim & 65535) | (eps_bits & 0xFFFF0000)
     let half: u32 = hd >> 1
+    let gqa_grp: u32 = n_heads / n_kv
     let wg_dim: u32 = (dim + 63) / 64
-    let wg_kv: u32 = (kv_dim + 63) / 64
     let wg_hdim: u32 = (hdim + 63) / 64
     let wg_half: u32 = (half + 63) / 64
-    let wg_hd: u32 = (hd + 63) / 64
+    let rope_cfg: u32 = (rope_mode & 1) | ((half & 255) << 1) | ((pos & 4095) << 9) | ((max_ctx_d16 & 255) << 21)
+    let vscat_cfg: u32 = rope_cfg | 0x40000000
+    let attn_cfg: u32 = (pos & 4095) | ((hd & 255) << 12) | ((n_kv & 63) << 20) | ((gqa_grp & 63) << 26)
     let p_pc: u64 = ptr_of(gm_pc)
 
-    // 0. Unified Embedding Gather (Q8_0 or Q4_0): b_weights[embd_off + tok] -> b_x
-    let emb_pipe: u64 = if gm_cfg2[0] == 2 { gm_pipes[12] } else { gm_pipes[0] }
+    let emb_pipe: u64 = if gm_cfg2[0] == 2 { gm_pipes[1] } else { gm_pipes[0] }
     gm_pc[0] = dim; gm_pc[1] = u32(gm_cfg[14]); gm_pc[2] = tok_idx
     _ = vkc_cmd_dispatch(emb_pipe, gm_dsets[0], p_pc, 12, wg_dim, 1, 1)
     _ = vkc_cmd_barrier()
+    gm_pc[0] = dim_eps; gm_pc[1] = gm_anorm_off[0]
+    _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[5], p_pc, 8, 1, 1, 1)
+    _ = vkc_cmd_barrier()
 
-    // 1. ALL Transformer Layers (zero CPU round-trips!)
     let l: u64 = 0
     loop {
         if l >= n_layers { break }
         let lay_off: u32 = u32(l) * lay_kv_st
+        let is_final_layer: u64 = if l + 1 == n_layers { 1 } else { 0 }
 
-        // 1a. Unified Attention RMSNorm: b_x -> b_xb
-        _ = gm_cmd_rmsnorm(dim, wg_dim, eps_bits, gm_anorm_off[l])
-
-        // 1b. Unified Q, K, V projections (disjoint partial buffers -> 1 barrier for tiles + 1 for reduce!)
-        let nt_q: u32 = gm_cmd_gemv_tile(gm_wq_t[l], gm_dsets[3], dim, dim, gm_wq_off[l])
-        let nt_k: u32 = gm_cmd_gemv_tile(gm_wk_t[l], gm_dsets[5], kv_dim, dim, gm_wk_off[l])
-        let nt_v: u32 = gm_cmd_gemv_tile(gm_wv_t[l], gm_dsets[7], kv_dim, dim, gm_wv_off[l])
-        _ = vkc_cmd_barrier()
-        _ = gm_cmd_gemv_red(gm_dsets[4], dim, nt_q)
-        _ = gm_cmd_gemv_red(gm_dsets[6], kv_dim, nt_k)
-        _ = gm_cmd_gemv_red(gm_dsets[8], kv_dim, nt_v)
-        _ = vkc_cmd_barrier()
-
-        // 1b2. Optional Unified QKV Bias Add (Qwen2.5-0.5B, Qwen2.5-1.5B!)
-        if gm_cfg2[2] != 0 {
-            let any_b: u32 = 0
-            if gm_bq_off[l] != 0xFFFFFFFF {
-                gm_pc[0] = dim; gm_pc[1] = gm_bq_off[l]
-                _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[9], p_pc, 8, wg_dim, 1, 1)
-                any_b = 1
-            }
-            if gm_bk_off[l] != 0xFFFFFFFF {
-                gm_pc[0] = kv_dim; gm_pc[1] = gm_bk_off[l]
-                _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[10], p_pc, 8, wg_kv, 1, 1)
-                any_b = 1
-            }
-            if gm_bv_off[l] != 0xFFFFFFFF {
-                gm_pc[0] = kv_dim; gm_pc[1] = gm_bv_off[l]
-                _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[11], p_pc, 8, wg_kv, 1, 1)
-                any_b = 1
-            }
-            if any_b != 0 { _ = vkc_cmd_barrier() }
+        if compute_logits == 0 and is_final_layer == 1 {
+            _ = gm_cmd_gemv1(gm_wk_t[l], gm_dsets[8], kv_dim, dim, gm_wk_off[l], gm_bk_off[l])
+            _ = gm_cmd_gemv1(gm_wv_t[l], gm_dsets[9], kv_dim, dim, gm_wv_off[l], gm_bv_off[l])
+            _ = vkc_cmd_barrier()
+            gm_pc[0] = rope_cfg; gm_pc[1] = lay_off
+            _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[11], p_pc, 8, wg_half, n_kv, 1)
+            gm_pc[0] = vscat_cfg; gm_pc[1] = lay_off
+            _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[12], p_pc, 8, wg_half, n_kv, 1)
+            _ = vkc_cmd_barrier()
+            break
         }
 
-        // 1c. Unified RoPE on Q & K using resident GPU cos/sin table (disjoint -> 1 barrier!)
-        gm_pc[0] = (hd << 1) + (rope_mode & 1); gm_pc[1] = pos; gm_pc[2] = sin_base
-        _ = vkc_cmd_dispatch(gm_pipes[3], gm_dsets[12], p_pc, 12, wg_half, n_heads, 1)
-        _ = vkc_cmd_dispatch(gm_pipes[3], gm_dsets[13], p_pc, 12, wg_half, n_kv, 1)
+        _ = gm_cmd_gemv1(gm_wq_t[l], gm_dsets[7], dim, dim, gm_wq_off[l], gm_bq_off[l])
+        _ = gm_cmd_gemv1(gm_wk_t[l], gm_dsets[8], kv_dim, dim, gm_wk_off[l], gm_bk_off[l])
+        _ = gm_cmd_gemv1(gm_wv_t[l], gm_dsets[9], kv_dim, dim, gm_wv_off[l], gm_bv_off[l])
         _ = vkc_cmd_barrier()
 
-        // 1d. Unified Paged KV Cache Scatter into layer `l` (K & V concurrently -> 1 barrier!)
-        gm_pc[0] = (pos << 12) + hd; gm_pc[1] = lay_off
-        _ = vkc_cmd_dispatch(gm_pipes[4], gm_dsets[14], p_pc, 8, wg_hd, n_kv, 1)
-        _ = vkc_cmd_dispatch(gm_pipes[4], gm_dsets[29], p_pc, 8, wg_hd, n_kv, 1)
+        gm_pc[0] = rope_cfg; gm_pc[1] = 0xFFFFFFFF
+        _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[10], p_pc, 8, wg_half, n_heads, 1)
+        gm_pc[0] = rope_cfg; gm_pc[1] = lay_off
+        _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[11], p_pc, 8, wg_half, n_kv, 1)
+        gm_pc[0] = vscat_cfg; gm_pc[1] = lay_off
+        _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[12], p_pc, 8, wg_half, n_kv, 1)
         _ = vkc_cmd_barrier()
 
-        // 1e. GQA Online-Softmax Flash PagedAttention -> b_xb
         gm_pc[0] = n_heads; gm_pc[1] = n_kv; gm_pc[2] = hd; gm_pc[3] = 16
         gm_pc[4] = pos + 1; gm_pc[5] = inv_sd_bits; gm_pc[6] = lay_off
-        _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[15], p_pc, 28, n_heads, 1, 1)
+        _ = vkc_cmd_dispatch(gm_pipes[4], gm_dsets[14], p_pc, 28, n_heads, 1, 1)
         _ = vkc_cmd_barrier()
 
-        // 1f. Unified Output projection Wo: b_xb -> b_xb2
-        let nt_o: u32 = gm_cmd_gemv_tile(gm_wo_t[l], gm_dsets[16], dim, dim, gm_wo_off[l])
-        _ = vkc_cmd_barrier()
-        _ = gm_cmd_gemv_red(gm_dsets[17], dim, nt_o)
+        _ = gm_cmd_gemv1(gm_wo_t[l], gm_dsets[15], dim, dim, gm_wo_off[l], 0xFFFFFFFF)
         _ = vkc_cmd_barrier()
 
-        // 1g. Unified Residual add: b_x += b_xb2
-        gm_pc[0] = dim; gm_pc[1] = 0
-        _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[18], p_pc, 8, wg_dim, 1, 1)
+        gm_pc[0] = dim_eps; gm_pc[1] = gm_fnorm_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[6], p_pc, 8, 1, 1, 1)
         _ = vkc_cmd_barrier()
 
-        // 1h. Unified FFN RMSNorm: b_x -> b_xb
-        _ = gm_cmd_rmsnorm(dim, wg_dim, eps_bits, gm_fnorm_off[l])
+        if gm_wgate_t[l] == 8 and gm_wup_t[l] == 8 {
+            gm_pc[0] = (dim >> 5) | 0x80000000; gm_pc[1] = gm_wgate_off[l]; gm_pc[2] = gm_wup_off[l]
+            _ = vkc_cmd_dispatch(gm_pipes[6], gm_dsets[16], p_pc, 12, hdim, 1, 1)
+            _ = vkc_cmd_barrier()
+        } else if gm_wgate_t[l] == 2 and gm_wup_t[l] == 2 {
+            gm_pc[0] = (dim >> 5) | 0x80000000; gm_pc[1] = gm_wgate_off[l]; gm_pc[2] = gm_wup_off[l]
+            _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[16], p_pc, 12, hdim, 1, 1)
+            _ = vkc_cmd_barrier()
+        } else {
+            _ = gm_cmd_gemv1(gm_wgate_t[l], gm_dsets[16], hdim, dim, gm_wgate_off[l], 0xFFFFFFFF)
+            _ = gm_cmd_gemv1(gm_wup_t[l], gm_dsets[17], hdim, dim, gm_wup_off[l], 0xFFFFFFFF)
+            _ = vkc_cmd_barrier()
+            gm_pc[0] = hdim
+            _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[18], p_pc, 4, wg_hdim, 1, 1)
+            _ = vkc_cmd_barrier()
+        }
 
-        // 1i. Unified Gate & Up projections (disjoint partial buffers -> 1 barrier each!)
-        let nt_g: u32 = gm_cmd_gemv_tile(gm_wgate_t[l], gm_dsets[19], hdim, dim, gm_wgate_off[l])
-        let nt_u: u32 = gm_cmd_gemv_tile(gm_wup_t[l], gm_dsets[21], hdim, dim, gm_wup_off[l])
-        _ = vkc_cmd_barrier()
-        _ = gm_cmd_gemv_red(gm_dsets[20], hdim, nt_g)
-        _ = gm_cmd_gemv_red(gm_dsets[22], hdim, nt_u)
-        _ = vkc_cmd_barrier()
-
-        // 1j. Unified SwiGLU: b_gate = silu(b_gate) * b_up
-        gm_pc[0] = hdim
-        _ = vkc_cmd_dispatch(gm_pipes[6], gm_dsets[23], p_pc, 4, wg_hdim, 1, 1)
-        _ = vkc_cmd_barrier()
-
-        // 1k. Unified Down projection: b_gate -> b_xb2
-        let nt_d: u32 = gm_cmd_gemv_tile(gm_wdown_t[l], gm_dsets[24], dim, hdim, gm_wdown_off[l])
-        _ = vkc_cmd_barrier()
-        _ = gm_cmd_gemv_red(gm_dsets[25], dim, nt_d)
+        _ = gm_cmd_gemv1(gm_wdown_t[l], gm_dsets[19], dim, hdim, gm_wdown_off[l], 0xFFFFFFFF)
         _ = vkc_cmd_barrier()
 
-        // 1l. Unified Residual add: b_x += b_xb2
-        gm_pc[0] = dim; gm_pc[1] = 0
-        _ = vkc_cmd_dispatch(gm_pipes[7], gm_dsets[18], p_pc, 8, wg_dim, 1, 1)
-        _ = vkc_cmd_barrier()
+        if is_final_layer == 0 {
+            gm_pc[0] = dim_eps; gm_pc[1] = gm_anorm_off[l + 1]
+            _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[6], p_pc, 8, 1, 1, 1)
+            _ = vkc_cmd_barrier()
+        } else if compute_logits != 0 {
+            gm_pc[0] = dim_eps; gm_pc[1] = u32(gm_cfg[15])
+            _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[6], p_pc, 8, 1, 1, 1)
+            _ = vkc_cmd_barrier()
+        }
 
         l = l + 1
     }
 
-    // 2. Final RMSNorm + Unified LM Head (Q8_0, Q4_0, or Q6_K!)
-    if compute_logits == 1 {
-        _ = gm_cmd_rmsnorm(dim, wg_dim, eps_bits, u32(gm_cfg[15]))
-        let nt_lm: u32 = gm_cmd_gemv_tile(u32(gm_cfg2[1]), gm_dsets[26], vocab, dim, u32(gm_cfg[16]))
-        _ = vkc_cmd_barrier()
-        _ = gm_cmd_gemv_red(gm_dsets[27], vocab, nt_lm)
+    if compute_logits != 0 {
+        _ = gm_cmd_lmhead_and_argmax(if compute_logits == 2 { 1 } else { 0 })
     }
     0
 
-// Execute ONE token forward pass inside ONE single Vulkan command buffer on the GPU!
-// Returns direct host-accessible pointer to `logits[0..vocab)` (zero-copy on UMA!).
+// Record a 4-TOKEN BATCHED PREFILL CHUNK `(tok_base..tok_base+3)` at positions `(pos0..pos0+3)`!
+fn gm_record_batch4_layers(tok_base: u32, pos0: u32, compute_logits: u64) cap(io) -> u32 =
+    let dim: u32 = u32(gm_cfg[2])
+    let hdim: u32 = u32(gm_cfg[3])
+    let n_layers: u64 = gm_cfg[4]
+    let n_heads: u32 = u32(gm_cfg[5])
+    let n_kv: u32 = u32(gm_cfg[6])
+    let hd: u32 = u32(gm_cfg[7])
+    let kv_dim: u32 = u32(gm_cfg[8])
+    let max_ctx_d16: u32 = u32(gm_cfg[10] >> 4)
+    let rope_mode: u32 = u32(gm_cfg[11])
+    let eps_bits: u32 = u32(gm_cfg[12])
+    let inv_sd_bits: u32 = u32(gm_cfg[13])
+    let lay_kv_st: u32 = u32(gm_cfg[18])
+    let dim_eps: u32 = (dim & 65535) | (eps_bits & 0xFFFF0000)
+    let half: u32 = hd >> 1
+    let gqa_grp: u32 = n_heads / n_kv
+    let wg_dim: u32 = (dim + 63) / 64
+    let wg_hdim4: u32 = (4 * hdim + 63) / 64
+    let wg_half: u32 = (half + 63) / 64
+    let rope_cfg: u32 = (rope_mode & 1) | ((half & 255) << 1) | ((pos0 & 4095) << 9) | ((max_ctx_d16 & 255) << 21)
+    let vscat_cfg: u32 = rope_cfg | 0x40000000
+    let attn_cfg: u32 = (pos0 & 4095) | ((hd & 255) << 12) | ((n_kv & 63) << 20) | ((gqa_grp & 63) << 26)
+    let p_pc: u64 = ptr_of(gm_pc)
+
+    let emb_pipe: u64 = if gm_cfg2[0] == 2 { gm_pipes[1] } else { gm_pipes[0] }
+    gm_pc[0] = dim; gm_pc[1] = u32(gm_cfg[14]); gm_pc[2] = tok_base
+    _ = vkc_cmd_dispatch(emb_pipe, gm_dsets[0], p_pc, 12, wg_dim, 1, 1)
+    let bt: u32 = 1
+    loop {
+        if bt >= 4 { break }
+        gm_pc[0] = dim; gm_pc[1] = u32(gm_cfg[14]); gm_pc[2] = tok_base + bt
+        _ = vkc_cmd_dispatch(emb_pipe, gm_dsets[1], p_pc, 12, wg_dim, 1, 1)
+        _ = vkc_cmd_barrier()
+        // Offset copy via gm_k_rope_kv bit31: src_row=0 (xb2), dst_off=bt*dim (x)
+        gm_pc[0] = 0x80000000 | (dim & 65535); gm_pc[1] = bt * dim
+        _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[2], p_pc, 8, wg_dim, 1, 1)
+        _ = vkc_cmd_barrier()
+        bt = bt + 1
+    }
+    gm_pc[0] = dim_eps; gm_pc[1] = gm_anorm_off[0]
+    _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[5], p_pc, 8, 1, 4, 1)
+    _ = vkc_cmd_barrier()
+
+    let l: u64 = 0
+    loop {
+        if l >= n_layers { break }
+        let lay_off: u32 = u32(l) * lay_kv_st
+        let is_final_layer: u64 = if l + 1 == n_layers { 1 } else { 0 }
+
+        if is_final_layer == 1 {
+            _ = gm_cmd_gemm4(gm_wk_t[l], gm_dsets[8], kv_dim, dim, gm_wk_off[l], gm_bk_off[l])
+            _ = gm_cmd_gemm4(gm_wv_t[l], gm_dsets[9], kv_dim, dim, gm_wv_off[l], gm_bv_off[l])
+            _ = vkc_cmd_barrier()
+            gm_pc[0] = rope_cfg; gm_pc[1] = lay_off
+            _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[11], p_pc, 8, wg_half, n_kv, 4)
+            gm_pc[0] = vscat_cfg; gm_pc[1] = lay_off
+            _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[12], p_pc, 8, wg_half, n_kv, 4)
+            _ = vkc_cmd_barrier()
+            if compute_logits == 0 { break }
+
+            // Copy row 3 of x and xb to row 0 via gm_k_rope_kv bit31!
+            gm_pc[0] = 0x80000000 | (3 << 16) | (dim & 65535); gm_pc[1] = 0
+            _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[3], p_pc, 8, wg_dim, 1, 1)
+            _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[4], p_pc, 8, wg_dim, 1, 1)
+            _ = vkc_cmd_barrier()
+
+            let pos3: u32 = pos0 + 3
+            let rope_cfg3: u32 = (rope_mode & 1) | ((half & 255) << 1) | ((pos3 & 4095) << 9) | ((max_ctx_d16 & 255) << 21)
+            let attn_cfg3: u32 = (pos3 & 4095) | ((hd & 255) << 12) | ((n_kv & 63) << 20) | ((gqa_grp & 63) << 26)
+            _ = gm_cmd_gemv1(gm_wq_t[l], gm_dsets[7], dim, dim, gm_wq_off[l], gm_bq_off[l])
+            _ = vkc_cmd_barrier()
+            gm_pc[0] = rope_cfg3; gm_pc[1] = 0xFFFFFFFF
+            _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[10], p_pc, 8, wg_half, n_heads, 1)
+            _ = vkc_cmd_barrier()
+            gm_pc[0] = n_heads; gm_pc[1] = n_kv; gm_pc[2] = hd; gm_pc[3] = 16
+            gm_pc[4] = pos3 + 1; gm_pc[5] = inv_sd_bits; gm_pc[6] = lay_off
+            _ = vkc_cmd_dispatch(gm_pipes[4], gm_dsets[14], p_pc, 28, n_heads, 1, 1)
+            _ = vkc_cmd_barrier()
+            _ = gm_cmd_gemv1(gm_wo_t[l], gm_dsets[15], dim, dim, gm_wo_off[l], 0xFFFFFFFF)
+            _ = vkc_cmd_barrier()
+            gm_pc[0] = dim_eps; gm_pc[1] = gm_fnorm_off[l]
+            _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[6], p_pc, 8, 1, 1, 1)
+            _ = vkc_cmd_barrier()
+            let ffn_p: u64 = if gm_wgate_t[l] == 8 and gm_wup_t[l] == 8 { gm_pipes[6] } else { gm_pipes[7] }
+            gm_pc[0] = (dim >> 5) | 0x80000000; gm_pc[1] = gm_wgate_off[l]; gm_pc[2] = gm_wup_off[l]
+            _ = vkc_cmd_dispatch(ffn_p, gm_dsets[16], p_pc, 12, hdim, 1, 1)
+            _ = vkc_cmd_barrier()
+            _ = gm_cmd_gemv1(gm_wdown_t[l], gm_dsets[19], dim, hdim, gm_wdown_off[l], 0xFFFFFFFF)
+            _ = vkc_cmd_barrier()
+            gm_pc[0] = dim_eps; gm_pc[1] = u32(gm_cfg[15])
+            _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[6], p_pc, 8, 1, 1, 1)
+            _ = vkc_cmd_barrier()
+            _ = gm_cmd_lmhead_and_argmax(if compute_logits == 2 { 1 } else { 0 })
+            break
+        }
+
+        _ = gm_cmd_gemm4(gm_wq_t[l], gm_dsets[7], dim, dim, gm_wq_off[l], gm_bq_off[l])
+        _ = gm_cmd_gemm4(gm_wk_t[l], gm_dsets[8], kv_dim, dim, gm_wk_off[l], gm_bk_off[l])
+        _ = gm_cmd_gemm4(gm_wv_t[l], gm_dsets[9], kv_dim, dim, gm_wv_off[l], gm_bv_off[l])
+        _ = vkc_cmd_barrier()
+
+        gm_pc[0] = rope_cfg; gm_pc[1] = 0xFFFFFFFF
+        _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[10], p_pc, 8, wg_half, n_heads, 4)
+        gm_pc[0] = rope_cfg; gm_pc[1] = lay_off
+        _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[11], p_pc, 8, wg_half, n_kv, 4)
+        gm_pc[0] = vscat_cfg; gm_pc[1] = lay_off
+        _ = vkc_cmd_dispatch(gm_pipes[13], gm_dsets[12], p_pc, 8, wg_half, n_kv, 4)
+        _ = vkc_cmd_barrier()
+
+        gm_pc[0] = n_heads; gm_pc[1] = n_kv; gm_pc[2] = hd; gm_pc[3] = 16
+        gm_pc[4] = pos0 + 1; gm_pc[5] = inv_sd_bits; gm_pc[6] = lay_off
+        _ = vkc_cmd_dispatch(gm_pipes[4], gm_dsets[14], p_pc, 28, n_heads, 4, 1)
+        _ = vkc_cmd_barrier()
+
+        _ = gm_cmd_gemm4(gm_wo_t[l], gm_dsets[15], dim, dim, gm_wo_off[l], 0xFFFFFFFF)
+        _ = vkc_cmd_barrier()
+
+        gm_pc[0] = dim_eps; gm_pc[1] = gm_fnorm_off[l]
+        _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[6], p_pc, 8, 1, 4, 1)
+        _ = vkc_cmd_barrier()
+
+        _ = gm_cmd_gemm4(gm_wgate_t[l], gm_dsets[16], hdim, dim, gm_wgate_off[l], 0xFFFFFFFF)
+        _ = gm_cmd_gemm4(gm_wup_t[l], gm_dsets[17], hdim, dim, gm_wup_off[l], 0xFFFFFFFF)
+        _ = vkc_cmd_barrier()
+        gm_pc[0] = 4 * hdim
+        _ = vkc_cmd_dispatch(gm_pipes[2], gm_dsets[18], p_pc, 4, wg_hdim4, 1, 1)
+        _ = vkc_cmd_barrier()
+
+        _ = gm_cmd_gemm4(gm_wdown_t[l], gm_dsets[19], dim, hdim, gm_wdown_off[l], 0xFFFFFFFF)
+        _ = vkc_cmd_barrier()
+
+        gm_pc[0] = dim_eps; gm_pc[1] = gm_anorm_off[l + 1]
+        _ = vkc_cmd_dispatch(gm_pipes[5], gm_dsets[6], p_pc, 8, 1, 4, 1)
+        _ = vkc_cmd_barrier()
+
+        l = l + 1
+    }
+    0
+
+// ===========================================================================
+// PART 5: Public Inference API (Logits + Zero-Readback 4-Byte Greedy Decode!)
+// ===========================================================================
+
 fn gpu_model_forward_one(tok_id: u64, pos: u64) cap(io) -> u64 =
     if gm_cfg[0] == 0 or pos >= gm_cfg[10] { return 0 }
     let tok_p: u64 = vkc_buf_ptr(gm_bufs[14])
@@ -818,12 +1633,26 @@ fn gpu_model_forward_one(tok_id: u64, pos: u64) cap(io) -> u64 =
     if vkc_cmd_end_and_wait() != 0 { return 0 }
     vkc_buf_ptr(gm_bufs[9])
 
-// Prefill an entire prompt (`tok_ptr[0..n_toks)`) on the GPU inside ONE SINGLE
-// batched Vulkan submit (up to 64 tokens per submit), computing LM Head ONLY
-// on the final prompt token! Returns pointer to `logits[0..vocab)`.
-fn gpu_model_prefill(tok_ptr: u64, n_toks: u64) cap(io) -> u64 =
-    if gm_cfg[0] == 0 or n_toks == 0 or n_toks > gm_cfg[10] { return 0 }
+fn gpu_model_forward_token(tok_id: u64, pos: u64) cap(io) -> u64 =
+    gpu_model_forward_one(tok_id, pos)
+
+fn gpu_model_forward_greedy(tok_id: u64, pos: u64) cap(io) -> u64 =
+    if gm_cfg[0] == 0 or pos >= gm_cfg[10] { return 0xFFFFFFFFFFFFFFFF }
     let tok_p: u64 = vkc_buf_ptr(gm_bufs[14])
+    _ = ptr_write_u32(tok_p, tok_id)
+    if vkc_cmd_begin() != 0 { return 0xFFFFFFFFFFFFFFFF }
+    _ = gm_record_token_layers(0, u32(pos), 2)
+    if vkc_cmd_end_and_wait() != 0 { return 0xFFFFFFFFFFFFFFFF }
+    let res: u64 = u64(ptr_read_u32(vkc_buf_ptr(gm_bufs[16])))
+    gm_cfg2[5] = res
+    res
+
+fn gm_prefill_impl(tok_ptr: u64, n_toks: u64, want_argmax: u64) cap(io) -> u64 =
+    if gm_cfg[0] == 0 or n_toks == 0 or n_toks > gm_cfg[10] {
+        return if want_argmax != 0 { 0xFFFFFFFFFFFFFFFF } else { 0 }
+    }
+    let tok_p: u64 = vkc_buf_ptr(gm_bufs[14])
+    let use_b4: u64 = gm_cfg2[3]
     let cur: u64 = 0
     loop {
         if cur >= n_toks { break }
@@ -835,15 +1664,36 @@ fn gpu_model_prefill(tok_ptr: u64, n_toks: u64) cap(io) -> u64 =
             _ = ptr_write_u32(tok_p + (i << 2), u64(ptr_read_u32(tok_ptr + ((cur + i) << 2))))
             i = i + 1
         }
-        if vkc_cmd_begin() != 0 { return 0 }
+        if vkc_cmd_begin() != 0 {
+            return if want_argmax != 0 { 0xFFFFFFFFFFFFFFFF } else { 0 }
+        }
         let t: u64 = 0
         loop {
             if t >= cnt { break }
-            let is_last: u64 = if cur + t + 1 == n_toks { 1 } else { 0 }
-            _ = gm_record_token_layers(u32(t), u32(cur + t), is_last)
-            t = t + 1
+            if use_b4 == 1 and t + 4 <= cnt {
+                let is_last4: u64 = if cur + t + 4 == n_toks { (if want_argmax != 0 { 2 } else { 1 }) } else { 0 }
+                _ = gm_record_batch4_layers(u32(t), u32(cur + t), is_last4)
+                t = t + 4
+            } else {
+                let is_last1: u64 = if cur + t + 1 == n_toks { (if want_argmax != 0 { 2 } else { 1 }) } else { 0 }
+                _ = gm_record_token_layers(u32(t), u32(cur + t), is_last1)
+                t = t + 1
+            }
         }
-        if vkc_cmd_end_and_wait() != 0 { return 0 }
+        if vkc_cmd_end_and_wait() != 0 {
+            return if want_argmax != 0 { 0xFFFFFFFFFFFFFFFF } else { 0 }
+        }
         cur = cur + cnt
     }
+    if want_argmax != 0 {
+        let res: u64 = u64(ptr_read_u32(vkc_buf_ptr(gm_bufs[16])))
+        gm_cfg2[5] = res
+        return res
+    }
     vkc_buf_ptr(gm_bufs[9])
+
+fn gpu_model_prefill(tok_ptr: u64, n_toks: u64) cap(io) -> u64 =
+    gm_prefill_impl(tok_ptr, n_toks, 0)
+
+fn gpu_model_prefill_greedy(tok_ptr: u64, n_toks: u64) cap(io) -> u64 =
+    gm_prefill_impl(tok_ptr, n_toks, 1)

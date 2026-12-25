@@ -15,11 +15,12 @@ Measured on a 14-core Intel i5-13600K (DDR5, 14 threads) running the exact same 
 | Metric | `velvet-llm` | `llama.cpp` | Speedup |
 |---|---:|---:|---:|
 | Binary size | **1.0 MB** | — | — |
-| Cold start | **106 ms** | 909 ms | **8.6× faster** |
-| Peak RAM | **952 MB** | 2,111 MB | **2.2× less RAM** |
-| Single-stream decode | **32.4 tok/s** | 27.0 tok/s | **1.2× faster** |
-| Single-stream (`--vfuse`, code) | **49.9 tok/s** *(lossless)* | 27.0 tok/s | **1.8× faster** |
-| 16 concurrent streams | **181.2 tok/s** | 61.1 tok/s | **3.0× faster** |
+| Cold start | **108 ms** | 909 ms | **8.4× faster** |
+| Peak RAM | **950 MB** | 2,111 MB | **2.2× less RAM** |
+| Single-stream decode (CPU) | **36.9 tok/s** | 27.0 tok/s | **1.37× faster** |
+| Single-stream (`--vfuse`, code/refactor) | **59.0 tok/s** *(lossless)* | 27.0 tok/s | **2.18× faster** |
+| 16 concurrent streams (CPU) | **181.2 tok/s** | 61.1 tok/s | **3.0× faster** |
+| Integrated Vulkan GPU (`-ngl 99`, UHD 770) | **16.1 tok/s** *(SmolLM2: **102.7 tok/s**)* | — | — |
 
 ### `Qwen4-35B-A3B` (`UD-IQ4_XS`, 32 GB 2-shard MoE)
 
@@ -39,7 +40,7 @@ Measured on a 14-core Intel i5-13600K (DDR5, 14 threads) running the exact same 
 Download the prebuilt release bundle from [Releases](https://github.com/noideatemporary/velvet-llm/releases/latest) and extract it:
 
 ```bash
-tar -xzf velvet-llm-v0.4.0-linux-x86_64.tar.gz
+tar -xzf velvet-llm-v0.5.0-linux-x86_64.tar.gz
 ```
 
 Download a GGUF model (for example `Qwen2.5-1.5B-Instruct`):

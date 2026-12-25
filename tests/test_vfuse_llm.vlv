@@ -27,9 +27,12 @@ include "src/gguf.vlv"
 include "src/tokenizer.vlv"
 include "src/paged_kv_proof.vlv"
 include "src/paged_kv.vlv"
+include "src/scheduler.vlv"
 include "src/threadpool.vlv"
 include "src/kernels_cpu.vlv"
 include "src/quant_ext.vlv"
+include "src/safetensors.vlv"
+include "src/arch_ext.vlv"
 include "src/model.vlv"
 include "src/vfuse_llm.vlv"
 
@@ -42,6 +45,7 @@ const NAME_QWEN15B: [u8] = "Qwen2.5-1.5B-Q4_0\u0000"
 const WL_NAME_CODE:  [u8] = "W1_Code_Refactor\u0000"
 const WL_NAME_JSON:  [u8] = "W2_JSON_Summary\u0000"
 const WL_NAME_PROSE: [u8] = "W3_Open_Prose\u0000"
+const WL_NAME_TECH:  [u8] = "W4_Tech_Explain\u0000"
 
 // Workload 1: Code / Refactor prompt (realistic refactor reusing signatures & fields)
 const P_CODE: [u8] = "<|im_start|>user\nRefactor the following Python function to add input validation and type hints while keeping the exact function name and parameter names:\n```python\ndef compute_order_total(order_items, tax_rate, discount_percent):\n    subtotal = 0.0\n    for item in order_items:\n        subtotal += item['price'] * item['quantity']\n    discount_amount = subtotal * (discount_percent / 100.0)\n    taxable_amount = subtotal - discount_amount\n    tax_amount = taxable_amount * tax_rate\n    return taxable_amount + tax_amount\n```\nReturn the refactored code.<|im_end|>\n<|im_start|>assistant\n"
@@ -51,6 +55,9 @@ const P_JSON: [u8] = "<|im_start|>user\nConvert these three server records into 
 
 // Workload 3: Open-ended prose prompt (pure open-ended generation)
 const P_PROSE: [u8] = "<|im_start|>user\nWrite a vivid paragraph describing an autumn morning walk through an ancient mountain pine forest as mist lifts off a quiet lake.<|im_end|>\n<|im_start|>assistant\n"
+
+// Workload 4: Long Structured Technical Explanation with repeated terminology
+const P_TECH: [u8] = "<|im_start|>user\nProvide a structured technical explanation with numbered sections covering how PagedAttention KV-cache blocks, memory-bandwidth-bound matrix-vector multiplication, and lossless self-speculative decoding verification work together in an LLM inference engine. Compare PagedAttention KV-cache block allocation, KV-cache rollback after rejected draft tokens, and batched weight-reusing verification across 4 tokens.<|im_end|>\n<|im_start|>assistant\n"
 
 // Long context prompt (~240+ tokens) for real KV-page visibility culling telemetry
 const P_LONG_KV: [u8] = "<|im_start|>user\nHere is an architectural log from a distributed inference cluster:\nNode alpha-01 processed 1420 requests in region eu-central with average latency 18.4 ms and peak memory 6.2 GB. Node alpha-02 processed 1395 requests in region eu-central with average latency 19.1 ms and peak memory 6.1 GB. Node beta-01 processed 2110 requests in region us-east with average latency 22.7 ms and peak memory 8.4 GB. Node beta-02 processed 2088 requests in region us-east with average latency 21.9 ms and peak memory 8.3 GB. Node gamma-01 processed 980 requests in region ap-south with average latency 15.2 ms and peak memory 4.9 GB. Node gamma-02 processed 1012 requests in region ap-south with average latency 15.6 ms and peak memory 5.0 GB. Every node uses 16-token paged KV blocks with tenant-isolated prefix caching and deterministic greedy verification. Storage replication completed with zero checksum errors across all 64 shards, and all health probes reported green status over the last 24 hours.\nQuestion: Which node processed the highest number of requests and in which region?<|im_end|>\n<|im_start|>assistant\n"
@@ -119,6 +126,23 @@ fn test_wall1_unit_checks() cap(io) -> u64 =
     if vfl_demand_shortlist_exact(400, 400) != 0 { ok = 0 }
     if vfl_epoch_fresh(7, 7, 1) != 1 { ok = 0 }
     if vfl_epoch_fresh(6, 7, 1) != 0 { ok = 0 }
+
+    // 2-Branch Speculative Micro-Tree & Adaptive EWMA Gate checks
+    if vfl_tree_branch_win(10, 20, 10) != 1 { ok = 0 }
+    if vfl_tree_branch_win(10, 20, 20) != 2 { ok = 0 }
+    if vfl_tree_branch_win(10, 20, 30) != 0 { ok = 0 }
+    if vfl_tree_emitted_tok0(2, 10, 20, 20) != 20 { ok = 0 }
+    if vfl_tree_accept_count(10, 11, 20, 10, 11) != 2 { ok = 0 }
+    if vfl_tree_accept_count(10, 11, 20, 20, 99) != 1 { ok = 0 }
+    if vfl_tree_accept_count(10, 11, 20, 30, 11) != 0 { ok = 0 }
+    if vfl_tree_kv_rollback_pos(50, 2) != 53 { ok = 0 }
+    if vfl_ewma_update(1600, 2000) != 1700 { ok = 0 }
+    if vfl_ewma_gate_allow(1800, 1500, 60, 0) != 1 { ok = 0 }
+    if vfl_ewma_gate_allow(1500, 1500, 60, 0) != 0 { ok = 0 }
+    if vfl_ewma_gate_allow(3000, 1000, 60, 1) != 0 { ok = 0 }
+    if vfl_dynamic_k(4, 1, 64, 8) != 7 { ok = 0 }
+    if vfl_dynamic_k(3, 0, 64, 8) != 3 { ok = 0 }
+    if vfl_dynamic_k(0, 5, 64, 8) != 0 { ok = 0 }
 
     _ = io_put_cstr("WALL1_CORE_UNIT_CHECK status=")
     if ok == 1 {
@@ -210,6 +234,12 @@ fn run_workload(model_name_p: u64, wl_name_p: u64, prompt_p: u64, prompt_len: u6
     _ = io_put_cstr(" b1="); _ = io_put_u64(fb_b1)
     _ = io_put_cstr(" draft_ms="); _ = t_put_u64_2(draft_ns / 10000)
     _ = io_put_cstr(" verify_ms="); _ = t_put_u64_2(verify_ns / 10000)
+    _ = io_put_cstr(" tree="); _ = io_put_u64(vfl_v5_stats[3])
+    _ = io_put_cstr("(bB="); _ = io_put_u64(vfl_v5_stats[4])
+    _ = io_put_cstr(",a2="); _ = io_put_u64(vfl_v5_stats[5]); _ = io_putc(41)
+    _ = io_put_cstr(" la="); _ = io_put_u64(vfl_v5_stats[1]); _ = io_putc(47); _ = io_put_u64(vfl_v5_stats[2])
+    _ = io_put_cstr(" tie="); _ = io_put_u64(vfl_v5_stats[6]); _ = io_putc(47); _ = io_put_u64(vfl_v5_stats[7])
+    _ = io_put_cstr(" lskip="); _ = io_put_u64(vfl_v5_stats[8])
     _ = io_put_cstr(" rb_blks="); _ = io_put_u64(rb_blks)
     _ = io_put_cstr(" kv_ok="); _ = io_put_u64(cons_vf)
     _ = io_nl()
@@ -335,10 +365,11 @@ fn run_model_suite(path_p: u64, name_p: u64, n_threads: u64, draft_k: u64) cap(i
     let w_n: u64 = tok_encode(ptr_of(P_PROSE), P_PROSE.len, ptr_of(t_ptoks), 1024, 0)
     _ = vfl_baseline_decode(ptr_of(t_ptoks), w_n, ptr_of(t_base_out), 8, 0)
 
-    // 3 Workloads (64 tokens each)
+    // 4 Workloads (64 tokens each)
     _ = run_workload(name_p, ptr_of(WL_NAME_CODE),  ptr_of(P_CODE),  P_CODE.len,  64, draft_k)
     _ = run_workload(name_p, ptr_of(WL_NAME_JSON),  ptr_of(P_JSON),  P_JSON.len,  64, draft_k)
     _ = run_workload(name_p, ptr_of(WL_NAME_PROSE), ptr_of(P_PROSE), P_PROSE.len, 64, draft_k)
+    _ = run_workload(name_p, ptr_of(WL_NAME_TECH),  ptr_of(P_TECH),  P_TECH.len,  64, draft_k)
 
     // KV-Page Visibility Culling + Demand LM-Head Telemetry
     _ = run_kv_and_lmhead_telemetry(name_p)

@@ -1,0 +1,794 @@
+// ===========================================================================
+// Velvet-LLM CPU Turbo Micro-Benchmark & Live Inference Suite
+// (`tests/bench_cpu_turbo.vlv`)
+// ---------------------------------------------------------------------------
+// Benchmarks:
+//   1. 14-thread barrier latency (ns)
+//   2. Q8_0 GEMV (4096 x 1536, 14T) VNNI + Pure-AVX2 (ms, GB/s, max_err)
+//   3. Q4_0_8x8 GEMV (8960 x 1536, 14T) VNNI + Pure-AVX2 (ms, GB/s, max_err)
+//      + B=1 vs B=4 parity check!
+//   4. Q6_K LM-Head GEMV (151936 x 1536, 14T) VNNI + Pure-AVX2 (ms, GB/s, max_err)
+//   5. Argmax (151936 vocab) latency (us)
+//   6. Live SmolLM2-135M-Instruct-Q8_0 (VNNI & Pure-AVX2): prefill & decode tok/s + token parity
+//   7. Live Qwen2.5-1.5B-Instruct-Q4_0 (VNNI & Pure-AVX2): prefill & decode tok/s + token parity
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "../src/io_util.vlv"
+include "../src/gguf.vlv"
+include "../src/tokenizer.vlv"
+include "../src/paged_kv_proof.vlv"
+include "../src/paged_kv.vlv"
+include "../src/scheduler.vlv"
+include "../src/threadpool.vlv"
+include "../src/kernels_cpu.vlv"
+include "../src/quant_ext.vlv"
+include "../src/safetensors.vlv"
+include "../src/arch_ext.vlv"
+include "../src/model.vlv"
+
+state b_x_f32:   [f32; 4096].align(64)
+state b_x_qs:    [u8; 4096].align(64)
+state b_x_ds:    [f32; 512].align(64)
+state b_p6_qs:   [u8; 16384].align(64)
+state b_p6_ds:   [u32; 2048].align(64)
+state b_ptoks:   [u32; 512].align(64)
+state b_gtoks_v: [u32; 128].align(64)
+state b_gtoks_a: [u32; 128].align(64)
+state b_y4_out:  [f32; 512].align(64)
+
+const P_SMOLLM: [u8] = "/home/jan/velvet-llm/models/SmolLM2-135M-Instruct-Q8_0.gguf\0"
+const P_QWEN:   [u8] = "/home/jan/velvet-llm/models/qwen2.5-1.5b-instruct-q4_0.gguf\0"
+const PROMPT:   [u8] = "Explain quantum entanglement in simple terms."
+
+const S_HDR:    [u8] = "=== VELVET-LLM CPU TURBO BENCHMARK ===\n"
+const S_DRAM:   [u8] = "DRAM_STREAM_192MB_F32 "
+const S_T14:    [u8] = "14T_gbs="
+const S_T10:    [u8] = " 10T_gbs="
+const S_T6:     [u8] = " 6T_gbs="
+const S_BAR:    [u8] = "BARRIER_14T avg_ns="
+const S_BAR6:   [u8] = " BARRIER_6P avg_ns="
+const S_Q8:     [u8] = "GEMV_Q8_0_4096x1536 "
+const S_Q8D:    [u8] = "GEMV_Q8_0_49152x1536_DRAM "
+const S_Q4:     [u8] = "GEMV_Q4_0_8x8_8960x1536 "
+const S_Q4D:    [u8] = "GEMV_Q4_0_8x8_98304x1536_DRAM "
+const S_Q6:     [u8] = "GEMV_Q6_K_151936x1536 "
+const S_Q6P:    [u8] = "GEMV_Q6_K_151936x1536_6P "
+const S_ARG:    [u8] = "ARGMAX_151936 avg_us="
+const S_VNNI:   [u8] = "vnni_ms="
+const S_VGBS:   [u8] = " vnni_gbs="
+const S_AVX:    [u8] = " avx2_ms="
+const S_AGBS:   [u8] = " avx2_gbs="
+const S_ERR:    [u8] = " vnni_vs_avx2_err="
+const S_B1B4:   [u8] = " b1_vs_b4_err="
+const S_IDX:    [u8] = " idx="
+const S_SMOL:   [u8] = "LIVE_SMOLLM2_135M "
+const S_QWEN:   [u8] = "LIVE_QWEN25_15B "
+const S_MODE_V: [u8] = "mode=VNNI "
+const S_MODE_A: [u8] = "mode=AVX2 "
+const S_PF:     [u8] = "prefill_tok_s="
+const S_DC:     [u8] = " decode_tok_s="
+const S_PAR_OK: [u8] = " token_parity=EXACT\n"
+const S_PAR_NO: [u8] = " token_parity=MISMATCH\n"
+const S_DONE:   [u8] = "BENCH_CPU_TURBO_DONE\n"
+const S_FAIL:   [u8] = "BENCH_CPU_TURBO_FAIL code="
+
+fn abs_f32(x: f32) with Inline -> f32 =
+    bits_to_f32(f32_to_bits(x) & 0x7FFFFFFF)
+
+fn put_f64_2(v: f64) cap(io) -> u64 =
+    let scaled: i64 = f64_to_i64(v * 100.0 + 0.5)
+    let whole: i64 = scaled / 100
+    let frac: i64 = scaled - whole * 100
+    if frac < 0 { frac = 0 - frac }
+    _ = io_put_i64(whole)
+    _ = io_putc(46)
+    if frac < 10 { _ = io_putc(48) }
+    _ = io_put_i64(frac)
+    0
+
+fn put_err_status(max_e: f32) cap(io) -> u64 =
+    if max_e == 0.0 {
+        _ = io_put_u64(0)
+        return 0
+    }
+    let scaled: i64 = f64_to_i64(f64(max_e) * 1000000.0 + 0.5)
+    _ = io_put_i64(scaled)
+    _ = io_putc(101)
+    _ = io_putc(45)
+    _ = io_putc(54)
+    0
+
+fn max_abs_diff_buf(a: u64, b: u64, n: u64) cap(io) -> f32 =
+    let me: f32 = 0.0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let va: f32 = bits_to_f32(u32(ptr_read_u32(a + (i << 2))))
+        let vb: f32 = bits_to_f32(u32(ptr_read_u32(b + (i << 2))))
+        let d: f32 = abs_f32(va - vb)
+        if d > me { me = d }
+        i = i + 1
+    }
+    me
+
+fn bench_live_model(name_p: u64, name_len: u64, path_p: u64, n_gen: u64) cap(io) -> i64 =
+    let rc: i64 = model_load(path_p, 14, 256, 64)
+    if rc < 0 { return rc }
+    let vocab: u64 = m_cfg[10]
+    let n_ptoks: u64 = tok_encode(ptr_of(PROMPT), PROMPT.len, ptr_of(b_ptoks), 512, 1)
+
+    // Pass 1: VNNI
+    _ = k_set_vnni_override(1)
+    let sid_v: i64 = kv_seq_alloc(0)
+    _ = kv_seq_ensure_blocks(u64(sid_v), n_ptoks + n_gen + 8)
+    let t0: u64 = now_ns()
+    let logits: u64 = model_prefill_seq(u64(sid_v), ptr_of(b_ptoks), 0, n_ptoks)
+    let t1: u64 = now_ns()
+    let cur_tok: u64 = sample_argmax(logits, vocab)
+    b_gtoks_v[0] = u32(cur_tok)
+    let d0: u64 = now_ns()
+    let step: u64 = 1
+    loop {
+        if step >= n_gen { break }
+        logits = model_decode_one(u64(sid_v), cur_tok, n_ptoks + step - 1)
+        cur_tok = sample_argmax(logits, vocab)
+        b_gtoks_v[step] = u32(cur_tok)
+        step = step + 1
+    }
+    let d1: u64 = now_ns()
+    _ = kv_seq_free(u64(sid_v))
+
+    let pf_v: f64 = f64_from_i64(i64(n_ptoks)) * 1.0e9 / f64_from_i64(i64(t1 - t0))
+    let dc_v: f64 = f64_from_i64(i64(n_gen - 1)) * 1.0e9 / f64_from_i64(i64(d1 - d0))
+
+    _ = io_put_bytes(name_p, name_len)
+    _ = io_put_bytes(ptr_of(S_MODE_V), S_MODE_V.len)
+    _ = io_put_bytes(ptr_of(S_PF), S_PF.len)
+    _ = put_f64_2(pf_v)
+    _ = io_put_bytes(ptr_of(S_DC), S_DC.len)
+    _ = put_f64_2(dc_v)
+    _ = io_nl()
+
+    // Pass 2: Pure AVX2 (--no-vnni)
+    _ = k_set_vnni_override(0)
+    let sid_a: i64 = kv_seq_alloc(0)
+    _ = kv_seq_ensure_blocks(u64(sid_a), n_ptoks + n_gen + 8)
+    let t2: u64 = now_ns()
+    logits = model_prefill_seq(u64(sid_a), ptr_of(b_ptoks), 0, n_ptoks)
+    let t3: u64 = now_ns()
+    cur_tok = sample_argmax(logits, vocab)
+    b_gtoks_a[0] = u32(cur_tok)
+    let d2: u64 = now_ns()
+    step = 1
+    loop {
+        if step >= n_gen { break }
+        logits = model_decode_one(u64(sid_a), cur_tok, n_ptoks + step - 1)
+        cur_tok = sample_argmax(logits, vocab)
+        b_gtoks_a[step] = u32(cur_tok)
+        step = step + 1
+    }
+    let d3: u64 = now_ns()
+    _ = kv_seq_free(u64(sid_a))
+    _ = k_set_vnni_override(1)
+    _ = model_close()
+
+    let pf_a: f64 = f64_from_i64(i64(n_ptoks)) * 1.0e9 / f64_from_i64(i64(t3 - t2))
+    let dc_a: f64 = f64_from_i64(i64(n_gen - 1)) * 1.0e9 / f64_from_i64(i64(d3 - d2))
+
+    let mismatch: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= n_gen { break }
+        if b_gtoks_v[k] != b_gtoks_a[k] { mismatch = mismatch + 1 }
+        k = k + 1
+    }
+
+    _ = io_put_bytes(name_p, name_len)
+    _ = io_put_bytes(ptr_of(S_MODE_A), S_MODE_A.len)
+    _ = io_put_bytes(ptr_of(S_PF), S_PF.len)
+    _ = put_f64_2(pf_a)
+    _ = io_put_bytes(ptr_of(S_DC), S_DC.len)
+    _ = put_f64_2(dc_a)
+    if mismatch == 0 {
+        _ = io_put_bytes(ptr_of(S_PAR_OK), S_PAR_OK.len)
+    } else {
+        _ = io_put_bytes(ptr_of(S_PAR_NO), S_PAR_NO.len)
+        return -500
+    }
+    _ = io_flush()
+    0
+
+fn main() cap(io) -> i64 =
+    _ = kernels_init()
+    _ = quant_ext_init()
+    _ = arch_ext_init()
+    _ = io_put_bytes(ptr_of(S_HDR), S_HDR.len)
+    _ = io_flush()
+
+    let nt: i64 = tp_init(14)
+    if nt != 14 {
+        _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len); _ = io_put_i64(1); _ = io_nl(); _ = io_flush()
+        return 1
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. 14-Thread Barrier Latency (5,000 barriers after 500 warmup)
+    // -----------------------------------------------------------------------
+    let w: u64 = 0
+    loop {
+        if w >= 500 { break }
+        _ = tp_dispatch(90, 14, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        w = w + 1
+    }
+    let bt0: u64 = now_ns()
+    let bi: u64 = 0
+    loop {
+        if bi >= 5000 { break }
+        _ = tp_dispatch(90, 14, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        bi = bi + 1
+    }
+    let bt1: u64 = now_ns()
+    let bar_ns: u64 = (bt1 - bt0) / 5000
+    w = 0
+    loop {
+        if w >= 500 { break }
+        _ = tp_dispatch(90, 6, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        w = w + 1
+    }
+    let b6t0: u64 = now_ns()
+    bi = 0
+    loop {
+        if bi >= 5000 { break }
+        _ = tp_dispatch(90, 6, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        bi = bi + 1
+    }
+    let b6t1: u64 = now_ns()
+    let bar6_ns: u64 = (b6t1 - b6t0) / 5000
+    _ = io_put_bytes(ptr_of(S_BAR), S_BAR.len)
+    _ = io_put_u64(bar_ns)
+    _ = io_put_bytes(ptr_of(S_BAR6), S_BAR6.len)
+    _ = io_put_u64(bar6_ns)
+    _ = io_nl()
+    _ = io_flush()
+
+    // Prepare K = 1536 activation vector (Qwen2.5-1.5B dim)
+    let K: u64 = 1536
+    let n_blk: u64 = K >> 5   // 48 blocks
+    let n_sb: u64 = K >> 8    // 6 superblocks
+    let i: u64 = 0
+    loop {
+        if i >= K { break }
+        b_x_f32[i] = f32(i64((i * 7 + 3) % 19) - 9) * 0.125
+        i = i + 1
+    }
+    _ = quantize_f32_to_q8_1(ptr_of(b_x_f32), ptr_of(b_x_qs), ptr_of(b_x_ds), K)
+    // Pack 4 identical tokens into b_p6_qs/b_p6_ds for B=1 vs B=4 Q4_0_8x8 parity check
+    let sl: u64 = 0
+    loop {
+        if sl >= 4 { break }
+        _ = quantize_f32_to_pack6_slot(ptr_of(b_x_f32), ptr_of(b_p6_qs), ptr_of(b_p6_ds), sl, K)
+        sl = sl + 1
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Q8_0 GEMV (4096 x 1536, 14T) VNNI + Pure-AVX2
+    // -----------------------------------------------------------------------
+    let N8: u64 = 4096
+    let bytes8: u64 = N8 * n_blk * 34
+    let pw8: i64 = sys_mmap_anon_rw(bytes8)
+    let py8_v: i64 = sys_mmap_anon_rw(N8 << 2)
+    let py8_a: i64 = sys_mmap_anon_rw(N8 << 2)
+    if pw8 < 0 or py8_v < 0 or py8_a < 0 { return 2 }
+    // Deterministic fill (first 16 rows unique, repeated across matrix)
+    let r: u64 = 0
+    let rb8: u64 = n_blk * 34
+    loop {
+        if r >= 16 { break }
+        let b: u64 = 0
+        loop {
+            if b >= n_blk { break }
+            let off: u64 = r * rb8 + b * 34
+            _ = ptr_write_u16(u64(pw8) + off, u64(f32_to_f16(0.25 + f32(i64((r + b) & 3)) * 0.0625)))
+            let j: u64 = 0
+            loop {
+                if j >= 32 { break }
+                let qv: i64 = i64((r * 5 + b * 3 + j * 7) % 17) - 8
+                _ = ptr_write_u8(u64(pw8) + off + 2 + j, u64(qv & 255))
+                j = j + 1
+            }
+            b = b + 1
+        }
+        r = r + 1
+    }
+    let cp_off: u64 = 16 * rb8
+    loop {
+        if cp_off >= bytes8 { break }
+        let step_b: u64 = if bytes8 - cp_off >= 16 * rb8 { 16 * rb8 } else { bytes8 - cp_off }
+        let o: u64 = 0
+        loop {
+            if o >= step_b { break }
+            _ = ptr_write_u64(u64(pw8) + cp_off + o, ptr_read_u64(u64(pw8) + o))
+            o = o + 8
+        }
+        cp_off = cp_off + step_b
+    }
+
+    _ = k_set_vnni_override(1)
+    let it: u64 = 0
+    loop {
+        if it >= 20 { break }
+        _ = tp_dispatch(1, 14, N8, 32, u64(pw8), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8_v), 0, K, 8, 0)
+        it = it + 1
+    }
+    let q8_t0: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 200 { break }
+        _ = tp_dispatch(1, 14, N8, 32, u64(pw8), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8_v), 0, K, 8, 0)
+        it = it + 1
+    }
+    let q8_t1: u64 = now_ns()
+
+    _ = k_set_vnni_override(0)
+    it = 0
+    loop {
+        if it >= 20 { break }
+        _ = tp_dispatch(1, 14, N8, 32, u64(pw8), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8_a), 0, K, 8, 0)
+        it = it + 1
+    }
+    let q8_t2: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 200 { break }
+        _ = tp_dispatch(1, 14, N8, 32, u64(pw8), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8_a), 0, K, 8, 0)
+        it = it + 1
+    }
+    let q8_t3: u64 = now_ns()
+    _ = k_set_vnni_override(1)
+
+    let q8_err: f32 = max_abs_diff_buf(u64(py8_v), u64(py8_a), N8)
+    let q8_ms_v: f64 = f64_from_i64(i64(q8_t1 - q8_t0)) / 200.0e6
+    let q8_ms_a: f64 = f64_from_i64(i64(q8_t3 - q8_t2)) / 200.0e6
+    let q8_gbs_v: f64 = f64_from_i64(i64(bytes8)) * 200.0 / f64_from_i64(i64(q8_t1 - q8_t0))
+    let q8_gbs_a: f64 = f64_from_i64(i64(bytes8)) * 200.0 / f64_from_i64(i64(q8_t3 - q8_t2))
+
+    _ = io_put_bytes(ptr_of(S_Q8), S_Q8.len)
+    _ = io_put_bytes(ptr_of(S_VNNI), S_VNNI.len); _ = put_f64_2(q8_ms_v)
+    _ = io_put_bytes(ptr_of(S_VGBS), S_VGBS.len); _ = put_f64_2(q8_gbs_v)
+    _ = io_put_bytes(ptr_of(S_AVX), S_AVX.len);   _ = put_f64_2(q8_ms_a)
+    _ = io_put_bytes(ptr_of(S_AGBS), S_AGBS.len); _ = put_f64_2(q8_gbs_a)
+    _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len);   _ = put_err_status(q8_err)
+    _ = io_nl(); _ = io_flush()
+
+    _ = sys_munmap(u64(pw8), bytes8)
+    _ = sys_munmap(u64(py8_v), N8 << 2)
+    _ = sys_munmap(u64(py8_a), N8 << 2)
+
+    // 2b. DRAM-streaming Q8_0 GEMV (49152 x 1536 = 80.2 MB >> 24MB L3!)
+    let N8d: u64 = 49152
+    let bytes8d: u64 = N8d * rb8
+    let pw8d: i64 = sys_mmap_anon_rw(bytes8d)
+    let py8d: i64 = sys_mmap_anon_rw(N8d << 2)
+    if pw8d >= 0 and py8d >= 0 {
+        let p_off: u64 = 0
+        loop {
+            if p_off >= bytes8d { break }
+            _ = ptr_write_u64(u64(pw8d) + p_off, 0x0102030405063C00)
+            p_off = p_off + 4096
+        }
+        _ = k_set_vnni_override(1)
+        _ = tp_dispatch(1, 14, N8d, 128, u64(pw8d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8d), 0, K, 8, 0)
+        let d8_0: u64 = now_ns()
+        it = 0
+        loop {
+            if it >= 25 { break }
+            _ = tp_dispatch(1, 14, N8d, 128, u64(pw8d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8d), 0, K, 8, 0)
+            it = it + 1
+        }
+        let d8_1: u64 = now_ns()
+        _ = k_set_vnni_override(0)
+        _ = tp_dispatch(1, 14, N8d, 128, u64(pw8d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8d), 0, K, 8, 0)
+        let d8_2: u64 = now_ns()
+        it = 0
+        loop {
+            if it >= 25 { break }
+            _ = tp_dispatch(1, 14, N8d, 128, u64(pw8d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py8d), 0, K, 8, 0)
+            it = it + 1
+        }
+        let d8_3: u64 = now_ns()
+        _ = k_set_vnni_override(1)
+        _ = io_put_bytes(ptr_of(S_Q8D), S_Q8D.len)
+        _ = io_put_bytes(ptr_of(S_VNNI), S_VNNI.len); _ = put_f64_2(f64_from_i64(i64(d8_1 - d8_0)) / 25.0e6)
+        _ = io_put_bytes(ptr_of(S_VGBS), S_VGBS.len); _ = put_f64_2(f64_from_i64(i64(bytes8d)) * 25.0 / f64_from_i64(i64(d8_1 - d8_0)))
+        _ = io_put_bytes(ptr_of(S_AVX), S_AVX.len);   _ = put_f64_2(f64_from_i64(i64(d8_3 - d8_2)) / 25.0e6)
+        _ = io_put_bytes(ptr_of(S_AGBS), S_AGBS.len); _ = put_f64_2(f64_from_i64(i64(bytes8d)) * 25.0 / f64_from_i64(i64(d8_3 - d8_2)))
+        _ = io_nl(); _ = io_flush()
+        _ = sys_munmap(u64(pw8d), bytes8d)
+        _ = sys_munmap(u64(py8d), N8d << 2)
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Q4_0_8x8 GEMV (8960 x 1536, 14T) VNNI + Pure-AVX2 + B=1 vs B=4 parity
+    // -----------------------------------------------------------------------
+    let N4: u64 = 8960
+    let bytes4: u64 = (N4 >> 3) * n_blk * 144
+    let pw4: i64 = sys_mmap_anon_rw(bytes4)
+    let py4_v: i64 = sys_mmap_anon_rw(N4 << 2)
+    let py4_a: i64 = sys_mmap_anon_rw(N4 << 2)
+    if pw4 < 0 or py4_v < 0 or py4_a < 0 { return 3 }
+    // Fill first 4 groups (32 rows) deterministically, then tile
+    let gb4: u64 = n_blk * 144
+    let g: u64 = 0
+    loop {
+        if g >= 4 { break }
+        let b: u64 = 0
+        loop {
+            if b >= n_blk { break }
+            let off: u64 = g * gb4 + b * 144
+            let j: u64 = 0
+            loop {
+                if j >= 128 { break }
+                let lo: u64 = (g * 3 + b * 5 + j * 7 + 1) & 15
+                let hi: u64 = (g * 5 + b * 3 + j * 11 + 2) & 15
+                _ = ptr_write_u8(u64(pw4) + off + j, lo | (hi << 4))
+                j = j + 1
+            }
+            let s: u64 = 0
+            loop {
+                if s >= 8 { break }
+                let dv: f32 = 0.25 + f32(i64((g + b + s) & 3)) * 0.125
+                if ((s + b) & 1) != 0 { dv = 0.0 - dv }
+                _ = ptr_write_u16(u64(pw4) + off + 128 + (s << 1), u64(f32_to_f16(dv)))
+                s = s + 1
+            }
+            b = b + 1
+        }
+        g = g + 1
+    }
+    let cp4: u64 = 4 * gb4
+    loop {
+        if cp4 >= bytes4 { break }
+        let st4: u64 = if bytes4 - cp4 >= 4 * gb4 { 4 * gb4 } else { bytes4 - cp4 }
+        let o: u64 = 0
+        loop {
+            if o >= st4 { break }
+            _ = ptr_write_u64(u64(pw4) + cp4 + o, ptr_read_u64(u64(pw4) + o))
+            o = o + 8
+        }
+        cp4 = cp4 + st4
+    }
+
+    _ = k_set_vnni_override(1)
+    it = 0
+    loop {
+        if it >= 20 { break }
+        _ = tp_dispatch(1, 14, N4, 64, u64(pw4), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4_v), 0, K, 102, 0)
+        it = it + 1
+    }
+    let q4_t0: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 200 { break }
+        _ = tp_dispatch(1, 14, N4, 64, u64(pw4), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4_v), 0, K, 102, 0)
+        it = it + 1
+    }
+    let q4_t1: u64 = now_ns()
+
+    // Check B=1 vs B=4 parity on first 32 rows!
+    _ = k_gemm_dispatch[102, 8](u64(pw4), ptr_of(b_p6_qs), ptr_of(b_p6_ds), ptr_of(b_y4_out), 0, 32, K, 128, 4)
+    let b1_b4_err: f32 = max_abs_diff_buf(u64(py4_v), ptr_of(b_y4_out), 32)
+
+    _ = k_set_vnni_override(0)
+    it = 0
+    loop {
+        if it >= 20 { break }
+        _ = tp_dispatch(1, 14, N4, 64, u64(pw4), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4_a), 0, K, 102, 0)
+        it = it + 1
+    }
+    let q4_t2: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 200 { break }
+        _ = tp_dispatch(1, 14, N4, 64, u64(pw4), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4_a), 0, K, 102, 0)
+        it = it + 1
+    }
+    let q4_t3: u64 = now_ns()
+    _ = k_set_vnni_override(1)
+
+    let q4_err: f32 = max_abs_diff_buf(u64(py4_v), u64(py4_a), N4)
+    let q4_ms_v: f64 = f64_from_i64(i64(q4_t1 - q4_t0)) / 200.0e6
+    let q4_ms_a: f64 = f64_from_i64(i64(q4_t3 - q4_t2)) / 200.0e6
+    let q4_gbs_v: f64 = f64_from_i64(i64(bytes4)) * 200.0 / f64_from_i64(i64(q4_t1 - q4_t0))
+    let q4_gbs_a: f64 = f64_from_i64(i64(bytes4)) * 200.0 / f64_from_i64(i64(q4_t3 - q4_t2))
+
+    _ = io_put_bytes(ptr_of(S_Q4), S_Q4.len)
+    _ = io_put_bytes(ptr_of(S_VNNI), S_VNNI.len); _ = put_f64_2(q4_ms_v)
+    _ = io_put_bytes(ptr_of(S_VGBS), S_VGBS.len); _ = put_f64_2(q4_gbs_v)
+    _ = io_put_bytes(ptr_of(S_AVX), S_AVX.len);   _ = put_f64_2(q4_ms_a)
+    _ = io_put_bytes(ptr_of(S_AGBS), S_AGBS.len); _ = put_f64_2(q4_gbs_a)
+    _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len);   _ = put_err_status(q4_err)
+    _ = io_put_bytes(ptr_of(S_B1B4), S_B1B4.len); _ = put_err_status(b1_b4_err)
+    _ = io_nl(); _ = io_flush()
+
+    _ = sys_munmap(u64(pw4), bytes4)
+    _ = sys_munmap(u64(py4_v), N4 << 2)
+    _ = sys_munmap(u64(py4_a), N4 << 2)
+
+    // 3b. DRAM-streaming Q4_0_8x8 GEMV (98304 x 1536 = 84.9 MB >> 24MB L3!)
+    let N4d: u64 = 98304
+    let bytes4d: u64 = (N4d >> 3) * gb4
+    let pw4d: i64 = sys_mmap_anon_rw(bytes4d)
+    let py4d: i64 = sys_mmap_anon_rw(N4d << 2)
+    if pw4d >= 0 and py4d >= 0 {
+        let p_off: u64 = 0
+        loop {
+            if p_off >= bytes4d { break }
+            _ = ptr_write_u64(u64(pw4d) + p_off, 0x123456789ABCDEF0)
+            p_off = p_off + 4096
+        }
+        _ = k_set_vnni_override(1)
+        _ = tp_dispatch(1, 14, N4d, 128, u64(pw4d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4d), 0, K, 102, 0)
+        let d4_0: u64 = now_ns()
+        it = 0
+        loop {
+            if it >= 25 { break }
+            _ = tp_dispatch(1, 14, N4d, 128, u64(pw4d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4d), 0, K, 102, 0)
+            it = it + 1
+        }
+        let d4_1: u64 = now_ns()
+        _ = k_set_vnni_override(0)
+        _ = tp_dispatch(1, 14, N4d, 128, u64(pw4d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4d), 0, K, 102, 0)
+        let d4_2: u64 = now_ns()
+        it = 0
+        loop {
+            if it >= 25 { break }
+            _ = tp_dispatch(1, 14, N4d, 128, u64(pw4d), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py4d), 0, K, 102, 0)
+            it = it + 1
+        }
+        let d4_3: u64 = now_ns()
+        _ = k_set_vnni_override(1)
+        _ = io_put_bytes(ptr_of(S_Q4D), S_Q4D.len)
+        _ = io_put_bytes(ptr_of(S_VNNI), S_VNNI.len); _ = put_f64_2(f64_from_i64(i64(d4_1 - d4_0)) / 25.0e6)
+        _ = io_put_bytes(ptr_of(S_VGBS), S_VGBS.len); _ = put_f64_2(f64_from_i64(i64(bytes4d)) * 25.0 / f64_from_i64(i64(d4_1 - d4_0)))
+        _ = io_put_bytes(ptr_of(S_AVX), S_AVX.len);   _ = put_f64_2(f64_from_i64(i64(d4_3 - d4_2)) / 25.0e6)
+        _ = io_put_bytes(ptr_of(S_AGBS), S_AGBS.len); _ = put_f64_2(f64_from_i64(i64(bytes4d)) * 25.0 / f64_from_i64(i64(d4_3 - d4_2)))
+        _ = io_nl(); _ = io_flush()
+        _ = sys_munmap(u64(pw4d), bytes4d)
+        _ = sys_munmap(u64(py4d), N4d << 2)
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Q6_K LM-Head GEMV (151936 x 1536, 14T) VNNI + Pure-AVX2
+    // -----------------------------------------------------------------------
+    let N6: u64 = 151936
+    let rb6: u64 = n_sb * 210
+    let bytes6: u64 = N6 * rb6
+    let pw6: i64 = sys_mmap_anon_rw(bytes6)
+    let py6_v: i64 = sys_mmap_anon_rw(N6 << 2)
+    let py6_a: i64 = sys_mmap_anon_rw(N6 << 2)
+    if pw6 < 0 or py6_v < 0 or py6_a < 0 { return 4 }
+    // Fill first 8 rows (8 * 1260 = 10080 bytes) deterministically, then tile
+    r = 0
+    loop {
+        if r >= 8 { break }
+        let sb: u64 = 0
+        loop {
+            if sb >= n_sb { break }
+            let off: u64 = r * rb6 + sb * 210
+            let j: u64 = 0
+            loop {
+                if j >= 128 { break }
+                _ = ptr_write_u8(u64(pw6) + off + j, ((j * 7 + r * 3 + sb) & 15) | (((j * 5 + r + sb * 3) & 15) << 4))
+                j = j + 1
+            }
+            j = 0
+            loop {
+                if j >= 64 { break }
+                _ = ptr_write_u8(u64(pw6) + off + 128 + j, (j * 19 + r * 11 + sb * 7) & 255)
+                j = j + 1
+            }
+            j = 0
+            loop {
+                if j >= 16 { break }
+                let sc: i64 = i64((j + r + sb) % 7) - 3
+                _ = ptr_write_u8(u64(pw6) + off + 192 + j, u64(sc & 255))
+                j = j + 1
+            }
+            _ = ptr_write_u16(u64(pw6) + off + 208, u64(f32_to_f16(0.125 + f32(i64(r & 3)) * 0.03125)))
+            sb = sb + 1
+        }
+        r = r + 1
+    }
+    let tile6: u64 = 8 * rb6  // 10080 (multiple of 8!)
+    let cp6: u64 = tile6
+    loop {
+        if cp6 >= bytes6 { break }
+        let st6: u64 = if bytes6 - cp6 >= tile6 { tile6 } else { bytes6 - cp6 }
+        let o: u64 = 0
+        loop {
+            if o >= st6 { break }
+            _ = ptr_write_u64(u64(pw6) + cp6 + o, ptr_read_u64(u64(pw6) + o))
+            o = o + 8
+        }
+        cp6 = cp6 + st6
+    }
+
+    _ = k_set_vnni_override(1)
+    it = 0
+    loop {
+        if it >= 3 { break }
+        _ = tp_dispatch(1, 14, N6, 256, u64(pw6), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py6_v), 0, K, 14, 0)
+        it = it + 1
+    }
+    let q6_t0: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 25 { break }
+        _ = tp_dispatch(1, 14, N6, 256, u64(pw6), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py6_v), 0, K, 14, 0)
+        it = it + 1
+    }
+    let q6_t1: u64 = now_ns()
+
+    _ = k_set_vnni_override(0)
+    it = 0
+    loop {
+        if it >= 3 { break }
+        _ = tp_dispatch(1, 14, N6, 256, u64(pw6), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py6_a), 0, K, 14, 0)
+        it = it + 1
+    }
+    let q6_t2: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 25 { break }
+        _ = tp_dispatch(1, 14, N6, 256, u64(pw6), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py6_a), 0, K, 14, 0)
+        it = it + 1
+    }
+    let q6_t3: u64 = now_ns()
+    _ = k_set_vnni_override(1)
+
+    let q6_err: f32 = max_abs_diff_buf(u64(py6_v), u64(py6_a), N6)
+    let q6_ms_v: f64 = f64_from_i64(i64(q6_t1 - q6_t0)) / 25.0e6
+    let q6_ms_a: f64 = f64_from_i64(i64(q6_t3 - q6_t2)) / 25.0e6
+    let q6_gbs_v: f64 = f64_from_i64(i64(bytes6)) * 25.0 / f64_from_i64(i64(q6_t1 - q6_t0))
+    let q6_gbs_a: f64 = f64_from_i64(i64(bytes6)) * 25.0 / f64_from_i64(i64(q6_t3 - q6_t2))
+
+    _ = io_put_bytes(ptr_of(S_Q6), S_Q6.len)
+    _ = io_put_bytes(ptr_of(S_VNNI), S_VNNI.len); _ = put_f64_2(q6_ms_v)
+    _ = io_put_bytes(ptr_of(S_VGBS), S_VGBS.len); _ = put_f64_2(q6_gbs_v)
+    _ = io_put_bytes(ptr_of(S_AVX), S_AVX.len);   _ = put_f64_2(q6_ms_a)
+    _ = io_put_bytes(ptr_of(S_AGBS), S_AGBS.len); _ = put_f64_2(q6_gbs_a)
+    _ = io_put_bytes(ptr_of(S_ERR), S_ERR.len);   _ = put_err_status(q6_err)
+    _ = io_nl(); _ = io_flush()
+
+    // Also measure Q6_K LM-Head on 6 P-cores only (zero E-core DRAM contention!)
+    _ = k_set_vnni_override(1)
+    let q6p_t0: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 25 { break }
+        _ = tp_dispatch(1, 6, N6, 512, u64(pw6), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py6_v), 0, K, 14, 0)
+        it = it + 1
+    }
+    let q6p_t1: u64 = now_ns()
+    _ = k_set_vnni_override(0)
+    let q6p_t2: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 25 { break }
+        _ = tp_dispatch(1, 6, N6, 512, u64(pw6), ptr_of(b_x_qs), ptr_of(b_x_ds), u64(py6_a), 0, K, 14, 0)
+        it = it + 1
+    }
+    let q6p_t3: u64 = now_ns()
+    _ = k_set_vnni_override(1)
+    let q6p_ms_v: f64 = f64_from_i64(i64(q6p_t1 - q6p_t0)) / 25.0e6
+    let q6p_ms_a: f64 = f64_from_i64(i64(q6p_t3 - q6p_t2)) / 25.0e6
+    let q6p_gbs_v: f64 = f64_from_i64(i64(bytes6)) * 25.0 / f64_from_i64(i64(q6p_t1 - q6p_t0))
+    let q6p_gbs_a: f64 = f64_from_i64(i64(bytes6)) * 25.0 / f64_from_i64(i64(q6p_t3 - q6p_t2))
+    _ = io_put_bytes(ptr_of(S_Q6P), S_Q6P.len)
+    _ = io_put_bytes(ptr_of(S_VNNI), S_VNNI.len); _ = put_f64_2(q6p_ms_v)
+    _ = io_put_bytes(ptr_of(S_VGBS), S_VGBS.len); _ = put_f64_2(q6p_gbs_v)
+    _ = io_put_bytes(ptr_of(S_AVX), S_AVX.len);   _ = put_f64_2(q6p_ms_a)
+    _ = io_put_bytes(ptr_of(S_AGBS), S_AGBS.len); _ = put_f64_2(q6p_gbs_a)
+    _ = io_nl(); _ = io_flush()
+
+    // -----------------------------------------------------------------------
+    // 5. Argmax (151936 vocab) Benchmark
+    // -----------------------------------------------------------------------
+    _ = ptr_write_u32(u64(py6_v) + (123456 << 2), u64(f32_to_bits(999.5)))
+    let a_idx: u64 = sample_argmax(u64(py6_v), N6)
+    let at0: u64 = now_ns()
+    it = 0
+    loop {
+        if it >= 500 { break }
+        a_idx = sample_argmax(u64(py6_v), N6)
+        it = it + 1
+    }
+    let at1: u64 = now_ns()
+    let arg_us: f64 = f64_from_i64(i64(at1 - at0)) / 500.0e3
+    _ = io_put_bytes(ptr_of(S_ARG), S_ARG.len); _ = put_f64_2(arg_us)
+    _ = io_put_bytes(ptr_of(S_IDX), S_IDX.len); _ = io_put_u64(a_idx)
+    _ = io_nl(); _ = io_flush()
+    if a_idx != 123456 { return 5 }
+
+    _ = sys_munmap(u64(pw6), bytes6)
+    _ = sys_munmap(u64(py6_v), N6 << 2)
+    _ = sys_munmap(u64(py6_a), N6 << 2)
+
+    // -----------------------------------------------------------------------
+    // 5b. Physical DDR5 Bandwidth Ceiling Probe (192 MB FP32 GEMV, 14T / 10T / 6T)
+    // -----------------------------------------------------------------------
+    let Nf: u64 = 32768
+    let bytesf: u64 = Nf * (K << 2)   // 32768 * 6144 = 201.3 MB
+    let pwf: i64 = sys_mmap_anon_rw(bytesf)
+    let pyf: i64 = sys_mmap_anon_rw(Nf << 2)
+    if pwf >= 0 and pyf >= 0 {
+        let p_off: u64 = 0
+        loop {
+            if p_off >= bytesf { break }
+            _ = ptr_write_u64(u64(pwf) + p_off, 0x3F8000003F800000)
+            p_off = p_off + 4096
+        }
+        _ = tp_dispatch(1, 14, Nf, 64, u64(pwf), 0, 0, u64(pyf), 0, K, 0, ptr_of(b_x_f32))
+        let f0: u64 = now_ns()
+        it = 0
+        loop {
+            if it >= 10 { break }
+            _ = tp_dispatch(1, 14, Nf, 64, u64(pwf), 0, 0, u64(pyf), 0, K, 0, ptr_of(b_x_f32))
+            it = it + 1
+        }
+        let f1: u64 = now_ns()
+        let f2: u64 = now_ns()
+        it = 0
+        loop {
+            if it >= 10 { break }
+            _ = tp_dispatch(1, 10, Nf, 64, u64(pwf), 0, 0, u64(pyf), 0, K, 0, ptr_of(b_x_f32))
+            it = it + 1
+        }
+        let f3: u64 = now_ns()
+        let f4: u64 = now_ns()
+        it = 0
+        loop {
+            if it >= 10 { break }
+            _ = tp_dispatch(1, 6, Nf, 64, u64(pwf), 0, 0, u64(pyf), 0, K, 0, ptr_of(b_x_f32))
+            it = it + 1
+        }
+        let f5: u64 = now_ns()
+        let g14: f64 = f64_from_i64(i64(bytesf)) * 10.0 / f64_from_i64(i64(f1 - f0))
+        let g10: f64 = f64_from_i64(i64(bytesf)) * 10.0 / f64_from_i64(i64(f3 - f2))
+        let g6: f64  = f64_from_i64(i64(bytesf)) * 10.0 / f64_from_i64(i64(f5 - f4))
+        _ = io_put_bytes(ptr_of(S_DRAM), S_DRAM.len)
+        _ = io_put_bytes(ptr_of(S_T14), S_T14.len); _ = put_f64_2(g14)
+        _ = io_put_bytes(ptr_of(S_T10), S_T10.len); _ = put_f64_2(g10)
+        _ = io_put_bytes(ptr_of(S_T6), S_T6.len);   _ = put_f64_2(g6)
+        _ = io_nl(); _ = io_flush()
+        _ = sys_munmap(u64(pwf), bytesf)
+        _ = sys_munmap(u64(pyf), Nf << 2)
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Live SmolLM2-135M-Instruct-Q8_0 (VNNI + Pure-AVX2)
+    // -----------------------------------------------------------------------
+    let r1: i64 = bench_live_model(ptr_of(S_SMOL), S_SMOL.len, ptr_of(P_SMOLLM), 64)
+    if r1 < 0 {
+        _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len); _ = io_put_i64(r1); _ = io_nl(); _ = io_flush()
+        _ = tp_shutdown()
+        return 6
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Live Qwen2.5-1.5B-Instruct-Q4_0 (VNNI + Pure-AVX2)
+    // -----------------------------------------------------------------------
+    let r2: i64 = bench_live_model(ptr_of(S_QWEN), S_QWEN.len, ptr_of(P_QWEN), 64)
+    if r2 < 0 {
+        _ = io_put_bytes(ptr_of(S_FAIL), S_FAIL.len); _ = io_put_i64(r2); _ = io_nl(); _ = io_flush()
+        _ = tp_shutdown()
+        return 7
+    }
+
+    _ = io_put_bytes(ptr_of(S_DONE), S_DONE.len)
+    _ = io_flush()
+    _ = tp_shutdown()
+    0

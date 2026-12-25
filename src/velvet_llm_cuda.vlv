@@ -25,6 +25,7 @@ include "tokenizer.vlv"
 include "gpu/cuda_driver.vlv"
 include "gpu_kernels_ext.vlv"
 include "gpu_mega_kernels.vlv"
+include "ptx_tc_persistent.vlv"
 include "cuda_model.vlv"
 
 state vc_model:  [u8; 512].align(64)
@@ -81,21 +82,37 @@ fn vc_arg_eq(p: u64, n: u64, q: u64, qn: u64) cap(io) -> u64 =
 fn vc_print_info() cap(io) -> i64 =
     let has_cuda: u32 = cm_probe()
     let inv_rc: u32 = cm_validate_invariants()
-    let tot_ptx: u32 = gke_ptx_count() + gmk_ptx_count()
-    let tot_ptx_b: u64 = gke_ptx_total_bytes() + gmk_ptx_total_bytes()
-    _ = vc_puts("VELVET_CUDA_ENGINE ptx_arch=sm_80 kernels=")
+    let tc_cnt: u32 = ptc_kernel_count()
+    let tc_buf: [u8; 24576]
+    let tc_ok: u32 = 1
+    let tc_bytes: u64 = 0
+    let ti: u32 = 0
+    loop {
+        if ti >= tc_cnt { break }
+        let tn: u64 = ptc_emit_kernel(ti, ptr_of(tc_buf), 24576)
+        if tn == 0 { tc_ok = 0 }
+        else {
+            tc_bytes = tc_bytes + tn
+            if ptc_validate_ptx_buf(ptr_of(tc_buf), tn, ptc_kernel_arch(ti), ti) != 0 {
+                tc_ok = 0
+            }
+        }
+        ti = ti + 1
+    }
+    let tot_ptx: u32 = gke_ptx_count() + gmk_ptx_count() + tc_cnt
+    let tot_ptx_b: u64 = gke_ptx_total_bytes() + gmk_ptx_total_bytes() + tc_bytes
+    _ = vc_puts("VELVET_CUDA_ENGINE ptx_arch=sm_80,sm_89,sm_90a kernels=")
     _ = io_put_u64(u64(tot_ptx))
     _ = vc_puts(" base_ptx="); _ = io_put_u64(u64(gke_ptx_count()))
     _ = vc_puts(" mega_ptx="); _ = io_put_u64(u64(gmk_ptx_count()))
+    _ = vc_puts(" tc_persistent_ptx="); _ = io_put_u64(u64(tc_cnt))
     _ = vc_puts(" ptx_bytes="); _ = io_put_u64(tot_ptx_b)
     _ = vc_puts(" vk_ext_kernels="); _ = io_put_u64(u64(gke_vk_count()))
     _ = vc_puts(" vk_mega_kernels="); _ = io_put_u64(u64(gmk_vk_count()))
-    _ = vc_puts(" mega_launches="); _ = io_put_u64(u64(gmk_launches_mega()))
+    _ = vc_puts(" persistent_launches=1 mega_launches="); _ = io_put_u64(u64(gmk_launches_mega()))
     _ = io_putc(47); _ = io_put_u64(u64(gmk_launches_unfused(1)))
-    _ = vc_puts(" non_gemv="); _ = io_put_u64(u64(gmk_non_gemv_mega()))
-    _ = io_putc(47); _ = io_put_u64(u64(gmk_non_gemv_unfused(1)))
     _ = vc_puts(" cuda_available="); _ = io_put_u64(u64(has_cuda))
-    _ = vc_puts(" invariants_ok="); _ = io_put_u64(if inv_rc == 0 { 1 } else { 0 })
+    _ = vc_puts(" invariants_ok="); _ = io_put_u64(if inv_rc == 0 and tc_ok == 1 { 1 } else { 0 })
     if has_cuda == 1 {
         _ = vc_puts(" sm="); _ = io_put_u64(u64(cm_device_sm_major()))
         _ = io_putc(46); _ = io_put_u64(u64(cm_device_sm_minor()))
@@ -103,7 +120,7 @@ fn vc_print_info() cap(io) -> i64 =
         _ = vc_puts(" vram_mb="); _ = io_put_u64(cm_device_vram_bytes() >> 20)
     }
     _ = io_nl(); _ = io_flush()
-    if inv_rc == 0 { 0 } else { 1 }
+    if inv_rc == 0 and tc_ok == 1 { 0 } else { 1 }
 
 fn main() cap(io) -> i64 =
     let def_p: slice[u8] = "The capital of France is"

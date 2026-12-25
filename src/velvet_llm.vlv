@@ -452,21 +452,36 @@ fn run_gpu_cli_inference(p_len: u64, max_new: u64, show_top5: u64, t_prog0: u64)
     _ = io_putc(93); _ = io_nl()
 
     let t_pf0: u64 = now_ns()
-    let logits_p: u64 = gpu_model_prefill(ptr_of(cli_ptoks), n_ptoks)
-    let t_pf1: u64 = now_ns()
-    if logits_p == 0 {
-        _ = io_put_cstr("GPU_PREFILL_ERR\n"); _ = io_flush()
-        _ = gpu_model_close()
-        return -31
-    }
-    let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
-    let pf_tps_x100: u64 = (n_ptoks * 100000000000) / pf_ns
+    let cur_tok: u64 = 0
     let vocab: u64 = gm_cfg[9]
-
-    let top5_ids: [u32; 8]
-    let top5_vals: [f32; 8]
-    _ = sample_topk_extract(logits_p, vocab, 5, ptr_of(top5_ids), ptr_of(top5_vals))
-    if show_top5 == 1 {
+    if show_top5 == 0 {
+        let gtok: u64 = gpu_model_prefill_greedy(ptr_of(cli_ptoks), n_ptoks)
+        let t_pf1_g: u64 = now_ns()
+        if gtok >= vocab {
+            _ = io_put_cstr("GPU_PREFILL_ERR\n"); _ = io_flush()
+            _ = gpu_model_close()
+            return -31
+        }
+        cur_tok = gtok
+        let pf_ns_g: u64 = if t_pf1_g > t_pf0 { t_pf1_g - t_pf0 } else { 1 }
+        let pf_tps_g: u64 = (n_ptoks * 100000000000) / pf_ns_g
+        _ = io_put_bytes(ptr_of(S_PF), S_PF.len); _ = io_put_u64(n_ptoks)
+        _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(pf_ns_g / 10000)
+        _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(pf_tps_g)
+        _ = io_nl()
+    } else {
+        let logits_p: u64 = gpu_model_prefill(ptr_of(cli_ptoks), n_ptoks)
+        let t_pf1: u64 = now_ns()
+        if logits_p == 0 {
+            _ = io_put_cstr("GPU_PREFILL_ERR\n"); _ = io_flush()
+            _ = gpu_model_close()
+            return -31
+        }
+        let pf_ns: u64 = if t_pf1 > t_pf0 { t_pf1 - t_pf0 } else { 1 }
+        let pf_tps_x100: u64 = (n_ptoks * 100000000000) / pf_ns
+        let top5_ids: [u32; 8]
+        let top5_vals: [f32; 8]
+        _ = sample_topk_extract(logits_p, vocab, 5, ptr_of(top5_ids), ptr_of(top5_vals))
         _ = io_put_bytes(ptr_of(S_TOP5), S_TOP5.len)
         let k: u64 = 0
         loop {
@@ -477,28 +492,27 @@ fn run_gpu_cli_inference(p_len: u64, max_new: u64, show_top5: u64, t_prog0: u64)
             k = k + 1
         }
         _ = io_nl()
+        _ = io_put_bytes(ptr_of(S_PF), S_PF.len); _ = io_put_u64(n_ptoks)
+        _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(pf_ns / 10000)
+        _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(pf_tps_x100)
+        _ = io_nl()
+        cur_tok = u64(top5_ids[0])
     }
 
-    _ = io_put_bytes(ptr_of(S_PF), S_PF.len); _ = io_put_u64(n_ptoks)
-    _ = io_put_bytes(ptr_of(S_MS), S_MS.len); _ = io_put_u64_2(pf_ns / 10000)
-    _ = io_put_bytes(ptr_of(S_TPS), S_TPS.len); _ = io_put_u64_2(pf_tps_x100)
-    _ = io_nl()
-
     let gen_n: u64 = if max_new > 512 { 512 } else if max_new == 0 { 1 } else { max_new }
-    let cur_tok: u64 = u64(top5_ids[0])
     cli_gtoks[0] = u32(cur_tok)
     let dec_steps: u64 = if gen_n > 1 { gen_n - 1 } else { 0 }
     let t_d0: u64 = now_ns()
     let gi: u64 = 1
     loop {
         if gi >= gen_n { break }
-        let lg: u64 = gpu_model_forward_one(cur_tok, n_ptoks + gi - 1)
-        if lg == 0 {
+        let ntok: u64 = gpu_model_forward_greedy(cur_tok, n_ptoks + gi - 1)
+        if ntok >= vocab {
             _ = io_put_cstr("GPU_DECODE_ERR step="); _ = io_put_u64(gi); _ = io_nl(); _ = io_flush()
             _ = gpu_model_close()
             return -32
         }
-        cur_tok = sample_argmax(lg, vocab)
+        cur_tok = ntok
         cli_gtoks[gi] = u32(cur_tok)
         gi = gi + 1
     }

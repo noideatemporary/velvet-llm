@@ -1,0 +1,608 @@
+// ===========================================================================
+// Velvet-LLM Vulkan 1.3 Turbo End-to-End Verification & Live Benchmark Suite
+// (`tests/test_vulkan_turbo.vlv` -> `build/test_vulkan_turbo`)
+// ---------------------------------------------------------------------------
+// 100% Pure Velvet — Live Intel UHD 770 Verification & Benchmarking:
+//   1. Embedded SPIR-V 1.3 blob size audit (16 turbo `gm_k_*` shaders).
+//   2. Live GPU accuracy tests vs CPU FP64 oracles for expanded quant kernels:
+//      `gm_k_q4_k_gemv`, `gm_k_f16_bf16_gemv` (F16 + BF16), `gm_k_argmax` (2-stage).
+//   3. Live end-to-end 32-token bit-exact parity + prefill/decode speedup
+//      across ALL 3 resident GGUF models:
+//        - SmolLM2-135M-Instruct-Q8_0.gguf
+//        - qwen2.5-0.5b-instruct-q8_0.gguf
+//        - qwen2.5-1.5b-instruct-q4_0.gguf
+//      Verifies BOTH `gpu_model_prefill_greedy`/`gpu_model_forward_greedy`
+//      (4-byte GPU argmax!) AND `gpu_model_prefill`/`gpu_model_forward_one`
+//      (full logits path) match 32/32 v0.4.0 reference token IDs!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+include "io_util.vlv"
+include "gguf.vlv"
+include "tokenizer.vlv"
+include "paged_kv_proof.vlv"
+include "paged_kv.vlv"
+include "threadpool.vlv"
+include "kernels_cpu.vlv"
+include "quant_ext.vlv"
+include "platform/hw_gpu.vlv"
+include "gpu/backends/vlv_spirv_backend.vlv"
+include "gpu/vk_compute.vlv"
+include "gpu/spirv_llm_kernels.vlv"
+include "gpu_model.vlv"
+
+const VT_PATH_SMOLLM2: [u8] = "/home/jan/velvet-llm/models/SmolLM2-135M-Instruct-Q8_0.gguf\u0000"
+const VT_PATH_QWEN05B: [u8] = "/home/jan/velvet-llm/models/qwen2.5-0.5b-instruct-q8_0.gguf\u0000"
+const VT_PATH_QWEN15B: [u8] = "/home/jan/velvet-llm/models/qwen2.5-1.5b-instruct-q4_0.gguf\u0000"
+
+const VT_PROMPT5:  [u8] = "The capital of France is"
+const VT_PROMPT16: [u8] = "The capital of France is Paris, which is famous around the world for"
+
+// Exact v0.4.0 reference greedy token IDs (32 tokens each, prompt = "The capital of France is")
+const VT_REF_SMOLLM2: [u32; 32] = [
+    7042, 30, 7042, 314, 260, 3995, 2240, 281,
+    4649, 284, 260, 3575, 282, 260, 3432, 6151,
+    282, 6151, 426, 13885, 5628, 30, 657, 314,
+    3807, 281, 260, 5761, 599, 282, 260, 1798
+]
+const VT_REF_QWEN05B: [u32; 32] = [
+    12095, 13, 1084, 374, 279, 7772, 3283, 304,
+    4505, 323, 279, 2086, 7772, 304, 279, 1879,
+    13, 1084, 374, 7407, 304, 279, 4126, 315,
+    279, 8585, 92900, 11, 304, 279, 9806, 315
+]
+const VT_REF_QWEN15B: [u32; 32] = [
+    12095, 11, 323, 279, 6722, 315, 9625, 374,
+    1083, 279, 6722, 315, 892, 3146, 5267, 32,
+    13, 3639, 15072, 198, 33, 13, 9856, 198,
+    34, 13, 15344, 198, 35, 13, 17689, 198
+]
+
+state vt_ptoks:  [u32; 128].align(64)
+state vt_gtoks:  [u32; 64].align(64)
+state vt_gtoks2: [u32; 64].align(64)
+state vt_decbuf: [u8; 2048].align(64)
+state vt_wbuf:   [u8; 65536].align(64)
+state vt_xbuf:   [f32; 4096].align(64)
+state vt_ybuf:   [f32; 4096].align(64)
+state vt_ref:    [f32; 4096].align(64)
+state vt_logits: [f32; 155648].align(64)
+state vt_pc:     [u32; 16].align(64)
+
+fn vt_abs(x: f32) -> f32 =
+    bits_to_f32(f32_to_bits(x) & 0x7FFFFFFF)
+
+fn vt_put_u64_2(x100: u64) cap(io) -> u64 =
+    _ = io_put_u64(x100 / 100); _ = io_putc(46)
+    let r: u64 = x100 % 100
+    if r < 10 { _ = io_putc(48) }
+    _ = io_put_u64(r)
+    0
+
+fn vt_put_f32_6(x: f32) cap(io) -> u64 =
+    let ax: f32 = x
+    if ax < 0.0 { _ = io_putc(45); ax = 0.0 - ax }
+    let sc: i64 = f64_to_i64(f64(ax) * 1000000.0 + 0.5)
+    _ = io_put_u64(u64(sc / 1000000)); _ = io_putc(46)
+    let fp: u64 = u64(sc % 1000000)
+    if fp < 100000 { _ = io_putc(48) }
+    if fp < 10000  { _ = io_putc(48) }
+    if fp < 1000   { _ = io_putc(48) }
+    if fp < 100    { _ = io_putc(48) }
+    if fp < 10     { _ = io_putc(48) }
+    _ = io_put_u64(fp)
+    0
+
+fn vt_f32_to_f16(v: f32) -> u16 =
+    let b: u32 = f32_to_bits(v)
+    let s: u32 = (b >> 16) & 0x8000
+    let e: i32 = i32((b >> 23) & 0xFF) - 127 + 15
+    let m: u32 = (b >> 13) & 0x3FF
+    if e <= 0 { u16(s) }
+    else if e >= 31 { u16(s | 0x7C00) }
+    else { u16(s | (u32(e) << 10) | m) }
+
+fn vt_f16_to_f32(h: u16) -> f32 =
+    let hu: u32 = u32(h)
+    let s: u32 = (hu & 0x8000) << 16
+    let e: u32 = (hu >> 10) & 31
+    let m: u32 = hu & 0x3FF
+    if e == 0 {
+        if m == 0 { bits_to_f32(s) }
+        else { bits_to_f32(s | f32_to_bits(f32(i64(m)) * 0.00000005960464477539063)) }
+    } else {
+        bits_to_f32(s | ((e + 112) << 23) | (m << 13))
+    }
+
+// ---------------------------------------------------------------------------
+// 1. Audit All 16 Embedded Turbo SPIR-V 1.3 Blobs
+// ---------------------------------------------------------------------------
+fn vt_audit_blobs() cap(io) -> u64 =
+    let nk: u32 = gm_turbo_kernel_count()
+    _ = io_put_cstr("=== [1/3] Turbo Vulkan SPIR-V 1.3 Embedded Blob Audit (")
+    _ = io_put_u64(u64(nk)); _ = io_put_cstr(" kernels) ===\n")
+    let tot: u64 = 0
+    let fails: u64 = 0
+    let k: u32 = 0
+    loop {
+        if k >= nk { break }
+        let p: u64 = gm_turbo_blob_ptr(k)
+        let n: u64 = gm_turbo_blob_len(k)
+        let m0: u32 = if p != 0 and n >= 8 {
+            u32(ptr_read_u8(p)) | (u32(ptr_read_u8(p + 1)) << 8)
+            | (u32(ptr_read_u8(p + 2)) << 16) | (u32(ptr_read_u8(p + 3)) << 24)
+        } else { 0 }
+        let ok: u64 = if m0 == 0x07230203 and (n & 3) == 0 { 1 } else { 0 }
+        if ok == 0 { fails = fails + 1 }
+        tot = tot + n
+        _ = io_put_cstr("  [SPIR-V] #"); _ = io_put_u64(u64(k))
+        _ = io_put_cstr(" bytes="); _ = io_put_u64(n)
+        _ = io_put_cstr(if ok == 1 { " PASS\n" } else { " FAIL\n" })
+        k = k + 1
+    }
+    _ = io_put_cstr("  Total embedded turbo SPIR-V bytes = "); _ = io_put_u64(tot)
+    _ = io_put_cstr(" ("); _ = io_put_u64(tot / 1024); _ = io_put_cstr(" KB)\n")
+    fails
+
+// ---------------------------------------------------------------------------
+// 2. Unit-Test Expanded Quants (Q4_K, F16, BF16) + 2-Stage Argmax Live on GPU!
+// ---------------------------------------------------------------------------
+fn vt_test_ext_kernels() cap(io) -> u64 =
+    _ = io_put_cstr("=== [2/3] Live UHD 770 Verification: Q4_K, F16, BF16 GEMV + 2-Stage GPU Argmax ===\n")
+    if vkc_init() != 0 {
+        _ = io_put_cstr("  FAIL: vkc_init failed\n")
+        return 1
+    }
+    let p_q4k: u64 = gm_build_turbo_pipe(4)
+    let p_f16: u64 = gm_build_turbo_pipe(5)
+    let p_arg: u64 = gm_build_turbo_pipe(9)
+    let p_q4: u64 = gm_build_turbo_pipe(2)
+    let p_q6: u64 = gm_build_turbo_pipe(3)
+    if p_q4k == 0 or p_f16 == 0 or p_arg == 0 or p_q4 == 0 or p_q6 == 0 {
+        _ = io_put_cstr("  FAIL: pipeline create failed\n")
+        _ = vkc_destroy()
+        return 1
+    }
+    let fails: u64 = 0
+    let ds0: u64 = vkc_alloc_dset()
+    let ds1: u64 = vkc_alloc_dset()
+    let N: u32 = VKC_BUF_NONE
+
+    // 2a. Q4_K single-pass GEMV (M=64, K=512 -> n_sb=2, 144B/sb -> 18432B)
+    let m: u32 = 64; let k: u32 = 512; let n_sb: u32 = 2
+    let i: u32 = 0
+    loop {
+        if i >= k { break }
+        vt_xbuf[i] = f32(i64(((i * 17 + 3) % 31) - 15)) * 0.05
+        i = i + 1
+    }
+    let r: u32 = 0
+    loop {
+        if r >= m { break }
+        let acc: f64 = 0.0
+        let sb: u32 = 0
+        loop {
+            if sb >= n_sb { break }
+            let off: u64 = u64((r * n_sb + sb) * 144)
+            let d16: u16 = vt_f32_to_f16(0.02 + f32(i64((r + sb * 3) % 7)) * 0.005)
+            let dm16: u16 = vt_f32_to_f16(0.01 + f32(i64((r * 2 + sb) % 5)) * 0.003)
+            let d_f: f64 = f64(vt_f16_to_f32(d16))
+            let dm_f: f64 = f64(vt_f16_to_f32(dm16))
+            _ = ptr_write_u16(ptr_of(vt_wbuf) + off, u64(d16))
+            _ = ptr_write_u16(ptr_of(vt_wbuf) + off + 2, u64(dm16))
+            let si: u32 = 0
+            loop {
+                if si >= 12 { break }
+                vt_wbuf[off + 4 + u64(si)] = u8(((r * 7 + sb * 13 + si * 19 + 5) % 61) & 63)
+                si = si + 1
+            }
+            let qi: u32 = 0
+            loop {
+                if qi >= 128 { break }
+                vt_wbuf[off + 16 + u64(qi)] = u8(((r * 11 + sb * 5 + qi * 3 + 7) & 255))
+                qi = qi + 1
+            }
+            // CPU FP64 reference
+            let sbi: u32 = 0
+            loop {
+                if sbi >= 8 { break }
+                let j: u32 = sbi & 3
+                let b0: u32 = u32(vt_wbuf[off + 4 + u64(j)])
+                let b1: u32 = u32(vt_wbuf[off + 8 + u64(j)])
+                let b2: u32 = u32(vt_wbuf[off + 12 + u64(j)])
+                let sc_u: u32 = if sbi < 4 { b0 & 63 } else { (b2 & 15) + ((b0 >> 6) << 4) }
+                let mn_u: u32 = if sbi < 4 { b1 & 63 } else { (b2 >> 4) + ((b1 >> 6) << 4) }
+                let de: f64 = d_f * f64_from_i64(i64(sc_u))
+                let me: f64 = dm_f * f64_from_i64(i64(mn_u))
+                let c: u32 = sbi >> 1
+                let hi: u32 = sbi & 1
+                let l: u32 = 0
+                loop {
+                    if l >= 32 { break }
+                    let qb: u32 = u32(vt_wbuf[off + 16 + u64(c * 32 + l)])
+                    let qn: u32 = if hi == 0 { qb & 15 } else { (qb >> 4) & 15 }
+                    let xv: f64 = f64(vt_xbuf[sb * 256 + sbi * 32 + l])
+                    acc = acc + (de * f64_from_i64(i64(qn)) - me) * xv
+                    l = l + 1
+                }
+                sbi = sbi + 1
+            }
+            sb = sb + 1
+        }
+        vt_ref[r] = f32(acc)
+        r = r + 1
+    }
+    let bw: u32 = vkc_buf_alloc(65536, 0)
+    let bx: u32 = vkc_buf_alloc(16384, 0)
+    let by: u32 = vkc_buf_alloc(16384, 1)
+    _ = vkc_buf_upload(bw, ptr_of(vt_wbuf), u64(m * n_sb * 144))
+    _ = vkc_buf_upload(bx, ptr_of(vt_xbuf), u64(k) * 4)
+    _ = vkc_bind_dset6(ds0, by, bw, bx, N, N, N)
+    _ = vkc_cmd_begin()
+    vt_pc[0] = n_sb; vt_pc[1] = 0; vt_pc[2] = 0xFFFFFFFF
+    _ = vkc_cmd_dispatch(p_q4k, ds0, ptr_of(vt_pc), 12, m, 1, 1)
+    _ = vkc_cmd_end_and_wait()
+    _ = vkc_buf_download(by, ptr_of(vt_ybuf), u64(m) * 4)
+    let err_q4k: f32 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let d: f32 = vt_abs(vt_ybuf[r] - vt_ref[r])
+        if d > err_q4k { err_q4k = d }
+        r = r + 1
+    }
+    let ok_q4k: u64 = if err_q4k < 0.001 { 1 } else { 0 }
+    if ok_q4k == 0 { fails = fails + 1 }
+    _ = io_put_cstr("  [LIVE GPU] gm_k_q4_k_gemv (64x512) max_err="); _ = vt_put_f32_6(err_q4k)
+    _ = io_put_cstr(if ok_q4k == 1 { " PASS\n" } else { " FAIL\n" })
+
+    // 2b. F16 & BF16 single-pass GEMV (M=64, K=256)
+    let k2: u32 = 256
+    r = 0
+    loop {
+        if r >= m { break }
+        let acc_f: f64 = 0.0
+        let c: u32 = 0
+        loop {
+            if c >= k2 { break }
+            let val: f32 = f32(i64(((r * 13 + c * 7 + 1) % 37) - 18)) * 0.04
+            let h16: u16 = vt_f32_to_f16(val)
+            _ = ptr_write_u16(ptr_of(vt_wbuf) + u64((r * k2 + c) * 2), u64(h16))
+            acc_f = acc_f + f64(vt_f16_to_f32(h16)) * f64(vt_xbuf[c])
+            c = c + 1
+        }
+        vt_ref[r] = f32(acc_f)
+        r = r + 1
+    }
+    _ = vkc_buf_upload(bw, ptr_of(vt_wbuf), u64(m * k2 * 2))
+    _ = vkc_cmd_begin()
+    vt_pc[0] = k2; vt_pc[1] = 0; vt_pc[2] = 0xFFFFFFFF
+    _ = vkc_cmd_dispatch(p_f16, ds0, ptr_of(vt_pc), 12, m, 1, 1)
+    _ = vkc_cmd_end_and_wait()
+    _ = vkc_buf_download(by, ptr_of(vt_ybuf), u64(m) * 4)
+    let err_f16: f32 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let d: f32 = vt_abs(vt_ybuf[r] - vt_ref[r])
+        if d > err_f16 { err_f16 = d }
+        r = r + 1
+    }
+    let ok_f16: u64 = if err_f16 < 0.0005 { 1 } else { 0 }
+    if ok_f16 == 0 { fails = fails + 1 }
+    _ = io_put_cstr("  [LIVE GPU] gm_k_f16_bf16_gemv F16 (64x256) max_err="); _ = vt_put_f32_6(err_f16)
+    _ = io_put_cstr(if ok_f16 == 1 { " PASS\n" } else { " FAIL\n" })
+
+    // BF16 mode (mode bit = 1)
+    r = 0
+    loop {
+        if r >= m { break }
+        let acc_b: f64 = 0.0
+        let c: u32 = 0
+        loop {
+            if c >= k2 { break }
+            let val: f32 = f32(i64(((r * 19 + c * 5 + 3) % 41) - 20)) * 0.03
+            let b16: u16 = u16(f32_to_bits(val) >> 16)
+            _ = ptr_write_u16(ptr_of(vt_wbuf) + u64((r * k2 + c) * 2), u64(b16))
+            acc_b = acc_b + f64(bits_to_f32(u32(b16) << 16)) * f64(vt_xbuf[c])
+            c = c + 1
+        }
+        vt_ref[r] = f32(acc_b)
+        r = r + 1
+    }
+    _ = vkc_buf_upload(bw, ptr_of(vt_wbuf), u64(m * k2 * 2))
+    _ = vkc_cmd_begin()
+    vt_pc[0] = k2 | 1; vt_pc[1] = 0; vt_pc[2] = 0xFFFFFFFF
+    _ = vkc_cmd_dispatch(p_f16, ds0, ptr_of(vt_pc), 12, m, 1, 1)
+    _ = vkc_cmd_end_and_wait()
+    _ = vkc_buf_download(by, ptr_of(vt_ybuf), u64(m) * 4)
+    let err_bf16: f32 = 0.0
+    r = 0
+    loop {
+        if r >= m { break }
+        let d: f32 = vt_abs(vt_ybuf[r] - vt_ref[r])
+        if d > err_bf16 { err_bf16 = d }
+        r = r + 1
+    }
+    let ok_bf16: u64 = if err_bf16 < 0.0005 { 1 } else { 0 }
+    if ok_bf16 == 0 { fails = fails + 1 }
+    _ = io_put_cstr("  [LIVE GPU] gm_k_f16_bf16_gemv BF16 (64x256) max_err="); _ = vt_put_f32_6(err_bf16)
+    _ = io_put_cstr(if ok_bf16 == 1 { " PASS\n" } else { " FAIL\n" })
+
+    // 2c. 2-Stage GPU Argmax over full 151,936 Qwen2.5 vocab -> 4-byte readback!
+    let vn: u32 = 151936
+    let vi: u32 = 0
+    loop {
+        if vi >= vn { break }
+        vt_logits[vi] = f32(i64((vi * 29 + 7) % 1000)) * 0.01 - 5.0
+        vi = vi + 1
+    }
+    vt_logits[120950] = 42.125
+    let blg: u32 = vkc_buf_alloc(u64(vn) * 4, 0)
+    let barg: u32 = vkc_buf_alloc(1024, 1)
+    _ = vkc_buf_upload(blg, ptr_of(vt_logits), u64(vn) * 4)
+    _ = vkc_bind_dset6(ds0, barg, blg, N, N, N, N)
+    _ = vkc_bind_dset6(ds1, barg, barg, N, N, N, N)
+    _ = vkc_cmd_begin()
+    vt_pc[0] = vn
+    _ = vkc_cmd_dispatch(p_arg, ds0, ptr_of(vt_pc), 4, 64, 1, 1)
+    _ = vkc_cmd_barrier()
+    vt_pc[0] = 0x80000040
+    _ = vkc_cmd_dispatch(p_arg, ds1, ptr_of(vt_pc), 4, 1, 1, 1)
+    _ = vkc_cmd_end_and_wait()
+    let win_tok: u32 = ptr_read_u32(vkc_buf_ptr(barg))
+    let ok_arg: u64 = if win_tok == 120950 { 1 } else { 0 }
+    if ok_arg == 0 { fails = fails + 1 }
+    _ = io_put_cstr("  [LIVE GPU] gm_k_argmax 2-stage (vocab=151936, 4B readback) idx="); _ = io_put_u64(u64(win_tok))
+    _ = io_put_cstr(if ok_arg == 1 { " PASS\n" } else { " FAIL\n" })
+
+    // 2d. Quick check Q4_0 dual (M=16, K=256, nb=8) & Q6_K 2-row (M=16, K=256, n_sb=1)
+    let mq: u32 = 16; let nbq: u32 = 8
+    r = 0
+    loop {
+        if r >= mq { break }
+        let accq: f64 = 0.0
+        let b: u32 = 0
+        loop {
+            if b >= nbq { break }
+            let off: u64 = u64((r * nbq + b) * 18)
+            let d16: u16 = vt_f32_to_f16(if (r & 1) == 0 { 0.05 } else { 0.0 - 0.05 })
+            let df: f64 = f64(vt_f16_to_f32(d16))
+            _ = ptr_write_u16(ptr_of(vt_wbuf) + off, u64(d16))
+            let qi: u32 = 0
+            loop {
+                if qi >= 16 { break }
+                let bv: u8 = u8(((r * 13 + b * 7 + qi * 5 + 3) & 255))
+                vt_wbuf[off + 2 + u64(qi)] = bv
+                let ql: i64 = i64(u32(bv) & 15) - 8
+                let qh: i64 = i64((u32(bv) >> 4) & 15) - 8
+                accq = accq + df * (f64_from_i64(ql) * f64(vt_xbuf[b * 32 + qi]) + f64_from_i64(qh) * f64(vt_xbuf[b * 32 + 16 + qi]))
+                qi = qi + 1
+            }
+            b = b + 1
+        }
+        vt_ref[r] = f32(accq)
+        r = r + 1
+    }
+    _ = vkc_buf_upload(bw, ptr_of(vt_wbuf), u64(mq * nbq * 18))
+    _ = vkc_bind_dset6(ds0, by, bw, bx, N, N, N)
+    _ = vkc_cmd_begin()
+    vt_pc[0] = nbq; vt_pc[1] = 0; vt_pc[2] = 0xFFFFFFFF
+    _ = vkc_cmd_dispatch(p_q4, ds0, ptr_of(vt_pc), 12, mq >> 1, 1, 1)
+    _ = vkc_cmd_end_and_wait()
+    _ = vkc_buf_download(by, ptr_of(vt_ybuf), u64(mq) * 4)
+    let err_q4: f32 = 0.0
+    r = 0
+    loop {
+        if r >= mq { break }
+        let d: f32 = vt_abs(vt_ybuf[r] - vt_ref[r])
+        if d > err_q4 { err_q4 = d }
+        r = r + 1
+    }
+    let ok_q4: u64 = if err_q4 < 0.0005 { 1 } else { 0 }
+    if ok_q4 == 0 { fails = fails + 1 }
+    _ = io_put_cstr("  [LIVE GPU] gm_k_q4_0_dual (16x256, signed d) max_err="); _ = vt_put_f32_6(err_q4)
+    _ = io_put_cstr(if ok_q4 == 1 { " PASS\n" } else { " FAIL\n" })
+
+    // Q6_K 2-row check (M=16, K=256, n_sb=1)
+    r = 0
+    loop {
+        if r >= mq { break }
+        let off: u64 = u64(r * 210)
+        let d16: u16 = vt_f32_to_f16(0.03 + f32(i64(r % 5)) * 0.01)
+        let df: f64 = f64(vt_f16_to_f32(d16))
+        let bi: u32 = 0
+        loop { if bi >= 208 { break }; vt_wbuf[off + u64(bi)] = u8(((r * 17 + bi * 11 + 5) & 255)); bi = bi + 1 }
+        _ = ptr_write_u16(ptr_of(vt_wbuf) + off + 208, u64(d16))
+        let acc6: f64 = 0.0
+        let hi2: u32 = 0
+        loop {
+            if hi2 >= 2 { break }
+            let ti: u32 = 0
+            loop {
+                if ti >= 64 { break }
+                let b32: u32 = ti >> 5; let lv: u32 = ti & 31
+                let bql: u32 = u32(vt_wbuf[off + u64((hi2 << 6) + ti)])
+                let bqh: u32 = u32(vt_wbuf[off + u64(128 + (hi2 << 5) + lv)])
+                let sc0u: u32 = u32(vt_wbuf[off + u64(192 + (hi2 << 3) + (b32 << 1) + (lv >> 4))])
+                let sc1u: u32 = u32(vt_wbuf[off + u64(192 + (hi2 << 3) + 4 + (b32 << 1) + (lv >> 4))])
+                let sc0: i64 = if sc0u >= 128 { i64(sc0u) - 256 } else { i64(sc0u) }
+                let sc1: i64 = if sc1u >= 128 { i64(sc1u) - 256 } else { i64(sc1u) }
+                let qh0: u32 = if b32 == 0 { bqh & 3 } else { (bqh >> 2) & 3 }
+                let qh1: u32 = if b32 == 0 { (bqh >> 4) & 3 } else { (bqh >> 6) & 3 }
+                let q0: i64 = i64((bql & 15) + (qh0 << 4)) - 32
+                let q1: i64 = i64(((bql >> 4) & 15) + (qh1 << 4)) - 32
+                acc6 = acc6 + df * (f64_from_i64(sc0 * q0) * f64(vt_xbuf[(hi2 << 7) + ti]) + f64_from_i64(sc1 * q1) * f64(vt_xbuf[(hi2 << 7) + 64 + ti]))
+                ti = ti + 1
+            }
+            hi2 = hi2 + 1
+        }
+        vt_ref[r] = f32(acc6)
+        r = r + 1
+    }
+    _ = vkc_buf_upload(bw, ptr_of(vt_wbuf), u64(mq * 210))
+    _ = vkc_cmd_begin()
+    vt_pc[0] = 1; vt_pc[1] = 0; vt_pc[2] = 0xFFFFFFFF
+    _ = vkc_cmd_dispatch(p_q6, ds0, ptr_of(vt_pc), 12, mq >> 1, 1, 1)
+    _ = vkc_cmd_end_and_wait()
+    _ = vkc_buf_download(by, ptr_of(vt_ybuf), u64(mq) * 4)
+    let err_q6: f32 = 0.0
+    r = 0
+    loop {
+        if r >= mq { break }
+        let d: f32 = vt_abs(vt_ybuf[r] - vt_ref[r])
+        if d > err_q6 { err_q6 = d }
+        r = r + 1
+    }
+    let ok_q6: u64 = if err_q6 < 0.001 { 1 } else { 0 }
+    if ok_q6 == 0 { fails = fails + 1 }
+    _ = io_put_cstr("  [LIVE GPU] gm_k_q6_k_gemv 2-row (16x256) max_err="); _ = vt_put_f32_6(err_q6)
+    _ = io_put_cstr(if ok_q6 == 1 { " PASS\n" } else { " FAIL\n" })
+
+    _ = vkc_buf_free(bw); _ = vkc_buf_free(bx); _ = vkc_buf_free(by)
+    _ = vkc_buf_free(blg); _ = vkc_buf_free(barg)
+    _ = vkc_destroy_pipeline(p_q4k); _ = vkc_destroy_pipeline(p_f16); _ = vkc_destroy_pipeline(p_arg)
+    _ = vkc_destroy_pipeline(p_q4); _ = vkc_destroy_pipeline(p_q6)
+    _ = vkc_destroy()
+    fails
+
+// ---------------------------------------------------------------------------
+// 3. Live End-to-End Model Benchmark + 32-Token Bit-Exact Parity Check
+// ---------------------------------------------------------------------------
+fn vt_bench_model(label: u64, path: u64, ref_ptr: u64, base_pf_x100: u64, base_dec_x100: u64) cap(io) -> u64 =
+    let lrc: i64 = gpu_model_load(path, 1024)
+    if lrc < 0 {
+        _ = io_put_cstr("  FAIL load "); _ = io_put_cstr(label); _ = io_put_cstr(" rc="); _ = io_put_i64(lrc); _ = io_nl()
+        return 1
+    }
+    let vocab: u64 = gm_cfg[9]
+    let n5: u64 = tok_encode(ptr_of(VT_PROMPT5), VT_PROMPT5.len, ptr_of(vt_ptoks), 128, 0)
+
+    // Warmup 1 step so ANV shader pipeline & GPU clocks are hot
+    _ = gpu_model_prefill_greedy(ptr_of(vt_ptoks), n5)
+
+    // --- Run A: Greedy 4-Byte GPU Argmax Path (5-tok prefill + 31-tok decode = 32 tokens!) ---
+    let tp0: u64 = now_ns()
+    let tok0: u64 = gpu_model_prefill_greedy(ptr_of(vt_ptoks), n5)
+    let tp1: u64 = now_ns()
+    let pf5_ns: u64 = if tp1 > tp0 { tp1 - tp0 } else { 1 }
+    let pf5_tps_x100: u64 = (n5 * 100000000000) / pf5_ns
+
+    vt_gtoks[0] = u32(tok0)
+    let cur: u64 = tok0
+    let td0: u64 = now_ns()
+    let g: u64 = 1
+    loop {
+        if g >= 32 { break }
+        cur = gpu_model_forward_greedy(cur, n5 + g - 1)
+        vt_gtoks[g] = u32(cur)
+        g = g + 1
+    }
+    let td1: u64 = now_ns()
+    let dec_ns: u64 = if td1 > td0 { td1 - td0 } else { 1 }
+    let dec_tps_x100: u64 = (31 * 100000000000) / dec_ns
+
+    // --- Run B: Logits Path (`gpu_model_prefill` + `gpu_model_forward_one`) parity check ---
+    let lg0: u64 = gpu_model_prefill(ptr_of(vt_ptoks), n5)
+    let cur2: u64 = if lg0 != 0 { sample_argmax(lg0, vocab) } else { 0xFFFFFFFF }
+    vt_gtoks2[0] = u32(cur2)
+    let td2_0: u64 = now_ns()
+    g = 1
+    loop {
+        if g >= 32 { break }
+        let lg: u64 = gpu_model_forward_one(cur2, n5 + g - 1)
+        cur2 = if lg != 0 { sample_argmax(lg, vocab) } else { 0xFFFFFFFF }
+        vt_gtoks2[g] = u32(cur2)
+        g = g + 1
+    }
+    let td2_1: u64 = now_ns()
+    let dec_lg_ns: u64 = if td2_1 > td2_0 { td2_1 - td2_0 } else { 1 }
+    let dec_lg_tps_x100: u64 = (31 * 100000000000) / dec_lg_ns
+
+    // --- Run C: 16-token Batch-4 Prefill Throughput ---
+    let n16: u64 = tok_encode(ptr_of(VT_PROMPT16), VT_PROMPT16.len, ptr_of(vt_ptoks), 128, 0)
+    let t16_0: u64 = now_ns()
+    let tok16: u64 = gpu_model_prefill_greedy(ptr_of(vt_ptoks), n16)
+    let t16_1: u64 = now_ns()
+    let pf16_ns: u64 = if t16_1 > t16_0 { t16_1 - t16_0 } else { 1 }
+    let pf16_tps_x100: u64 = (n16 * 100000000000) / pf16_ns
+
+    // Check 32/32 bit-exact parity against v0.4.0 reference tokens!
+    let match_g: u64 = 0
+    let match_l: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= 32 { break }
+        let ref_t: u32 = ptr_read_u32(ref_ptr + (k << 2))
+        if vt_gtoks[k] == ref_t { match_g = match_g + 1 }
+        if vt_gtoks2[k] == ref_t { match_l = match_l + 1 }
+        k = k + 1
+    }
+
+    let pf_sp_x100: u64 = (pf5_tps_x100 * 100) / base_pf_x100
+    let pf16_sp_x100: u64 = (pf16_tps_x100 * 100) / base_pf_x100
+    let dec_sp_x100: u64 = (dec_tps_x100 * 100) / base_dec_x100
+
+    _ = io_put_cstr("  [MODEL] "); _ = io_put_cstr(label)
+    _ = io_put_cstr(" (layers="); _ = io_put_u64(gm_cfg[4])
+    _ = io_put_cstr(" dim="); _ = io_put_u64(gm_cfg[2])
+    _ = io_put_cstr(" vocab="); _ = io_put_u64(vocab)
+    _ = io_put_cstr(" w_mb="); _ = vt_put_u64_2((gm_cfg[19] * 100) / (1024 * 1024)); _ = io_put_cstr(")\n")
+    _ = io_put_cstr("    Prefill (n="); _ = io_put_u64(n5); _ = io_put_cstr("): ")
+    _ = vt_put_u64_2(pf5_tps_x100); _ = io_put_cstr(" tok/s (")
+    _ = vt_put_u64_2(pf5_ns / 10000); _ = io_put_cstr(" ms, ")
+    _ = vt_put_u64_2(pf_sp_x100); _ = io_put_cstr("x vs v0.4.0)\n")
+    _ = io_put_cstr("    Prefill-Batch4 (n="); _ = io_put_u64(n16); _ = io_put_cstr("): ")
+    _ = vt_put_u64_2(pf16_tps_x100); _ = io_put_cstr(" tok/s (")
+    _ = vt_put_u64_2(pf16_ns / 10000); _ = io_put_cstr(" ms, ")
+    _ = vt_put_u64_2(pf16_sp_x100); _ = io_put_cstr("x vs v0.4.0, tok0="); _ = io_put_u64(tok16); _ = io_put_cstr(")\n")
+    _ = io_put_cstr("    Decode Greedy-4B (31 toks): ")
+    _ = vt_put_u64_2(dec_tps_x100); _ = io_put_cstr(" tok/s (")
+    _ = vt_put_u64_2(dec_ns / 10000); _ = io_put_cstr(" ms, ")
+    _ = vt_put_u64_2(dec_sp_x100); _ = io_put_cstr("x vs v0.4.0)\n")
+    _ = io_put_cstr("    Decode Logits    (31 toks): ")
+    _ = vt_put_u64_2(dec_lg_tps_x100); _ = io_put_cstr(" tok/s (")
+    _ = vt_put_u64_2(dec_lg_ns / 10000); _ = io_put_cstr(" ms)\n")
+    _ = io_put_cstr("    Exact Parity vs v0.4.0: greedy="); _ = io_put_u64(match_g)
+    _ = io_put_cstr("/32  logits="); _ = io_put_u64(match_l); _ = io_put_cstr("/32")
+    let pass: u64 = if match_g == 32 and match_l == 32 { 1 } else { 0 }
+    _ = io_put_cstr(if pass == 1 { "  PASS\n" } else { "  MISMATCH!\n" })
+    if pass == 0 {
+        _ = io_put_cstr("    GOT: [")
+        k = 0
+        loop {
+            if k >= 32 { break }
+            if k > 0 { _ = io_putc(44) }
+            _ = io_put_u64(u64(vt_gtoks[k]))
+            k = k + 1
+        }
+        _ = io_put_cstr("]\n")
+    }
+    let dl: u64 = tok_decode(ptr_of(vt_gtoks), 32, ptr_of(vt_decbuf), 2048)
+    _ = io_put_cstr("    Text: |"); _ = io_put_bytes(ptr_of(vt_decbuf), dl); _ = io_put_cstr("|\n")
+    _ = io_flush()
+    _ = gpu_model_close()
+    if pass == 1 { 0 } else { 1 }
+
+fn main() cap(io) -> i64 =
+    let fails: u64 = 0
+    fails = fails + vt_audit_blobs()
+    fails = fails + vt_test_ext_kernels()
+    _ = io_put_cstr("=== [3/3] Live Intel UHD 770 End-to-End 3-Model Benchmark & Exact Parity ===\n")
+    _ = io_flush()
+    // Baselines from v0.4.0 live run on this Intel UHD 770:
+    //   SmolLM2-135M: 37.25 tok/s prefill (5 tok), 37.66 tok/s decode
+    //   Qwen2.5-0.5B: 16.24 tok/s prefill (5 tok), 12.99 tok/s decode
+    //   Qwen2.5-1.5B:  7.67 tok/s prefill (5 tok),  4.41 tok/s decode
+    fails = fails + vt_bench_model("SmolLM2-135M-Q8_0", ptr_of(VT_PATH_SMOLLM2), ptr_of(VT_REF_SMOLLM2), 3725, 3766)
+    fails = fails + vt_bench_model("Qwen2.5-0.5B-Q8_0", ptr_of(VT_PATH_QWEN05B), ptr_of(VT_REF_QWEN05B), 1624, 1299)
+    fails = fails + vt_bench_model("Qwen2.5-1.5B-Q4_0", ptr_of(VT_PATH_QWEN15B), ptr_of(VT_REF_QWEN15B), 767, 441)
+    if fails == 0 {
+        _ = io_put_cstr("TEST_VULKAN_TURBO_PASS\n")
+    } else {
+        _ = io_put_cstr("TEST_VULKAN_TURBO_FAIL fails="); _ = io_put_u64(fails); _ = io_nl()
+    }
+    _ = io_flush()
+    if fails == 0 { 0 } else { 1 }
